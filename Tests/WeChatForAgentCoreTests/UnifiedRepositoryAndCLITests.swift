@@ -793,7 +793,7 @@ final class UnifiedRepositoryAndCLITests: XCTestCase {
         let missingRes = try runCLI(["read", "不存在的会话XYZ"])
         XCTAssertNotEqual(missingRes.status, 0)
 
-        // Version lockstep with app bundle (0.4.0)
+        // Version lockstep with app bundle (0.4.1)
         let verProc = Process()
         verProc.executableURL = cliURL
         verProc.arguments = ["--version"]
@@ -803,7 +803,7 @@ final class UnifiedRepositoryAndCLITests: XCTestCase {
         verProc.waitUntilExit()
         let verOut = String(data: verPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
         XCTAssertEqual(verProc.terminationStatus, 0)
-        XCTAssertTrue(verOut.contains("0.4.0"))
+        XCTAssertTrue(verOut.contains("0.4.1"))
 
         // P1 regression: `wechat-ctx chats` MUST redact phone & email in both title and latestPreview
         // both via explicit `--redact` flag AND automatically when `defaultRedaction.enabled == true`!

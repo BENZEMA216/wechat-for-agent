@@ -431,6 +431,36 @@ final class WeChatNativeForwardAndBatchTests: XCTestCase {
         }
     }
 
+    func testStripsShareInboxStagingPrefixFromArchiveTitle() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wfa-prefix-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let txt = Data("·Alice\n2026年12月20日 02:10\n你好\n·Bob\n2026年12月20日 02:11\n收到\n".utf8)
+        let zipData = TestZipBuilder.build([.init(name: "聊天记录.txt", data: txt, method: 8)])
+
+        let groupZip = dir.appendingPathComponent("001-产品需求群的聊天记录.zip")
+        try zipData.write(to: groupZip)
+        let parsedGroup = try WeChatNativeForwardParser().parseSharedFiles(
+            [groupZip],
+            batchID: "b-prefix-group",
+            attachmentsRoot: dir.appendingPathComponent("att1", isDirectory: true),
+            selfNames: ["Alice"]
+        )
+        XCTAssertEqual(parsedGroup.title, "产品需求群")
+
+        let genericZip = dir.appendingPathComponent("001-聊天记录.zip")
+        try zipData.write(to: genericZip)
+        let parsedDM = try WeChatNativeForwardParser().parseSharedFiles(
+            [genericZip],
+            batchID: "b-prefix-dm",
+            attachmentsRoot: dir.appendingPathComponent("att2", isDirectory: true),
+            selfNames: ["Alice"]
+        )
+        XCTAssertEqual(parsedDM.title, "Bob")
+    }
+
     private func posixPermissions(_ url: URL) throws -> Int {
         let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
         return (attrs[.posixPermissions] as? NSNumber)?.intValue ?? -1

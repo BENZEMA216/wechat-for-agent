@@ -465,7 +465,18 @@ public final class WeChatNativeForwardParser: @unchecked Sendable {
     }
 
     static func cleanArchiveStem(_ rawStem: String, selfSet: Set<String>) -> String? {
-        let stem = TextSanitizer.sanitize(rawStem, as: .title)
+        var stem = TextSanitizer.sanitize(rawStem, as: .title)
+        // Strip ShareInbox staging prefix ("001-", "002-", ...) if present.
+        if stem.count > 4 {
+            let prefix4 = stem.prefix(4)
+            let chars = Array(prefix4)
+            if chars[0].isASCII && chars[0].isNumber &&
+               chars[1].isASCII && chars[1].isNumber &&
+               chars[2].isASCII && chars[2].isNumber &&
+               chars[3] == "-" {
+                stem = String(stem.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+            }
+        }
         guard !stem.isEmpty else { return nil }
         let ns = stem as NSString
         let full = NSRange(location: 0, length: ns.length)
