@@ -346,6 +346,39 @@ final class RedactorExporterAndSkillTests: XCTestCase {
         let loaded = try XCTUnwrap(exporter.loadDraft(fromArchivedFile: res.summary.fileURL))
         XCTAssertEqual(loaded.messages.count, 3)
         XCTAssertEqual(loaded.messages[0].timeLabel, "2026-12-18 18:00")
+
+        // Verify .last7Days and .last50 scopes
+        let longDraft = ChatSessionDraft(
+            title: "长期项目讨论",
+            isGroup: true,
+            source: .ambientOCR,
+            messages: [
+                ChatMessage(sender: "Bob", side: .peer, text: "15 天前的旧消息", timeLabel: "2026-12-01 10:00"),
+                ChatMessage(sender: "Alice", side: .peer, text: "3 天前的近期消息", timeLabel: "2026-12-16 11:00"),
+            ] + (1...60).map { i in
+                ChatMessage(sender: "Alice", side: .peer, text: "今日第 \(i) 条", timeLabel: String(format: "2026-12-19 14:%02d", i % 60))
+            }
+        )
+        let longRes = try exporter.export(draft: longDraft, to: root, redaction: .disabled, mergeExisting: false)
+        let last50Pack = try XCTUnwrap(exporter.compactClipboardText(
+            fromArchivedFile: longRes.summary.fileURL,
+            scope: .last50,
+            redaction: .disabled,
+            referenceDate: refDate
+        ))
+        XCTAssertEqual(last50Pack.count, 50)
+        XCTAssertFalse(last50Pack.text.contains("15 天前的旧消息"))
+        XCTAssertTrue(last50Pack.text.contains("今日第 60 条"))
+
+        let last7dPack = try XCTUnwrap(exporter.compactClipboardText(
+            fromArchivedFile: longRes.summary.fileURL,
+            scope: .last7Days,
+            redaction: .disabled,
+            referenceDate: refDate
+        ))
+        XCTAssertEqual(last7dPack.count, 61)
+        XCTAssertFalse(last7dPack.text.contains("15 天前的旧消息"))
+        XCTAssertTrue(last7dPack.text.contains("3 天前的近期消息"))
     }
 
     func testUpgradeAwareMergePreventsQuadraticDuplicationAndCoordinatorBlocksResurrection() async throws {

@@ -322,8 +322,10 @@ public enum CaptureScopeMode: String, Codable, CaseIterable, Identifiable, Senda
 
 public enum CopyMessageScope: String, Codable, CaseIterable, Identifiable, Sendable {
     case last30 = "last_30"
+    case last50 = "last_50"
     case last100 = "last_100"
     case today = "today"
+    case last7Days = "last_7d"
     case all = "all"
 
     public var id: String { rawValue }
@@ -331,8 +333,10 @@ public enum CopyMessageScope: String, Codable, CaseIterable, Identifiable, Senda
     public var displayLabel: String {
         switch self {
         case .last30: return "最近 30 条"
+        case .last50: return "最近 50 条"
         case .last100: return "最近 100 条"
-        case .today: return "今天"
+        case .today: return "今日"
+        case .last7Days: return "近 7 天"
         case .all: return "全部"
         }
     }
@@ -340,8 +344,22 @@ public enum CopyMessageScope: String, Codable, CaseIterable, Identifiable, Senda
     public var shortLabel: String {
         switch self {
         case .last30: return "30 条"
+        case .last50: return "50 条"
         case .last100: return "100 条"
-        case .today: return "今天"
+        case .today: return "今日"
+        case .last7Days: return "7 天"
+        case .all: return "全部"
+        }
+    }
+
+    /// Compact label without spaces for narrow segmented controls.
+    public var compactLabel: String {
+        switch self {
+        case .last30: return "30条"
+        case .last50: return "50条"
+        case .last100: return "100条"
+        case .today: return "今日"
+        case .last7Days: return "7天"
         case .all: return "全部"
         }
     }

@@ -554,7 +554,7 @@ struct SettingsView: View {
                 Spacer()
             }
             HStack {
-                Label("屏幕录制（浏览自动收录 / ⌥⇧C 抓当前群）", systemImage: state.hasScreenRecordingPermission ? "checkmark.circle.fill" : "circle")
+                Label("屏幕录制（浏览自动收录 / ⌥⇧C 抓当前会话）", systemImage: state.hasScreenRecordingPermission ? "checkmark.circle.fill" : "circle")
                     .foregroundStyle(state.hasScreenRecordingPermission ? .green : .secondary)
                 Spacer()
                 Button("打开系统设置") { state.openScreenRecordingSettings() }
@@ -566,7 +566,7 @@ struct SettingsView: View {
                 Button("打开系统设置") { state.openAccessibilitySettings() }
             }
             HStack {
-                Text("全局快捷键：⌥⇧C 复制当前群 / 发送篮 · ⌥⇧W 速选会话")
+                Text("全局快捷键：⌥⇧C 复制当前会话 / 发送篮 · ⌥⇧W 速选会话")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                 Spacer()

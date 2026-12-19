@@ -467,12 +467,12 @@ final class AppState: ObservableObject {
                     self.copyToPasteboard(ref)
                     self.playSuccessSoundIfEnabled()
                     self.showOverlayFlash(
-                        title: "已复制当前群 @路径「\(displayTitle)」· \(finalMessages.count) 条",
+                        title: "已复制当前会话 @路径「\(displayTitle)」· \(finalMessages.count) 条",
                         subtitle: "已写入剪贴板，不切换当前窗口",
                         isError: false
                     )
                 } catch {
-                    self.showOverlayFlash(title: "保存当前聊天失败", subtitle: error.localizedDescription, isError: true)
+                    self.showOverlayFlash(title: "保存当前会话失败", subtitle: error.localizedDescription, isError: true)
                 }
                 return
             }
@@ -485,19 +485,26 @@ final class AppState: ObservableObject {
             self.copyToPasteboard(bundle.text)
             self.playSuccessSoundIfEnabled()
             self.showOverlayFlash(
-                title: "已复制当前群「\(displayTitle)」· \(finalMessages.count) 条",
+                title: "已复制当前会话「\(displayTitle)」· \(finalMessages.count) 条",
                 subtitle: "已写入剪贴板，不切换当前窗口",
                 isError: false
             )
         }
     }
 
+    func setQuickCopyScope(_ scope: CopyMessageScope) {
+        guard settings.quickCopyScope != scope else { return }
+        var next = settings
+        next.quickCopyScope = scope
+        saveSettings(next, refreshChats: false)
+    }
+
     private func showNoCurrentChatToast() {
         showOverlayFlash(
-            title: "未获取到当前聊天记录",
-            subtitle: "可在微信里多选消息按 ⌘C，或开启录屏权限自动抓当前群",
+            title: "未获取到当前会话记录",
+            subtitle: "可在微信里多选消息按 ⌘C，或点左上角橙色图标开启录屏权限",
             isError: false,
-            durationSeconds: 2.6
+            durationSeconds: 2.8
         )
     }
 
@@ -1042,10 +1049,22 @@ final class AppState: ObservableObject {
     // MARK: - Permissions & Utilities
 
     func openScreenRecordingSettings() {
-        _ = CaptureBoundary.requestScreenCapturePermission()
+        let granted = CaptureBoundary.requestScreenCapturePermission()
+        if granted {
+            hasScreenRecordingPermission = true
+            onDockStateChanged?()
+            showOverlayFlash(title: "已获得「屏幕录制」权限", subtitle: "可直接点击「复制当前会话」自动抓屏", isError: false)
+            return
+        }
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
             NSWorkspace.shared.open(url)
         }
+        showOverlayFlash(
+            title: "已打开「屏幕录制」权限设置",
+            subtitle: "开启 WeChat for Agent 开关后返回微信即生效",
+            isError: false,
+            durationSeconds: 3.0
+        )
     }
 
     func openAccessibilitySettings() {
@@ -1183,9 +1202,49 @@ final class AppState: ObservableObject {
 
     nonisolated static func applyScope(_ scope: CopyMessageScope, to messages: [ChatMessage]) -> [ChatMessage] {
         switch scope {
-        case .last30: return Array(messages.suffix(30))
-        case .last100: return Array(messages.suffix(100))
-        case .today, .all: return messages
+        case .last30:
+            return Array(messages.suffix(30))
+        case .last50:
+            return Array(messages.suffix(50))
+        case .last100:
+            return Array(messages.suffix(100))
+        case .today:
+            let now = Date()
+            let df = DateFormatter()
+            df.locale = Locale(identifier: "en_US_POSIX")
+            df.dateFormat = "yyyy-MM-dd"
+            let todayPrefix = df.string(from: now)
+            let startOfDayMs = Int64(Calendar.current.startOfDay(for: now).timeIntervalSince1970 * 1000.0)
+            let filtered = messages.filter { msg in
+                if let ts = msg.timestampMs { return ts >= startOfDayMs }
+                if let t = msg.timeLabel { return t.hasPrefix(todayPrefix) || t.hasPrefix("今天") }
+                return true
+            }
+            return filtered.isEmpty ? Array(messages.suffix(30)) : filtered
+        case .last7Days:
+            let now = Date()
+            let cutoff = now.addingTimeInterval(-7.0 * 86_400.0)
+            let cutoffMs = Int64(cutoff.timeIntervalSince1970 * 1000.0)
+            let df = DateFormatter()
+            df.locale = Locale(identifier: "en_US_POSIX")
+            df.dateFormat = "yyyy-MM-dd"
+            let cutoffPrefix = df.string(from: cutoff)
+            let filtered = messages.filter { msg in
+                if let ts = msg.timestampMs { return ts >= cutoffMs }
+                if let t = msg.timeLabel {
+                    if t.hasPrefix("今天") || t.hasPrefix("昨天") || t.hasPrefix("前天") { return true }
+                    if t.count >= 10 {
+                        let dayPart = String(t.prefix(10))
+                        if dayPart.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil {
+                            return dayPart >= cutoffPrefix
+                        }
+                    }
+                }
+                return true
+            }
+            return filtered.isEmpty ? Array(messages.suffix(30)) : filtered
+        case .all:
+            return messages
         }
     }
 

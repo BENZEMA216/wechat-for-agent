@@ -283,6 +283,26 @@ public final class UnifiedWeChatRepository: Sendable {
                 }
                 return false
             }
+        } else if scope == .last7Days && sinceDays == nil {
+            let now = Date()
+            let cutoffDate = now.addingTimeInterval(-7.0 * 86_400.0)
+            let cutoffMs = Int64(cutoffDate.timeIntervalSince1970 * 1000.0)
+            let cutoffPrefix = Self.formatDayPrefix(cutoffDate)
+            merged = merged.filter { msg in
+                if let ts = Self.effectiveTimestampMs(for: msg) {
+                    return ts >= cutoffMs
+                }
+                if let t = msg.timeLabel {
+                    if t.hasPrefix("今天") || t.hasPrefix("昨天") || t.hasPrefix("前天") { return true }
+                    if t.count >= 10 {
+                        let dayPart = String(t.prefix(10))
+                        if dayPart.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil {
+                            return dayPart >= cutoffPrefix
+                        }
+                    }
+                }
+                return summary.exportedAt >= cutoffDate
+            }
         }
 
         // Apply explicit limit or scope cap
@@ -292,9 +312,11 @@ public final class UnifiedWeChatRepository: Sendable {
         switch scope {
         case .last30:
             return Array(merged.suffix(30))
+        case .last50:
+            return Array(merged.suffix(50))
         case .last100:
             return Array(merged.suffix(100))
-        case .today, .all:
+        case .today, .last7Days, .all:
             return merged
         }
     }

@@ -207,9 +207,9 @@ struct QuickPickerView: View {
                         Button {
                             setScope(scope)
                         } label: {
-                            Text(scope.shortLabel)
-                                .font(.system(size: 10.5, weight: active ? .semibold : .medium))
-                                .padding(.horizontal, 7)
+                            Text(scope.compactLabel)
+                                .font(.system(size: 10, weight: active ? .semibold : .medium))
+                                .padding(.horizontal, 6)
                                 .padding(.vertical, 3.5)
                                 .background(
                                     active ? Color(red: 0.07, green: 0.65, blue: 0.40) : Color.primary.opacity(0.07),

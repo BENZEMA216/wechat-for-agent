@@ -347,6 +347,9 @@ public final class RawMemoryHubReader: Sendable {
             } else if scope == .today {
                 let startOfDay = Calendar.current.startOfDay(for: Date())
                 cutoffMs = Int64(startOfDay.timeIntervalSince1970 * 1000.0)
+            } else if scope == .last7Days {
+                let cutoffDate = Date().addingTimeInterval(-7.0 * 86_400.0)
+                cutoffMs = Int64(cutoffDate.timeIntervalSince1970 * 1000.0)
             }
 
             let effectiveLimit: Int
@@ -355,8 +358,9 @@ public final class RawMemoryHubReader: Sendable {
             } else {
                 switch scope {
                 case .last30: effectiveLimit = 30
+                case .last50: effectiveLimit = 50
                 case .last100: effectiveLimit = 100
-                case .today, .all: effectiveLimit = 10_000
+                case .today, .last7Days, .all: effectiveLimit = 10_000
                 }
             }
 

@@ -505,18 +505,17 @@ struct MainPopoverView: View {
             Picker("", selection: Binding(
                 get: { state.settings.quickCopyScope },
                 set: { scope in
-                    var next = state.settings
-                    next.quickCopyScope = scope
-                    state.saveSettings(next, refreshChats: false)
+                    state.setQuickCopyScope(scope)
                 }
             )) {
                 ForEach(CopyMessageScope.allCases) { scope in
-                    Text(scope.shortLabel).tag(scope)
+                    Text(scope.compactLabel).tag(scope)
                 }
             }
             .pickerStyle(.segmented)
+            .controlSize(.small)
             .labelsHidden()
-            .frame(maxWidth: 240)
+            .frame(maxWidth: 292)
 
             Spacer()
 

@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import SwiftUI
 import WeChatCaptureEngine
+import WeChatForAgentCore
 
 // MARK: - View Model
 
@@ -19,8 +20,10 @@ final class WeChatCompanionDockViewModel: ObservableObject {
     @Published var basketAttachmentCount: Int = 0
     @Published var basketTitle: String = ""
     @Published var currentChatTitle: String = ""
+    @Published var selectedScope: CopyMessageScope = .last30
     @Published var scopeShortLabel: String = "30 条"
     @Published var hasScreenRecordingPermission: Bool = false
+    @Published var hasAccessibilityPermission: Bool = false
     @Published var unifiedChatCount: Int = 0
 
     /// Default primary action when the basket has items (copy-only).
@@ -32,6 +35,12 @@ final class WeChatCompanionDockViewModel: ObservableObject {
     /// Default primary action when the basket is empty (copy-only).
     var onGrabCurrentChat: (() -> Void)?
     var onGrabCurrentChatAsFileRef: (() -> Void)?
+    /// Switches the copy scope directly from the floating pill.
+    var onSelectScope: ((CopyMessageScope) -> Void)?
+    /// Opens macOS Screen Recording permission prompt & System Settings.
+    var onRequestScreenRecordingPermission: (() -> Void)?
+    /// Opens macOS Accessibility permission prompt & System Settings.
+    var onRequestAccessibilityPermission: (() -> Void)?
     var onOpenQuickPicker: (() -> Void)?
     var onOpenMainPopover: (() -> Void)?
     /// Called after the user picks "关闭贴窗条"; the dock has already set `isEnabled = false` and hidden itself.
@@ -288,6 +297,7 @@ final class WeChatCompanionDockController {
             return
         }
         viewModel.hasScreenRecordingPermission = CaptureBoundary.hasScreenCapturePermission()
+        viewModel.hasAccessibilityPermission = CaptureBoundary.hasAccessibilityPermission()
         startTrackingIfNeeded()
         if forceReposition { lastWeChatFrame = nil }
         trackTick()
@@ -320,6 +330,14 @@ final class WeChatCompanionDockController {
         guard isStarted, viewModel.isEnabled, weChatIsFrontmost else {
             hideAndStopTracking()
             return
+        }
+        let screenOK = CaptureBoundary.hasScreenCapturePermission()
+        if viewModel.hasScreenRecordingPermission != screenOK {
+            viewModel.hasScreenRecordingPermission = screenOK
+        }
+        let axOK = CaptureBoundary.hasAccessibilityPermission()
+        if viewModel.hasAccessibilityPermission != axOK {
+            viewModel.hasAccessibilityPermission = axOK
         }
         guard let win = CaptureBoundary.findWeChatChatWindow(requireFrontmost: true) else {
             // Minimized / hidden / only non-chat WeChat windows on screen.
@@ -443,6 +461,7 @@ private extension NSRect {
 private enum DockMenu {
     enum Entry {
         case action(String, String?, () -> Void)
+        case checkedAction(String, Bool, () -> Void)
         case separator
     }
 
@@ -467,6 +486,13 @@ private enum DockMenu {
                 if let symbol {
                     item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
                 }
+                menu.addItem(item)
+            case let .checkedAction(title, isSelected, block):
+                let handler = Handler(block)
+                let item = NSMenuItem(title: title, action: #selector(Handler.fire), keyEquivalent: "")
+                item.target = handler
+                item.representedObject = handler
+                item.state = isSelected ? .on : .off
                 menu.addItem(item)
             }
         }
@@ -631,57 +657,131 @@ struct WeChatCompanionDockView: View {
 
     private var emptyContent: some View {
         HStack(spacing: 6) {
+            if !model.hasScreenRecordingPermission {
+                DockWarningPermissionButton {
+                    model.onRequestScreenRecordingPermission?()
+                }
+            }
+
             if let short = shortChatTitle {
                 Text(short)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .help(model.currentChatTitle)
-            } else {
-                Image(systemName: model.hasScreenRecordingPermission ? "text.bubble" : "exclamationmark.triangle")
+            } else if model.hasScreenRecordingPermission {
+                Image(systemName: "text.bubble")
                     .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(model.hasScreenRecordingPermission ? Color.secondary : Color.orange)
+                    .foregroundStyle(Color.secondary)
                     .frame(width: 16)
             }
 
-            Button {
-                model.onGrabCurrentChat?()
-            } label: {
-                HStack(spacing: 5) {
-                    if model.isGrabbing {
-                        ProgressView()
-                            .controlSize(.small)
-                            .scaleEffect(0.6)
-                            .frame(width: 12, height: 12)
-                            .tint(.white)
-                    } else {
-                        Image(systemName: "doc.on.doc")
+            // Split primary pill: left copies current conversation immediately; right opens scope picker menu.
+            HStack(spacing: 0) {
+                Button {
+                    model.onGrabCurrentChat?()
+                } label: {
+                    HStack(spacing: 5) {
+                        if model.isGrabbing {
+                            ProgressView()
+                                .controlSize(.small)
+                                .scaleEffect(0.6)
+                                .frame(width: 12, height: 12)
+                                .tint(.white)
+                        } else {
+                            Image(systemName: "doc.on.doc")
+                        }
+                        Text("复制当前会话")
                     }
-                    Text("复制当前群 · \(model.scopeShortLabel)")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .padding(.leading, 10)
+                    .padding(.trailing, 8)
+                    .frame(height: 26)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .disabled(model.isGrabbing)
+                .help(grabHelp)
+
+                Rectangle()
+                    .fill(Color.white.opacity(0.28))
+                    .frame(width: 1, height: 14)
+
+                Button {
+                    popScopeMenu()
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(model.scopeShortLabel)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .opacity(0.9)
+                    }
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.96))
+                    .lineLimit(1)
+                    .padding(.leading, 7)
+                    .padding(.trailing, 9)
+                    .frame(height: 26)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(model.isGrabbing)
+                .help("选择复制范围（30 条 / 50 条 / 100 条 / 今日 / 近 7 天 / 全部）")
             }
-            .buttonStyle(DockPrimaryButtonStyle(tint: Self.accent))
-            .disabled(model.isGrabbing)
-            .help(grabHelp)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(Self.accent.opacity(model.isGrabbing ? 0.72 : 1.0))
+            )
+            .overlay(Capsule(style: .continuous).strokeBorder(.white.opacity(0.18), lineWidth: 0.5))
+            .clipShape(Capsule(style: .continuous))
 
             DockIconButton(symbol: "magnifyingglass", help: "速选会话 (⌥⇧W)") {
                 model.onOpenQuickPicker?()
             }
 
             DockIconButton(symbol: "ellipsis", help: "更多") {
-                DockMenu.popUp([
-                    .action("复制当前群 @路径", "at", { model.onGrabCurrentChatAsFileRef?() }),
+                var items: [DockMenu.Entry] = [
+                    .action("复制当前会话 @路径", "at", { model.onGrabCurrentChatAsFileRef?() }),
                     .action("打开主面板", "menubar.rectangle", { model.onOpenMainPopover?() }),
+                ]
+                if !model.hasScreenRecordingPermission || !model.hasAccessibilityPermission {
+                    items.append(.separator)
+                    if !model.hasScreenRecordingPermission {
+                        items.append(.action("开启「屏幕录制」权限…", "lock.shield", {
+                            model.onRequestScreenRecordingPermission?()
+                        }))
+                    }
+                    if !model.hasAccessibilityPermission {
+                        items.append(.action("开启「辅助功能」权限…", "bell.badge", {
+                            model.onRequestAccessibilityPermission?()
+                        }))
+                    }
+                }
+                items.append(contentsOf: [
                     .separator,
                     .action("折叠胶囊", "chevron.right.circle", { model.isCollapsed = true }),
                     .action("关闭贴窗条", "xmark.circle", { disableDock() }),
                 ])
+                DockMenu.popUp(items)
             }
 
             DockIconButton(symbol: "chevron.right", help: "折叠") {
                 model.isCollapsed = true
             }
         }
+    }
+
+    private func popScopeMenu() {
+        let entries: [DockMenu.Entry] = CopyMessageScope.allCases.map { scope in
+            .checkedAction(scope.displayLabel, scope == model.selectedScope) {
+                model.selectedScope = scope
+                model.scopeShortLabel = scope.shortLabel
+                model.onSelectScope?(scope)
+            }
+        }
+        DockMenu.popUp(entries)
     }
 
     private var shortChatTitle: String? {
@@ -695,9 +795,9 @@ struct WeChatCompanionDockView: View {
         if !model.currentChatTitle.isEmpty {
             parts.append("「\(model.currentChatTitle)」")
         }
-        parts.append("复制最近 \(model.scopeShortLabel) 到剪贴板（不切换窗口）· ⌥⇧C")
+        parts.append("复制当前会话（\(model.selectedScope.displayLabel)）到剪贴板，不切换窗口 · ⌥⇧C")
         if !model.hasScreenRecordingPermission {
-            parts.append("需开启「屏幕录制」权限")
+            parts.append("点击左侧橙色告警图标可开启「屏幕录制」权限")
         }
         return parts.joined(separator: " ")
     }
@@ -781,5 +881,25 @@ private struct DockIconButton: View {
         .onHover { hovering = $0 }
         .help(help)
         .accessibilityLabel(help)
+    }
+}
+
+private struct DockWarningPermissionButton: View {
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Color.orange)
+                .frame(width: 24, height: 24)
+                .background(Circle().fill(Color.orange.opacity(hovering ? 0.22 : 0.10)))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help("未开启「屏幕录制」权限，点击立即前往系统设置授权")
+        .accessibilityLabel("点击开启屏幕录制权限")
     }
 }

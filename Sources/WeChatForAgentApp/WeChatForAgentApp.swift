@@ -80,7 +80,7 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
             } else {
                 button.title = "W"
             }
-            button.toolTip = "RAW CONTEXT · WeChat for Agent（微信多选 → 转发到其他应用 · ⌥⇧C 复制当前群 · ⌥⇧W 速选会话）"
+            button.toolTip = "RAW CONTEXT · WeChat for Agent（微信多选 → 转发到其他应用 · ⌥⇧C 复制当前会话 · ⌥⇧W 速选会话）"
             button.action = #selector(togglePopover(_:))
             button.target = self
         }
@@ -232,6 +232,15 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
         vm.onClearBasket = { [weak self] in self?.appState.clearBasket() }
         vm.onGrabCurrentChat = { [weak self] in self?.appState.grabCurrentChatAndCopy() }
         vm.onGrabCurrentChatAsFileRef = { [weak self] in self?.appState.grabCurrentChatAndCopy(asFileRef: true) }
+        vm.onSelectScope = { [weak self] scope in
+            self?.appState.setQuickCopyScope(scope)
+        }
+        vm.onRequestScreenRecordingPermission = { [weak self] in
+            self?.appState.openScreenRecordingSettings()
+        }
+        vm.onRequestAccessibilityPermission = { [weak self] in
+            self?.appState.openAccessibilitySettings()
+        }
         vm.onOpenQuickPicker = { [weak self] in self?.openQuickPicker() }
         vm.onOpenMainPopover = { [weak self] in self?.openPopover() }
         vm.onDisableDock = { [weak self] in
@@ -270,6 +279,7 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
             .removeDuplicates()
             .sink { [weak self] scope in
                 guard let vm = self?.dockController.viewModel else { return }
+                if vm.selectedScope != scope { vm.selectedScope = scope }
                 if vm.scopeShortLabel != scope.shortLabel { vm.scopeShortLabel = scope.shortLabel }
             }
             .store(in: &cancellables)
@@ -290,8 +300,12 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
         if vm.hasScreenRecordingPermission != s.hasScreenRecordingPermission {
             vm.hasScreenRecordingPermission = s.hasScreenRecordingPermission
         }
+        if vm.hasAccessibilityPermission != s.hasAccessibilityPermission {
+            vm.hasAccessibilityPermission = s.hasAccessibilityPermission
+        }
         let chatCount = s.exportedChats.count
         if vm.unifiedChatCount != chatCount { vm.unifiedChatCount = chatCount }
+        if vm.selectedScope != s.settings.quickCopyScope { vm.selectedScope = s.settings.quickCopyScope }
         let scopeLabel = s.settings.quickCopyScope.shortLabel
         if vm.scopeShortLabel != scopeLabel { vm.scopeShortLabel = scopeLabel }
         if let title = s.collector.currentWeChatWindowTitle, !title.isEmpty, vm.currentChatTitle != title {

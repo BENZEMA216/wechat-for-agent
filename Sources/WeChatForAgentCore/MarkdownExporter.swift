@@ -358,6 +358,9 @@ public final class MarkdownExporter {
         case .last30:
             sliced = Array(allMsgs.suffix(30))
             scopeLabel = scope.displayLabel
+        case .last50:
+            sliced = Array(allMsgs.suffix(50))
+            scopeLabel = scope.displayLabel
         case .last100:
             sliced = Array(allMsgs.suffix(100))
             scopeLabel = scope.displayLabel
@@ -372,6 +375,32 @@ public final class MarkdownExporter {
                 scopeLabel = "最近 30 条（今日暂无）"
             } else {
                 sliced = todayMsgs
+                scopeLabel = scope.displayLabel
+            }
+        case .last7Days:
+            let cutoffDate = Calendar.current.date(byAdding: .day, value: -7, to: referenceDate)
+                ?? referenceDate.addingTimeInterval(-7 * 86_400)
+            let cutoffMs = Int64(cutoffDate.timeIntervalSince1970 * 1000.0)
+            let cutoffPrefix = Self.formatDayPrefix(cutoffDate)
+            let recentMsgs = allMsgs.filter { msg in
+                if let ts = msg.timestampMs {
+                    return ts >= cutoffMs
+                }
+                guard let t = msg.timeLabel else { return false }
+                if t.hasPrefix("今天") || t.hasPrefix("昨天") || t.hasPrefix("前天") { return true }
+                if t.count >= 10 {
+                    let dayPart = String(t.prefix(10))
+                    if dayPart.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil {
+                        return dayPart >= cutoffPrefix
+                    }
+                }
+                return false
+            }
+            if recentMsgs.isEmpty {
+                sliced = Array(allMsgs.suffix(30))
+                scopeLabel = "最近 30 条（近 7 天暂无）"
+            } else {
+                sliced = recentMsgs
                 scopeLabel = scope.displayLabel
             }
         case .all:
