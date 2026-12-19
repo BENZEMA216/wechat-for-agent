@@ -1,0 +1,575 @@
+import Foundation
+
+/// Stitches overlapping top-to-bottom WeChat OCR frames into one strictly chronological timeline.
+/// Handles upward scrolling (prepend), downward scrolling (append), edge-clipped bubble upgrades,
+/// jitter frames, and discontinuous scroll gaps cleanly.
+public final class TimelineStitcher {
+    public enum ScrollDirection: String, Equatable, Sendable {
+        case initial
+        case up
+        case down
+        case unchanged
+        case gapUp
+        case gapDown
+    }
+
+    public struct FrameMergeReport: Equatable, Sendable {
+        public let direction: ScrollDirection
+        public let addedCount: Int
+        public let upgradedCount: Int
+        public let totalMessages: Int
+        public let gapCount: Int
+    }
+
+    private struct Entry {
+        var bubble: CapturedBubble
+        var norm: String
+        var isGapMarker: Bool = false
+
+        init(bubble: CapturedBubble) {
+            self.bubble = bubble
+            self.norm = TextSanitizer.normalizeForDedup(bubble.text)
+        }
+
+        static func gap() -> Entry {
+            let b = CapturedBubble(
+                side: .system,
+                senderLabel: nil,
+                text: "（此处滚动较快，可能省略了部分消息）",
+                timeLabel: nil,
+                isGreen: false,
+                isTopClipped: false,
+                isBottomClipped: false
+            )
+            var e = Entry(bubble: b)
+            e.isGapMarker = true
+            return e
+        }
+    }
+
+    public private(set) var sessionTitle: String = ""
+    public private(set) var isGroup: Bool = false
+    public private(set) var gapCount: Int = 0
+    public private(set) var frameCount: Int = 0
+
+    private var entries: [Entry] = []
+    private var defaultGapDirection: ScrollDirection = .up
+
+    public init() {}
+
+    public func reset() {
+        sessionTitle = ""
+        isGroup = false
+        gapCount = 0
+        frameCount = 0
+        entries.removeAll()
+        defaultGapDirection = .up
+    }
+
+    public var messageCount: Int {
+        entries.filter { !$0.isGapMarker }.count
+    }
+
+    @discardableResult
+    public func ingestFrame(
+        title: String,
+        isGroup: Bool,
+        bubbles: [CapturedBubble],
+        preferredGapDirection: ScrollDirection = .up
+    ) -> FrameMergeReport {
+        if sessionTitle.isEmpty && !title.isEmpty {
+            sessionTitle = title
+            self.isGroup = isGroup
+        } else if isGroup {
+            self.isGroup = true
+        }
+        if preferredGapDirection == .up || preferredGapDirection == .down {
+            defaultGapDirection = preferredGapDirection
+        }
+
+        let filtered = bubbles.filter {
+            let trimmed = $0.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !trimmed.isEmpty && !TextSanitizer.isSystemOrStickerNoise(trimmed)
+        }.map(Entry.init)
+
+        guard !filtered.isEmpty else {
+            return FrameMergeReport(
+                direction: .unchanged,
+                addedCount: 0,
+                upgradedCount: 0,
+                totalMessages: messageCount,
+                gapCount: gapCount
+            )
+        }
+        frameCount += 1
+
+        if entries.isEmpty {
+            entries = filtered
+            return FrameMergeReport(
+                direction: .initial,
+                addedCount: filtered.count,
+                upgradedCount: 0,
+                totalMessages: messageCount,
+                gapCount: gapCount
+            )
+        }
+
+        // 1. Check whether the entire frame matches a contiguous slice already in `entries` (stationary/jitter).
+        if let interiorIdx = findContainedIndex(frame: filtered) {
+            let upgraded = upgradeSlice(entriesStart: interiorIdx, frame: filtered, frameStart: 0, count: filtered.count)
+            return FrameMergeReport(
+                direction: .unchanged,
+                addedCount: 0,
+                upgradedCount: upgraded,
+                totalMessages: messageCount,
+                gapCount: gapCount
+            )
+        }
+
+        // 2. Evaluate upward-scroll overlap: suffix of `filtered` aligns with prefix of `entries`.
+        let upOverlap = bestSuffixPrefixOverlap(frame: filtered, timeline: entries)
+        // 3. Evaluate downward-scroll overlap: prefix of `filtered` aligns with suffix of `entries`.
+        let downOverlap = bestPrefixSuffixOverlap(frame: filtered, timeline: entries)
+
+        // Choose stronger overlap; tie breaks toward preferred/recent scroll direction.
+        if upOverlap > 0 || downOverlap > 0 {
+            let chooseUp: Bool
+            if upOverlap > downOverlap {
+                chooseUp = true
+            } else if downOverlap > upOverlap {
+                chooseUp = false
+            } else {
+                chooseUp = (defaultGapDirection != .down)
+            }
+
+            if chooseUp {
+                let k = upOverlap
+                let upgraded = upgradeSlice(entriesStart: 0, frame: filtered, frameStart: filtered.count - k, count: k)
+                let newPrefix = Array(filtered.prefix(filtered.count - k))
+                if !newPrefix.isEmpty {
+                    entries.insert(contentsOf: newPrefix, at: 0)
+                }
+                defaultGapDirection = .up
+                return FrameMergeReport(
+                    direction: newPrefix.isEmpty ? .unchanged : .up,
+                    addedCount: newPrefix.count,
+                    upgradedCount: upgraded,
+                    totalMessages: messageCount,
+                    gapCount: gapCount
+                )
+            } else {
+                let k = downOverlap
+                let upgraded = upgradeSlice(entriesStart: entries.count - k, frame: filtered, frameStart: 0, count: k)
+                let newSuffix = Array(filtered.dropFirst(k))
+                if !newSuffix.isEmpty {
+                    entries.append(contentsOf: newSuffix)
+                }
+                defaultGapDirection = .down
+                return FrameMergeReport(
+                    direction: newSuffix.isEmpty ? .unchanged : .down,
+                    addedCount: newSuffix.count,
+                    upgradedCount: upgraded,
+                    totalMessages: messageCount,
+                    gapCount: gapCount
+                )
+            }
+        }
+
+        // 4. Clipped-edge fallback alignment: tolerate 1 clipped sliver at a boundary when >= 2 interior bubbles match.
+        if let clippedUp = findClippedUpwardAnchor(frame: filtered) {
+            // Drop the clipped top sliver at entries[0] if frame provides the full unclipped sequence right before the anchor
+            let upgraded = upgradeSlice(
+                entriesStart: clippedUp.timelineStart,
+                frame: filtered,
+                frameStart: clippedUp.frameStart,
+                count: clippedUp.matchCount
+            )
+            let replaceCount = clippedUp.timelineStart // 1 clipped sliver at head of timeline
+            let replacementPrefix = Array(filtered.prefix(clippedUp.frameStart))
+            entries.replaceSubrange(0..<replaceCount, with: replacementPrefix)
+            defaultGapDirection = .up
+            return FrameMergeReport(
+                direction: .up,
+                addedCount: max(0, replacementPrefix.count - replaceCount),
+                upgradedCount: upgraded + replaceCount,
+                totalMessages: messageCount,
+                gapCount: gapCount
+            )
+        }
+        if let clippedDown = findClippedDownwardAnchor(frame: filtered) {
+            let upgraded = upgradeSlice(
+                entriesStart: clippedDown.timelineStart,
+                frame: filtered,
+                frameStart: clippedDown.frameStart,
+                count: clippedDown.matchCount
+            )
+            let suffixStartInTimeline = clippedDown.timelineStart + clippedDown.matchCount
+            let replacedTailCount = entries.count - suffixStartInTimeline
+            let replacementSuffix = Array(filtered.dropFirst(clippedDown.frameStart + clippedDown.matchCount))
+            entries.replaceSubrange(suffixStartInTimeline..<entries.count, with: replacementSuffix)
+            defaultGapDirection = .down
+            return FrameMergeReport(
+                direction: .down,
+                addedCount: max(0, replacementSuffix.count - replacedTailCount),
+                upgradedCount: upgraded + replacedTailCount,
+                totalMessages: messageCount,
+                gapCount: gapCount
+            )
+        }
+
+        // 5. Check partial interior overlap (e.g., frame covers entire current timeline plus extensions on one/both sides).
+        if let partial = findPartialBoundaryAnchor(frame: filtered) {
+            let originalEntriesCount = entries.count
+            let upgraded = upgradeSlice(entriesStart: partial.timelineIdx, frame: filtered, frameStart: partial.frameIdx, count: partial.count)
+            var added = 0
+            var dir: ScrollDirection = .unchanged
+            if partial.frameIdx > 0 && partial.timelineIdx == 0 {
+                let newPrefix = Array(filtered.prefix(partial.frameIdx))
+                entries.insert(contentsOf: newPrefix, at: 0)
+                added += newPrefix.count
+                dir = .up
+            }
+            let frameAfter = partial.frameIdx + partial.count
+            let timelineAfter = partial.timelineIdx + partial.count
+            if frameAfter < filtered.count && timelineAfter == originalEntriesCount {
+                let newSuffix = Array(filtered.dropFirst(frameAfter))
+                entries.append(contentsOf: newSuffix)
+                added += newSuffix.count
+                dir = added > 0 && dir == .unchanged ? .down : dir
+            }
+            if added > 0 || upgraded > 0 {
+                return FrameMergeReport(
+                    direction: dir,
+                    addedCount: added,
+                    upgradedCount: upgraded,
+                    totalMessages: messageCount,
+                    gapCount: gapCount
+                )
+            }
+        }
+
+        // 5. No overlap found -> discontinuous scroll jump. Insert explicit gap marker.
+        gapCount += 1
+        if defaultGapDirection == .down {
+            if entries.last?.isGapMarker != true {
+                entries.append(.gap())
+            }
+            entries.append(contentsOf: filtered)
+            return FrameMergeReport(
+                direction: .gapDown,
+                addedCount: filtered.count,
+                upgradedCount: 0,
+                totalMessages: messageCount,
+                gapCount: gapCount
+            )
+        } else {
+            if entries.first?.isGapMarker != true {
+                entries.insert(.gap(), at: 0)
+            }
+            entries.insert(contentsOf: filtered, at: 0)
+            return FrameMergeReport(
+                direction: .gapUp,
+                addedCount: filtered.count,
+                upgradedCount: 0,
+                totalMessages: messageCount,
+                gapCount: gapCount
+            )
+        }
+    }
+
+    public func buildDraft(source: ChatSource, fallbackTitle: String = "微信会话") -> ChatSessionDraft {
+        let finalTitle = sessionTitle.isEmpty ? fallbackTitle : sessionTitle
+        var activeTimeLabel: String? = nil
+        var messages: [ChatMessage] = []
+        var occMap: [String: Int] = [:]
+
+        for entry in entries {
+            if entry.isGapMarker {
+                messages.append(
+                    ChatMessage(
+                        id: "gap_\(messages.count)",
+                        sender: "系统",
+                        side: .system,
+                        text: entry.bubble.text,
+                        timeLabel: nil,
+                        isGapMarker: true
+                    )
+                )
+                continue
+            }
+            if let label = entry.bubble.timeLabel, !label.isEmpty {
+                activeTimeLabel = label
+            }
+            let b = entry.bubble
+            let sender: String
+            switch b.side {
+            case .selfUser:
+                sender = "我"
+            case .peer:
+                sender = b.senderLabel ?? (isGroup ? "群成员" : finalTitle)
+            case .system:
+                sender = "系统"
+            }
+            let dedupKey = "\(b.side.rawValue)|\(sender.lowercased())|\(entry.norm)"
+            let occ = occMap[dedupKey, default: 0]
+            occMap[dedupKey] = occ + 1
+            let stableID = "ocr_" + TextSanitizer.sha256Prefix("\(finalTitle)|\(dedupKey)|#\(occ)", length: 16)
+            messages.append(
+                ChatMessage(
+                    id: stableID,
+                    sender: sender,
+                    side: b.side,
+                    text: b.text,
+                    timestampMs: nil,
+                    timeLabel: b.timeLabel ?? activeTimeLabel,
+                    quoteText: nil,
+                    sharedURL: TextSanitizer.extractFirstURL(from: b.text),
+                    isGapMarker: false
+                )
+            )
+        }
+
+        return ChatSessionDraft(
+            title: finalTitle,
+            isGroup: isGroup,
+            source: source,
+            messages: messages,
+            exportedAt: Date(),
+            gapCount: gapCount
+        )
+    }
+
+    // MARK: - Overlap & Anchor Matching
+
+    private func findContainedIndex(frame: [Entry]) -> Int? {
+        guard frame.count <= entries.count else { return nil }
+        let limit = entries.count - frame.count
+        for start in 0...limit {
+            var allMatch = true
+            for offset in 0..<frame.count {
+                if !entriesMatch(entries[start + offset], frame[offset]) {
+                    allMatch = false
+                    break
+                }
+            }
+            if allMatch { return start }
+        }
+        return nil
+    }
+
+    /// Upward scroll: suffix of `frame` matches prefix of `timeline`.
+    private func bestSuffixPrefixOverlap(frame: [Entry], timeline: [Entry]) -> Int {
+        let maxK = min(frame.count, timeline.count)
+        guard maxK > 0 else { return 0 }
+        for k in stride(from: maxK, through: 1, by: -1) {
+            if k == 1 && !isStrongSingleAnchor(frame[frame.count - 1], timeline[0], frameCount: frame.count) {
+                continue
+            }
+            var ok = true
+            for i in 0..<k {
+                if !entriesMatch(frame[frame.count - k + i], timeline[i]) {
+                    ok = false
+                    break
+                }
+            }
+            if ok { return k }
+        }
+        return 0
+    }
+
+    /// Downward scroll: prefix of `frame` matches suffix of `timeline`.
+    private func bestPrefixSuffixOverlap(frame: [Entry], timeline: [Entry]) -> Int {
+        let maxK = min(frame.count, timeline.count)
+        guard maxK > 0 else { return 0 }
+        for k in stride(from: maxK, through: 1, by: -1) {
+            if k == 1 && !isStrongSingleAnchor(frame[0], timeline[timeline.count - 1], frameCount: frame.count) {
+                continue
+            }
+            var ok = true
+            for i in 0..<k {
+                if !entriesMatch(frame[i], timeline[timeline.count - k + i]) {
+                    ok = false
+                    break
+                }
+            }
+            if ok { return k }
+        }
+        return 0
+    }
+
+    private func findClippedUpwardAnchor(frame: [Entry]) -> (timelineStart: Int, frameStart: Int, matchCount: Int)? {
+        // Case A: timeline[0] was a top-clipped sliver that failed fuzzy match, while timeline[1...] aligns with frame's tail.
+        guard entries.count >= 3, frame.count >= 2 else { return nil }
+        let timelineSkip = entries[0].bubble.isTopClipped ? 1 : 0
+        let frameEndTrim = frame.last?.bubble.isBottomClipped == true ? 1 : 0
+        guard timelineSkip > 0 || frameEndTrim > 0 else { return nil }
+
+        let usableTimeline = entries.count - timelineSkip
+        let usableFrame = frame.count - frameEndTrim
+        let maxK = min(usableTimeline, usableFrame)
+        guard maxK >= 2 else { return nil }
+
+        for k in stride(from: maxK, through: 2, by: -1) {
+            let fStart = usableFrame - k
+            var ok = true
+            for i in 0..<k {
+                if !entriesMatch(frame[fStart + i], entries[timelineSkip + i]) {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                return (timelineSkip, fStart, k)
+            }
+        }
+        return nil
+    }
+
+    private func findClippedDownwardAnchor(frame: [Entry]) -> (timelineStart: Int, frameStart: Int, matchCount: Int)? {
+        guard entries.count >= 3, frame.count >= 2 else { return nil }
+        let timelineEndTrim = entries.last?.bubble.isBottomClipped == true ? 1 : 0
+        let frameStartSkip = frame.first?.bubble.isTopClipped == true ? 1 : 0
+        guard timelineEndTrim > 0 || frameStartSkip > 0 else { return nil }
+
+        let usableTimeline = entries.count - timelineEndTrim
+        let usableFrame = frame.count - frameStartSkip
+        let maxK = min(usableTimeline, usableFrame)
+        guard maxK >= 2 else { return nil }
+
+        for k in stride(from: maxK, through: 2, by: -1) {
+            let tStart = usableTimeline - k
+            var ok = true
+            for i in 0..<k {
+                if !entriesMatch(frame[frameStartSkip + i], entries[tStart + i]) {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                return (tStart, frameStartSkip, k)
+            }
+        }
+        return nil
+    }
+
+    private func findPartialBoundaryAnchor(frame: [Entry]) -> (timelineIdx: Int, frameIdx: Int, count: Int)? {
+        // Handle case where a frame covers the entire current timeline plus extensions on one/both sides.
+        guard entries.count <= frame.count else { return nil }
+        let limit = frame.count - entries.count
+        for fStart in 0...limit {
+            var ok = true
+            for offset in 0..<entries.count {
+                if !entriesMatch(entries[offset], frame[fStart + offset]) {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                return (0, fStart, entries.count)
+            }
+        }
+        return nil
+    }
+
+    private func isStrongSingleAnchor(_ a: Entry, _ b: Entry, frameCount: Int) -> Bool {
+        guard entriesMatch(a, b) else { return false }
+        if frameCount <= 2 { return true }
+        let minLen = min(a.norm.count, b.norm.count)
+        let maxLen = max(a.norm.count, b.norm.count)
+        if minLen >= 8 { return true }
+        // Clipped edge bubble whose visible fragment is at least 5 chars and matches a longer full bubble
+        if (a.bubble.isTopClipped || a.bubble.isBottomClipped || b.bubble.isTopClipped || b.bubble.isBottomClipped),
+           minLen >= 5, maxLen >= 8 {
+            return true
+        }
+        return false
+    }
+
+    private func entriesMatch(_ a: Entry, _ b: Entry) -> Bool {
+        if a.isGapMarker || b.isGapMarker { return false }
+        if a.bubble.side != b.bubble.side { return false }
+        if a.norm == b.norm { return true }
+
+        // Edge-clipped bubble match (top-clipped keeps tail; bottom-clipped keeps head)
+        let shorter = a.norm.count <= b.norm.count ? a : b
+        let longer = a.norm.count <= b.norm.count ? b : a
+        if shorter.norm.count >= 4 {
+            if shorter.bubble.isTopClipped && longer.norm.hasSuffix(shorter.norm) {
+                return true
+            }
+            if shorter.bubble.isBottomClipped && longer.norm.hasPrefix(shorter.norm) {
+                return true
+            }
+            if (shorter.bubble.isTopClipped || shorter.bubble.isBottomClipped) && longer.norm.contains(shorter.norm) {
+                return true
+            }
+        }
+
+        // Tolerate tiny Vision OCR 1-2 character jitter on longer bubbles (>= 10 normalized chars)
+        if min(a.norm.count, b.norm.count) >= 10 {
+            let sim = diceBigramSimilarity(a.norm, b.norm)
+            if sim >= 0.86 {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func upgradeSlice(entriesStart: Int, frame: [Entry], frameStart: Int, count: Int) -> Int {
+        var upgraded = 0
+        for i in 0..<count {
+            let eIdx = entriesStart + i
+            let candidate = frame[frameStart + i]
+            let existing = entries[eIdx]
+            let existingClipped = existing.bubble.isTopClipped || existing.bubble.isBottomClipped
+            let candidateClipped = candidate.bubble.isTopClipped || candidate.bubble.isBottomClipped
+
+            var merged = existing
+            var changed = false
+
+            // Prefer unclipped bubble, or longer text when clipping state is equal.
+            if (existingClipped && !candidateClipped && candidate.norm.count >= existing.norm.count)
+                || (existingClipped == candidateClipped && candidate.bubble.text.count > existing.bubble.text.count + 1)
+            {
+                merged.bubble.text = candidate.bubble.text
+                merged.bubble.isTopClipped = candidate.bubble.isTopClipped
+                merged.bubble.isBottomClipped = candidate.bubble.isBottomClipped
+                merged.norm = candidate.norm
+                changed = true
+            }
+            if merged.bubble.senderLabel == nil, let label = candidate.bubble.senderLabel {
+                merged.bubble.senderLabel = label
+                changed = true
+            }
+            if merged.bubble.timeLabel == nil, let time = candidate.bubble.timeLabel {
+                merged.bubble.timeLabel = time
+                changed = true
+            }
+            if changed {
+                entries[eIdx] = merged
+                upgraded += 1
+            }
+        }
+        return upgraded
+    }
+
+    private func diceBigramSimilarity(_ a: String, _ b: String) -> Double {
+        let ca = Array(a)
+        let cb = Array(b)
+        guard ca.count >= 2 && cb.count >= 2 else { return a == b ? 1.0 : 0.0 }
+        var bagA: [String: Int] = [:]
+        for i in 0..<(ca.count - 1) {
+            let gram = String([ca[i], ca[i + 1]])
+            bagA[gram, default: 0] += 1
+        }
+        var overlap = 0
+        for i in 0..<(cb.count - 1) {
+            let gram = String([cb[i], cb[i + 1]])
+            if let rem = bagA[gram], rem > 0 {
+                overlap += 1
+                bagA[gram] = rem - 1
+            }
+        }
+        return (2.0 * Double(overlap)) / Double((ca.count - 1) + (cb.count - 1))
+    }
+}
