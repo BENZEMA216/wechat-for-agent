@@ -33,6 +33,10 @@ struct MainPopoverView: View {
                         basketBanner
                     }
 
+                    if !state.collectedBatches.isEmpty {
+                        collectedBatchBanner
+                    }
+
                     companionStatusCard
                     scopeAndPrivacyRow
                     recentChatsSection
@@ -49,6 +53,7 @@ struct MainPopoverView: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
             state.refreshAllState()
+            state.refreshShareSlotStatusesAsync()
         }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             handleFileDrop(providers)
@@ -241,16 +246,87 @@ struct MainPopoverView: View {
         return "已收入「\(title)」· \(parts.joined(separator: " + "))"
     }
 
+    // MARK: - Multi-Batch (>100 条) Banner
+
+    private var collectedBatchBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "square.stack.3d.up.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(Palette.greenDeep)
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text("分批收集进行中 · \(state.collectedBatches.count) 批 / \(state.collectedRawMessageCount) 条")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .lineLimit(1)
+                Text(state.collectedTitleDraft.isEmpty ? "继续在微信多选转发下一批" : "「\(state.collectedTitleDraft)」· 合并时自动去重")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer(minLength: 0)
+            Button {
+                state.revealBatchBar()
+            } label: {
+                Text("展开浮条")
+                    .font(.system(size: 11, weight: .semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(Palette.green)
+            .controlSize(.small)
+            .help("重新显示分批收集浮条（不切换当前窗口）")
+        }
+        .padding(11)
+        .background(Palette.green.opacity(0.10), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(Palette.green.opacity(0.35), lineWidth: 0.9)
+        )
+    }
+
     // MARK: - Companion & Ambient Status Card
 
     private var companionStatusCard: some View {
         VStack(alignment: .leading, spacing: 9) {
+            Button(action: onOpenSettings) {
+                HStack(spacing: 10) {
+                    Circle()
+                        .fill(shareSlotDotColor)
+                        .frame(width: 8, height: 8)
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        HStack(spacing: 6) {
+                            Text("微信原生转发")
+                                .font(.system(size: 12.5, weight: .semibold))
+                            Text("多选 → 合并转发 → 转发到其他应用")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Palette.green.opacity(0.13), in: Capsule())
+                                .foregroundStyle(Palette.greenDeep)
+                                .lineLimit(1)
+                        }
+                        Text(shareSlotSubtitle)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("微信 4.1.13+：多选消息 → 合并转发 → 转发到其他应用 → 选「复制到 Codex」等入口；点此管理入口")
+
+            Divider().opacity(0.45)
+
             HStack(spacing: 10) {
                 Circle()
                     .fill(companionDotColor)
                     .frame(width: 8, height: 8)
                 VStack(alignment: .leading, spacing: 1.5) {
-                    Text("微信贴窗悬浮条 + ⌘C 秒捕")
+                    Text("轻场景 · ⌘C 秒捕 + 贴窗悬浮条")
                         .font(.system(size: 12.5, weight: .semibold))
                     Text(companionSubtitle)
                         .font(.system(size: 10.5))
@@ -355,6 +431,28 @@ struct MainPopoverView: View {
 
     private var companionDotColor: Color {
         (state.settings.companionDockEnabled || state.settings.clipboardAutoWatchEnabled) ? .green : .secondary
+    }
+
+    private var shareSlotDotColor: Color {
+        let statuses = state.shareSlotStatuses
+        if statuses.isEmpty { return .secondary }
+        if statuses.contains(where: { $0.state == .enabled }) { return .green }
+        return .orange
+    }
+
+    private var shareSlotSubtitle: String {
+        let statuses = state.shareSlotStatuses
+        guard !statuses.isEmpty else { return "正在检测微信转发菜单入口…" }
+        let enabled = statuses.filter { $0.state == .enabled }
+        if enabled.isEmpty {
+            return statuses.allSatisfy { $0.state == .notRegistered }
+                ? "转发入口未注册 · 点此在设置里重新注册"
+                : "转发入口未启用 · 点此在设置里打开"
+        }
+        if enabled.count == statuses.count {
+            return "已启用：复制到 Codex / 分批收集 / 带场景 / 仅存 Context"
+        }
+        return "已启用 \(enabled.count)/\(statuses.count)：" + enabled.map(\.shortName).joined(separator: " / ")
     }
 
     private var companionSubtitle: String {

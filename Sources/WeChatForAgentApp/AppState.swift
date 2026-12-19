@@ -3,8 +3,12 @@ import Combine
 import Foundation
 import WeChatCaptureEngine
 import WeChatForAgentCore
+import WeChatShareKit
 
-/// Central app state for WeChat for Agent v0.3.
+/// Central app state for WeChat for Agent v0.4.
+///
+/// v0.4 adds the native WeChat Share Extension inbox (多选 → 合并转发 → 转发到其他应用):
+/// `复制到 Codex` / `分批收集超100条` / `带场景发给 Codex` / `仅存进 Context` (see `handleIncomingShareBatch`).
 ///
 /// Delivery contract (A1 + A2):
 /// - Every DEFAULT action is copy-to-clipboard + non-activating toast. Nothing here activates
@@ -49,10 +53,23 @@ final class AppState: ObservableObject {
     @Published var basketTitle: String = ""
     @Published var basketPreview: String = ""
 
+    // v0.4 · Native WeChat Share Extension
+    @Published var scenePresets: [ScenePreset] = []
+    @Published var selectedBatchSceneID: String = ScenePreset.plainID
+    @Published var collectedBatches: [CollectedShareBatch] = []
+    @Published var collectedTitleDraft: String = ""
+    @Published var shareSlotStatuses: [ShareSlotStatus] = []
+    @Published var pendingSceneForward: PendingSceneForward? = nil
+    @Published var isUpdatingShareSlots: Bool = false
+
     let archiveCoordinator = ArchiveCoordinator()
     let collector: AmbientWeChatCollector
     let unifiedRepository = UnifiedWeChatRepository()
     let clipboardWatcher = WeChatClipboardWatcher()
+    let shareInboxWatcher = ShareInboxWatcher()
+    let shareBatchCollector = ShareBatchCollector()
+    let scenePresetStore = ScenePresetStore()
+    let shareExtensionManager = ShareExtensionManager()
 
     private let settingsStore = SettingsStore()
     private let parser = ClipboardAndFileParser()
@@ -62,6 +79,9 @@ final class AppState: ObservableObject {
     private var overlayTask: Task<Void, Never>?
     private var chatsRefreshGeneration: UInt64 = 0
     private var watcherAttachmentsDirectory: URL?
+    /// Last title auto-filled into `collectedTitleDraft`, so user edits are never overwritten by new batches.
+    private var lastAutoCollectedTitle: String = ""
+    private var shareSlotRefreshGeneration: UInt64 = 0
 
     private static let codexDeepLinkPrompt = "请阅读并分析以下微信聊天记录："
     /// Upper bound of messages written into a materialized `exports/<slug>.md` for Raw Memory / external sessions.
@@ -77,6 +97,11 @@ final class AppState: ObservableObject {
     var onDockStateChanged: (() -> Void)?
     /// Wired by the app delegate to `WeChatCompanionDockController.resetOffset()`.
     var onResetDockOffset: (() -> Void)?
+    /// Share Extension floating panels (owned by the app delegate; all non-activating).
+    var onShowBatchBar: (() -> Void)?
+    var onHideBatchBar: (() -> Void)?
+    var onShowScenePicker: (() -> Void)?
+    var onHideScenePicker: (() -> Void)?
 
     init() {
         let loaded = settingsStore.load()
@@ -99,6 +124,10 @@ final class AppState: ObservableObject {
         refreshAllState()
         collector.start()
         applyClipboardWatcherSettings()
+
+        scenePresets = scenePresetStore.load()
+        startShareInbox()
+        refreshShareSlotStatusesAsync()
     }
 
     var filteredChats: [ExportedChatSummary] {
@@ -1197,5 +1226,561 @@ final class AppState: ObservableObject {
         } catch {
             return nil
         }
+    }
+}
+
+// MARK: - v0.4 · Native WeChat Share Extension (多选 → 合并转发 → 转发到其他应用)
+
+extension AppState {
+    enum BatchDeliveryMode: Sendable {
+        /// Scene prompt + full clean bundle → clipboard (default, never switches windows).
+        case copyText
+        /// Scene prompt + `@~/RawContext/WeChat/...md` → clipboard.
+        case copyFileRef
+        /// Explicit only: clipboard fallback + `codex://new?prompt=...`.
+        case openCodex
+    }
+
+    var collectedRawMessageCount: Int {
+        collectedBatches.reduce(0) { $0 + $1.messageCount }
+    }
+
+    var collectedAttachmentCount: Int {
+        collectedBatches.reduce(0) { $0 + $1.attachments.count }
+    }
+
+    var selectedBatchScene: ScenePreset {
+        scenePresets.first { $0.id == selectedBatchSceneID }
+            ?? scenePresets.first
+            ?? ScenePreset.defaults[0]
+    }
+
+    // MARK: Inbox Wiring
+
+    fileprivate func startShareInbox() {
+        shareInboxWatcher.onBatchReady = { [weak self] incoming in
+            self?.handleIncomingShareBatch(incoming)
+        }
+        shareInboxWatcher.onBatchFailed = { [weak self] action, message in
+            self?.showOverlayFlash(
+                title: "微信转发处理失败（\(action.shortName)）",
+                subtitle: message,
+                isError: true,
+                durationSeconds: 2.8
+            )
+        }
+        shareInboxWatcher.start(
+            attachmentsRootProvider: { [weak self] in
+                (self?.settings.exportDirectoryURL ?? AppSettings().exportDirectoryURL)
+                    .appendingPathComponent("attachments", isDirectory: true)
+            },
+            selfNamesProvider: { [weak self] in self?.settings.selfNames ?? [] },
+            titleHintProvider: { [weak self] in
+                Self.shareTitleHint(self?.collector.currentWeChatWindowTitle)
+            }
+        )
+    }
+
+    nonisolated private static func shareTitleHint(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        if trimmed == "微信" || trimmed.lowercased() == "wechat" { return nil }
+        return trimmed
+    }
+
+    // MARK: Incoming Share Dispatch
+
+    func handleIncomingShareBatch(_ incoming: ShareInboxWatcher.IncomingShareBatch) {
+        switch incoming.manifest.action {
+        case .copyToCodex:
+            handleShareCopyToCodex(incoming.parsed)
+        case .collectBatch:
+            handleShareCollectBatch(incoming)
+        case .sendToCodex:
+            handleShareSendToCodex(incoming)
+        case .archiveOnly:
+            handleShareArchiveOnly(incoming.parsed)
+        }
+    }
+
+    /// `复制到 Codex`: clipboard + non-activating toast first (instant), archive in the background.
+    private func handleShareCopyToCodex(_ parsed: ParsedNativeForward) {
+        let title = parsed.title
+        let messages = parsed.messages.filter { !$0.isGapMarker }
+        let attachmentURLs = parsed.attachments.map(\.fileURL)
+        let bundle = CodexDeliveryHelper.formatClipboardBundle(
+            title: title,
+            messages: messages,
+            attachments: attachmentURLs,
+            redaction: settings.defaultRedaction
+        )
+        copyToPasteboard(bundle.text)
+        playSuccessSoundIfEnabled()
+
+        let excluded = isExcludedTitle(title)
+        let canArchive = !messages.isEmpty && !excluded
+        showOverlayFlash(
+            title: "已复制微信转发「\(title)」· \(Self.countLabel(messages.count, attachments: attachmentURLs.count))",
+            subtitle: canArchive
+                ? "已自动沉淀到 Context，直接 ⌘V 给 Codex"
+                : (excluded ? "已写入剪贴板（该会话在屏蔽名单，未归档）" : "已写入剪贴板，直接 ⌘V 给 Codex"),
+            isError: false,
+            durationSeconds: 2.0
+        )
+        if canArchive {
+            archiveDraftInBackground(Self.shareDraft(from: parsed))
+        }
+    }
+
+    /// `分批收集超100条`: appends into the multi-batch collector and shows the floating batch bar.
+    private func handleShareCollectBatch(_ incoming: ShareInboxWatcher.IncomingShareBatch) {
+        let batch = shareBatchCollector.appendBatch(
+            incoming.parsed,
+            batchID: incoming.manifest.batchID,
+            receivedAt: incoming.manifest.createdAt
+        )
+        syncCollectedBatches()
+        onShowBatchBar?()
+        let index = (collectedBatches.firstIndex { $0.id == batch.id } ?? (collectedBatches.count - 1)) + 1
+        showOverlayFlash(
+            title: "已收第 \(index) 批「\(batch.title)」(+\(batch.messageCount) 条)",
+            subtitle: "可继续在微信多选转发下一批，或点浮条一键合并",
+            isError: false,
+            durationSeconds: 2.0
+        )
+    }
+
+    /// `带场景发给 Codex`: archive (so `@path` is durable) + clipboard fallback, then the scene picker.
+    private func handleShareSendToCodex(_ incoming: ShareInboxWatcher.IncomingShareBatch) {
+        let parsed = incoming.parsed
+        let messages = parsed.messages.filter { !$0.isGapMarker }
+        let attachmentURLs = parsed.attachments.map(\.fileURL)
+        let bundle = CodexDeliveryHelper.formatClipboardBundle(
+            title: parsed.title,
+            messages: messages,
+            attachments: attachmentURLs,
+            redaction: settings.defaultRedaction
+        )
+        // Fail-safe: content is on the clipboard even if the user dismisses the picker.
+        copyToPasteboard(bundle.text)
+
+        let shouldArchive = !messages.isEmpty && !isExcludedTitle(parsed.title)
+        let draft = Self.shareDraft(from: parsed)
+        Task { [weak self] in
+            guard let self else { return }
+            var fileURL: URL? = nil
+            if shouldArchive {
+                fileURL = try? await self.archiveDraft(draft).summary.fileURL
+                self.refreshExportedChatsAsync()
+            }
+            self.pendingSceneForward = PendingSceneForward(
+                id: incoming.manifest.batchID,
+                title: parsed.title,
+                messageCount: messages.count,
+                attachmentCount: attachmentURLs.count,
+                fileURL: fileURL,
+                bundleText: bundle.text,
+                attachments: attachmentURLs
+            )
+            self.onShowScenePicker?()
+        }
+    }
+
+    /// `仅存进 Context`: silent archive. NEVER touches `NSPasteboard.general`.
+    private func handleShareArchiveOnly(_ parsed: ParsedNativeForward) {
+        let title = parsed.title
+        let count = parsed.messages.filter { !$0.isGapMarker }.count
+        guard count > 0 else {
+            showOverlayFlash(
+                title: "「\(title)」里没有可存的文字消息",
+                subtitle: "附件已保存到本地 attachments 目录，未改剪贴板",
+                isError: false
+            )
+            return
+        }
+        guard !isExcludedTitle(title) else {
+            showOverlayFlash(
+                title: "「\(title)」在屏蔽名单中，未存入",
+                subtitle: "可在 设置 → 屏蔽名单 中移除，未改剪贴板",
+                isError: true,
+                durationSeconds: 2.4
+            )
+            return
+        }
+        let draft = Self.shareDraft(from: parsed)
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                _ = try await self.archiveDraft(draft)
+                self.refreshExportedChatsAsync()
+                self.showOverlayFlash(
+                    title: "已存入 Context「\(title)」· \(count) 条",
+                    subtitle: "未改剪贴板，可在 Codex 中直接用 Skill 查询",
+                    isError: false,
+                    durationSeconds: 2.0
+                )
+            } catch {
+                self.showOverlayFlash(title: "存入 Context 失败", subtitle: error.localizedDescription, isError: true)
+            }
+        }
+    }
+
+    // MARK: Multi-Batch Collector (>100 messages)
+
+    func syncCollectedBatches() {
+        let batches = shareBatchCollector.batches
+        if collectedBatches != batches { collectedBatches = batches }
+        let auto = shareBatchCollector.effectiveTitle
+        let draft = collectedTitleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if batches.isEmpty {
+            collectedTitleDraft = ""
+            lastAutoCollectedTitle = ""
+        } else if draft.isEmpty || draft == lastAutoCollectedTitle {
+            // Only auto-fill while the user has not typed their own title.
+            collectedTitleDraft = auto
+            lastAutoCollectedTitle = auto
+        }
+    }
+
+    func revealBatchBar() {
+        guard !collectedBatches.isEmpty else { return }
+        onShowBatchBar?()
+    }
+
+    func collapseBatchBar() {
+        onHideBatchBar?()
+    }
+
+    func removeCollectedBatch(id: String) {
+        shareBatchCollector.removeBatch(id: id)
+        syncCollectedBatches()
+        if collectedBatches.isEmpty {
+            onHideBatchBar?()
+        }
+    }
+
+    func clearCollectedBatches() {
+        shareBatchCollector.clear()
+        syncCollectedBatches()
+        onHideBatchBar?()
+    }
+
+    /// Merges every collected batch (auto-dedups overlaps), archives it, composes the selected scene,
+    /// and copies it. Only `.openCodex` opens `codex://`; the other modes never switch windows.
+    func deliverCollectedBatches(mode: BatchDeliveryMode) {
+        guard !shareBatchCollector.isEmpty else {
+            showOverlayFlash(title: "还没有收集到批次", subtitle: "在微信多选 → 合并转发 → 选「分批收集超100条」", isError: true)
+            return
+        }
+        let typedTitle = collectedTitleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        shareBatchCollector.setSessionTitle(typedTitle.isEmpty ? nil : typedTitle)
+        guard let merged = shareBatchCollector.buildMergedResult() else { return }
+
+        let deliveredIDs = shareBatchCollector.batches.map(\.id)
+        let batchCount = deliveredIDs.count
+        let draft = merged.draft
+        let title = draft.title
+        let messages = draft.messages.filter { !$0.isGapMarker }
+        let finalCount = messages.count
+        let dedup = merged.deduplicatedCount
+        let attachmentURLs = merged.attachments.map(\.fileURL)
+        let preset = selectedBatchScene
+        let bundle = CodexDeliveryHelper.formatClipboardBundle(
+            title: title,
+            messages: messages,
+            attachments: attachmentURLs,
+            redaction: settings.defaultRedaction
+        )
+        let shouldArchive = !messages.isEmpty && !isExcludedTitle(title)
+        let headline = dedup > 0
+            ? "已合并 \(batchCount) 批 · \(finalCount) 条（自动去重 \(dedup) 条）"
+            : "已合并 \(batchCount) 批 · \(finalCount) 条"
+
+        let finish: () -> Void = { [weak self] in
+            guard let self else { return }
+            let remaining = Set(self.shareBatchCollector.batches.map(\.id))
+            if remaining.isSubset(of: Set(deliveredIDs)) {
+                self.shareBatchCollector.clear()
+            } else {
+                // A new batch arrived while archiving: keep it, drop only what was delivered.
+                for id in deliveredIDs { self.shareBatchCollector.removeBatch(id: id) }
+            }
+            self.syncCollectedBatches()
+            if self.collectedBatches.isEmpty { self.onHideBatchBar?() }
+            self.refreshExportedChatsAsync()
+        }
+
+        if mode == .copyText {
+            // Instant path: clipboard + toast first, archive in the background.
+            copyToPasteboard(preset.composePrompt(for: bundle.text))
+            playSuccessSoundIfEnabled()
+            showOverlayFlash(
+                title: headline,
+                subtitle: preset.id == ScenePreset.plainID
+                    ? "已写入剪贴板并沉淀到 Context，直接 ⌘V 给 Codex"
+                    : "已带「\(preset.name)」场景写入剪贴板，直接 ⌘V 给 Codex",
+                isError: false,
+                durationSeconds: 2.2
+            )
+            if shouldArchive { archiveDraftInBackground(draft) }
+            finish()
+            return
+        }
+
+        // Clipboard fallback first so nothing is lost even if archiving fails.
+        copyToPasteboard(preset.composePrompt(for: bundle.text))
+        Task { [weak self] in
+            guard let self else { return }
+            var fileURL: URL? = nil
+            if shouldArchive {
+                do {
+                    fileURL = try await self.archiveDraft(draft).summary.fileURL
+                } catch {
+                    self.showOverlayFlash(title: "合并归档失败", subtitle: "正文已复制到剪贴板：\(error.localizedDescription)", isError: true)
+                    return
+                }
+            }
+            switch mode {
+            case .copyText:
+                break
+            case .copyFileRef:
+                if let fileURL {
+                    let payload = Self.fileRefPayload(fileURL: fileURL, attachments: attachmentURLs)
+                    self.copyToPasteboard(preset.composePrompt(for: payload))
+                }
+                self.playSuccessSoundIfEnabled()
+                self.showOverlayFlash(
+                    title: headline,
+                    subtitle: fileURL != nil ? "已复制 @路径，直接 ⌘V 给 Codex" : "未归档（屏蔽名单），已复制正文",
+                    isError: false,
+                    durationSeconds: 2.2
+                )
+            case .openCodex:
+                self.openSceneDeepLink(
+                    preset: preset,
+                    fileURL: fileURL,
+                    attachments: attachmentURLs,
+                    bundleText: bundle.text,
+                    title: title,
+                    toastTitle: headline
+                )
+            }
+            finish()
+        }
+    }
+
+    // MARK: Scene Picker (`带场景发给 Codex`)
+
+    func confirmSceneForward(preset: ScenePreset, openInCodex: Bool) {
+        guard let pending = pendingSceneForward else {
+            onHideScenePicker?()
+            return
+        }
+        pendingSceneForward = nil
+        onHideScenePicker?()
+
+        // Clipboard always gets the full content (or `@path` when the user prefers file refs).
+        let clipboardBody: String
+        if settings.clipboardOutputMode == .codexFileRef, let fileURL = pending.fileURL {
+            clipboardBody = Self.fileRefPayload(fileURL: fileURL, attachments: pending.attachments)
+        } else {
+            clipboardBody = pending.bundleText
+        }
+        copyToPasteboard(preset.composePrompt(for: clipboardBody))
+
+        let headline = "「\(pending.title)」· \(Self.countLabel(pending.messageCount, attachments: pending.attachmentCount))"
+        if openInCodex {
+            openSceneDeepLink(
+                preset: preset,
+                fileURL: pending.fileURL,
+                attachments: pending.attachments,
+                bundleText: pending.bundleText,
+                title: pending.title,
+                toastTitle: "已带「\(preset.name)」在 Codex 打开\(headline)"
+            )
+        } else {
+            playSuccessSoundIfEnabled()
+            showOverlayFlash(
+                title: "已带「\(preset.name)」复制\(headline)",
+                subtitle: "已写入剪贴板，不切换当前窗口，直接 ⌘V 给 Codex",
+                isError: false,
+                durationSeconds: 2.0
+            )
+        }
+    }
+
+    /// `Esc`: content is already archived and on the clipboard, so just close.
+    func dismissScenePicker() {
+        let hadPending = pendingSceneForward != nil
+        pendingSceneForward = nil
+        onHideScenePicker?()
+        if hadPending {
+            showOverlayFlash(title: "已收起场景选择", subtitle: "内容已存入 Context 并在剪贴板中，可直接 ⌘V", isError: false)
+        }
+    }
+
+    private func openSceneDeepLink(
+        preset: ScenePreset,
+        fileURL: URL?,
+        attachments: [URL],
+        bundleText: String,
+        title: String,
+        toastTitle: String
+    ) {
+        let basePrompt = preset.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = basePrompt.isEmpty ? Self.codexDeepLinkPrompt : basePrompt
+        let url: URL?
+        if let fileURL {
+            let payload = Self.fileRefPayload(fileURL: fileURL, attachments: attachments)
+            url = CodexDeliveryHelper.codexDeepLinkURL(promptPrefix: "\(prefix)\n\n\(payload)")
+        } else {
+            url = CodexDeliveryHelper.codexDeepLinkURL(promptPrefix: prefix, inlineSnippet: bundleText)
+        }
+        guard let url else {
+            showOverlayFlash(title: "无法生成 Codex 链接", subtitle: "内容已复制到剪贴板，可手动 ⌘V", isError: true)
+            return
+        }
+        if NSWorkspace.shared.open(url) {
+            playSuccessSoundIfEnabled()
+            showOverlayFlash(title: toastTitle, subtitle: "正文也已复制到剪贴板作为兜底", isError: false)
+        } else {
+            showOverlayFlash(title: "未找到 Codex「\(title)」", subtitle: "内容已复制到剪贴板，可手动 ⌘V", isError: true)
+        }
+    }
+
+    // MARK: Share Extension Slots (`pluginkit`, always off the main actor)
+
+    func refreshShareSlotStatusesAsync() {
+        shareSlotRefreshGeneration &+= 1
+        let generation = shareSlotRefreshGeneration
+        let manager = shareExtensionManager
+        Task { [weak self] in
+            let statuses = await Task.detached(priority: .utility) {
+                Self.queryShareSlotStatuses(manager: manager)
+            }.value
+            guard let self, generation == self.shareSlotRefreshGeneration else { return }
+            if self.shareSlotStatuses != statuses { self.shareSlotStatuses = statuses }
+        }
+    }
+
+    func setShareSlotEnabled(_ slot: ShareSlotStatus, enabled: Bool) {
+        let manager = shareExtensionManager
+        let bundleID = slot.bundleID
+        isUpdatingShareSlots = true
+        Task { [weak self] in
+            let ok = await Task.detached(priority: .userInitiated) {
+                manager.setEnabled(enabled, bundleID: bundleID)
+            }.value
+            guard let self else { return }
+            self.isUpdatingShareSlots = false
+            if !ok {
+                self.showToast("切换「\(slot.shortName)」失败，请先点「重新注册入口」", isError: true)
+            } else {
+                self.showToast(enabled ? "已在微信转发菜单启用「\(slot.shortName)」" : "已从微信转发菜单隐藏「\(slot.shortName)」")
+            }
+            self.refreshShareSlotStatusesAsync()
+        }
+    }
+
+    func registerShareExtensionsNow() {
+        let manager = shareExtensionManager
+        let bundleURL = Bundle.main.bundleURL
+        isUpdatingShareSlots = true
+        Task { [weak self] in
+            let (registered, statuses) = await Task.detached(priority: .userInitiated) { () -> (Int, [ShareSlotStatus]) in
+                let count = manager.registerAppExtensions(in: bundleURL)
+                var states = Self.queryShareSlotStatuses(manager: manager)
+                let defaults = Set(ShareSlotAction.allCases.filter(\.defaultEnabled).map(\.rawValue))
+                var changed = false
+                for slot in states where defaults.contains(slot.actionRawValue) && slot.state == .disabled {
+                    if manager.setEnabled(true, bundleID: slot.bundleID) { changed = true }
+                }
+                if changed { states = Self.queryShareSlotStatuses(manager: manager) }
+                return (count, states)
+            }.value
+            guard let self else { return }
+            self.isUpdatingShareSlots = false
+            self.shareSlotStatuses = statuses
+            let enabled = statuses.filter { $0.state == .enabled }.count
+            if registered == 0 && statuses.allSatisfy({ $0.state == .notRegistered }) {
+                self.showToast("未找到转发入口：请用 build_app.sh --install 安装到 ~/Applications 后再试", isError: true)
+            } else {
+                self.showToast("已注册微信转发入口 · \(enabled)/\(statuses.count) 个已启用")
+            }
+        }
+    }
+
+    nonisolated private static func queryShareSlotStatuses(manager: ShareExtensionManager) -> [ShareSlotStatus] {
+        let actions = ShareSlotAction.allCases
+        let states = manager.queryStates(for: actions.map { $0.extensionBundleID() })
+        return actions.map { action in
+            let bundleID = action.extensionBundleID()
+            return ShareSlotStatus(
+                id: action.rawValue,
+                actionRawValue: action.rawValue,
+                displayName: action.displayName,
+                shortName: action.shortName,
+                bundleID: bundleID,
+                state: states[bundleID] ?? .notRegistered
+            )
+        }
+    }
+
+    // MARK: Scene Presets
+
+    func upsertScenePreset(_ preset: ScenePreset) {
+        do {
+            scenePresets = try scenePresetStore.upsert(preset)
+            showToast("已保存场景「\(preset.name)」")
+        } catch {
+            showToast("保存场景失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func deleteScenePreset(id: String) {
+        do {
+            scenePresets = try scenePresetStore.delete(id: id)
+            if !scenePresets.contains(where: { $0.id == selectedBatchSceneID }) {
+                selectedBatchSceneID = ScenePreset.plainID
+            }
+        } catch {
+            showToast("删除场景失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func resetScenePresets() {
+        do {
+            try scenePresetStore.resetToDefaults()
+            scenePresets = scenePresetStore.load()
+            selectedBatchSceneID = ScenePreset.plainID
+            showToast("场景模板已恢复默认")
+        } catch {
+            showToast("恢复默认失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    // MARK: Pure Helpers
+
+    nonisolated static func shareDraft(from parsed: ParsedNativeForward) -> ChatSessionDraft {
+        ChatSessionDraft(
+            title: parsed.title,
+            isGroup: parsed.isGroup,
+            source: .fileImport,
+            messages: parsed.messages,
+            sourceDetail: "微信原生转发"
+        )
+    }
+
+    nonisolated static func fileRefPayload(fileURL: URL, attachments: [URL]) -> String {
+        var lines = [CodexDeliveryHelper.codexReference(for: fileURL)]
+        if !attachments.isEmpty {
+            lines.append("附件：" + attachments.map { CodexDeliveryHelper.codexReference(for: $0) }.joined(separator: " "))
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    nonisolated static func countLabel(_ count: Int, attachments: Int) -> String {
+        if count == 0, attachments > 0 { return "\(attachments) 个附件" }
+        let attPart = attachments > 0 ? " + \(attachments) 个附件" : ""
+        return "\(count) 条\(attPart)"
     }
 }

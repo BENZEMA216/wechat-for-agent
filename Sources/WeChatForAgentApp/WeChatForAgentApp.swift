@@ -13,6 +13,9 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
     private var quickPickerPanel: QuickPickerPanel?
     private let quickPickerModel = QuickPickerModel()
     private var toastPanel: ToastOverlayPanel?
+    private var batchBarPanel: ShareBatchBarPanel?
+    private var scenePickerPanel: ScenePickerPanel?
+    private let scenePickerModel = ScenePickerModel()
     private var reviewWindow: NSWindow?
     private var settingsWindow: NSWindow?
     private var hotKeyManager: GlobalHotKeyManager?
@@ -58,6 +61,10 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
         dockController.stop()
         hotKeyManager?.unregister()
         quickPickerPanel?.removeKeyMonitor()
+        scenePickerPanel?.removeKeyMonitor()
+        scenePickerPanel?.orderOut(nil)
+        batchBarPanel?.orderOut(nil)
+        appState.shareInboxWatcher.stop()
         appState.clipboardWatcher.stop()
         appState.collector.stop()
     }
@@ -73,7 +80,7 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
             } else {
                 button.title = "W"
             }
-            button.toolTip = "RAW CONTEXT · WeChat for Agent（⌥⇧C 复制当前群 · ⌥⇧W 速选会话）"
+            button.toolTip = "RAW CONTEXT · WeChat for Agent（微信多选 → 转发到其他应用 · ⌥⇧C 复制当前群 · ⌥⇧W 速选会话）"
             button.action = #selector(togglePopover(_:))
             button.target = self
         }
@@ -114,6 +121,100 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
         }
         appState.onResetDockOffset = { [weak self] in
             self?.dockController.resetOffset()
+        }
+        appState.onShowBatchBar = { [weak self] in
+            self?.showBatchBar()
+        }
+        appState.onHideBatchBar = { [weak self] in
+            self?.batchBarPanel?.orderOut(nil)
+        }
+        appState.onShowScenePicker = { [weak self] in
+            self?.showScenePicker()
+        }
+        appState.onHideScenePicker = { [weak self] in
+            self?.scenePickerPanel?.orderOut(nil)
+        }
+        // A share may have been drained during AppState.init (before these callbacks existed): catch up.
+        if appState.pendingSceneForward != nil { showScenePicker() }
+        if !appState.collectedBatches.isEmpty { showBatchBar() }
+        appState.shareInboxWatcher.drainReadyBatches()
+    }
+
+    // MARK: - Share Extension Panels (Non-Activating)
+
+    /// Screen of whatever app the user is in (usually WeChat right after a share), without activating anything.
+    private func frontmostAppScreen() -> NSScreen? {
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != myPID {
+            return resolveScreen(forPID: front.processIdentifier)
+        }
+        return nil
+    }
+
+    private func showBatchBar() {
+        guard !appState.collectedBatches.isEmpty else { return }
+        if batchBarPanel == nil {
+            let view = ShareBatchBarView(
+                state: appState,
+                onLayoutChange: { [weak self] in self?.batchBarPanel?.fitToContent() }
+            )
+            let hosting = NSHostingView(rootView: view)
+            hosting.frame = NSRect(x: 0, y: 0, width: 520, height: 150)
+            batchBarPanel = ShareBatchBarPanel(contentView: hosting)
+        }
+        // Never `makeKey` / activate here: WeChat keeps focus so the user can keep multi-selecting.
+        batchBarPanel?.present(preferredScreen: frontmostAppScreen())
+    }
+
+    private func showScenePicker() {
+        guard appState.pendingSceneForward != nil else { return }
+        scenePickerModel.reset()
+        if scenePickerPanel == nil {
+            let view = ScenePickerView(
+                state: appState,
+                model: scenePickerModel,
+                onConfirm: { [weak self] preset, openInCodex in
+                    self?.appState.confirmSceneForward(preset: preset, openInCodex: openInCodex)
+                },
+                onDismiss: { [weak self] in
+                    self?.appState.dismissScenePicker()
+                }
+            )
+            let hosting = NSHostingView(rootView: view)
+            hosting.frame = NSRect(x: 0, y: 0, width: 440, height: 360)
+            let panel = ScenePickerPanel(contentView: hosting)
+            panel.onKeyAction = { [weak self] action in
+                self?.handleScenePickerKeyAction(action)
+            }
+            scenePickerPanel = panel
+        }
+        // Order out regular windows so making the picker key never drags macOS to another Space.
+        settingsWindow?.orderOut(nil)
+        reviewWindow?.orderOut(nil)
+        scenePickerPanel?.present(preferredScreen: frontmostAppScreen())
+    }
+
+    private func handleScenePickerKeyAction(_ action: ScenePickerPanel.KeyAction) {
+        let presets = appState.scenePresets
+        switch action {
+        case .dismiss:
+            appState.dismissScenePicker()
+        case .select(let index):
+            if presets.indices.contains(index) {
+                scenePickerModel.selectedIndex = index
+            }
+        case .moveDown:
+            if !presets.isEmpty {
+                scenePickerModel.selectedIndex = (scenePickerModel.selectedIndex + 1) % presets.count
+            }
+        case .moveUp:
+            if !presets.isEmpty {
+                scenePickerModel.selectedIndex = (scenePickerModel.selectedIndex - 1 + presets.count) % presets.count
+            }
+        case .confirm(let openInCodex):
+            if presets.indices.contains(scenePickerModel.selectedIndex) {
+                appState.confirmSceneForward(preset: presets[scenePickerModel.selectedIndex], openInCodex: openInCodex)
+            }
         }
     }
 

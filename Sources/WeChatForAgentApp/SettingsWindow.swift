@@ -1,5 +1,6 @@
 import SwiftUI
 import WeChatForAgentCore
+import WeChatShareKit
 
 struct SettingsView: View {
     @ObservedObject var state: AppState
@@ -8,9 +9,15 @@ struct SettingsView: View {
     @State private var selfNamesText: String = ""
     @State private var endpointText: String = ""
     @State private var showAdvancedEcosystem = false
+    @State private var showSceneForm = false
+    @State private var sceneEditingID: String? = nil
+    @State private var sceneNameText: String = ""
+    @State private var scenePromptText: String = ""
 
     var body: some View {
         Form {
+            shareExtensionSection
+            scenePresetSection
             instantSendSection
             externalSourcesSection
             ambientAndPrivacySection
@@ -24,6 +31,7 @@ struct SettingsView: View {
         .onAppear {
             syncFieldsFromState()
             state.refreshAllState()
+            state.refreshShareSlotStatusesAsync()
         }
         .onChange(of: state.settings.watchedTitles) { _, newVal in
             let joined = newVal.joined(separator: ", ")
@@ -48,6 +56,211 @@ struct SettingsView: View {
         }
     }
 
+    // MARK: - 0. 微信转发菜单入口（Share Extension）
+
+    private var shareExtensionSection: some View {
+        Section {
+            if state.shareSlotStatuses.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在读取 pluginkit 状态…")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                ForEach(state.shareSlotStatuses) { slot in
+                    shareSlotRow(slot)
+                }
+            }
+            HStack(alignment: .top) {
+                Text("微信 4.1.13+：多选消息 → 合并转发 → 转发到其他应用 → 选对应入口。自动解包原文与原图 / 文件，全程本机处理。入口也可在 系统设置 → 通用 → 登录项与扩展 → 共享 中管理。")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                VStack(alignment: .trailing, spacing: 6) {
+                    Button("重新注册入口") { state.registerShareExtensionsNow() }
+                        .disabled(state.isUpdatingShareSlots)
+                    Button("刷新") { state.refreshShareSlotStatusesAsync() }
+                        .buttonStyle(.borderless)
+                        .font(.system(size: 11))
+                }
+            }
+        } header: {
+            Text("微信转发菜单入口（Share Extension）")
+        }
+    }
+
+    private func shareSlotRow(_ slot: ShareSlotStatus) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(slot.shortName)
+                    .font(.system(size: 12.5, weight: .medium))
+                Text(shareSlotDescription(slot))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            shareStatePill(slot.state)
+            Toggle("", isOn: Binding(
+                get: { slot.state == .enabled },
+                set: { state.setShareSlotEnabled(slot, enabled: $0) }
+            ))
+            .toggleStyle(.switch)
+            .labelsHidden()
+            .controlSize(.small)
+            .disabled(slot.state == .notRegistered || state.isUpdatingShareSlots)
+        }
+    }
+
+    private func shareSlotDescription(_ slot: ShareSlotStatus) -> String {
+        switch ShareSlotAction(rawValue: slot.actionRawValue) {
+        case .copyToCodex: return "复制到剪贴板 + 自动沉淀 Context，不切窗，直接 ⌘V"
+        case .collectBatch: return "超 100 条分多批转发，浮条显示首尾锚点，合并时自动去重"
+        case .sendToCodex: return "弹出场景选择（1–5 / ↵），带 Prompt 在 Codex 打开或仅复制"
+        case .archiveOnly: return "静默存入 Context，不改剪贴板，之后在 Codex 用 Skill 查询"
+        case nil: return slot.bundleID
+        }
+    }
+
+    private func shareStatePill(_ value: ShareExtensionState) -> some View {
+        let (text, tint): (String, Color) = {
+            switch value {
+            case .enabled: return ("已启用", .green)
+            case .disabled: return ("未启用", .orange)
+            case .notRegistered: return ("未注册", .secondary)
+            }
+        }()
+        return Text(text)
+            .font(.system(size: 10, weight: .semibold))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(tint.opacity(0.14), in: Capsule())
+            .foregroundStyle(tint)
+            .fixedSize()
+    }
+
+    // MARK: - 0b. 场景 Prompt 模板
+
+    private var scenePresetSection: some View {
+        Section {
+            ForEach(state.scenePresets) { preset in
+                HStack(alignment: .top, spacing: 9) {
+                    Image(systemName: preset.icon.isEmpty ? "text.bubble" : preset.icon)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.green)
+                        .frame(width: 18)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(preset.name)
+                                .font(.system(size: 12.5, weight: .medium))
+                            if preset.isBuiltIn {
+                                Text("内置")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background(Color.primary.opacity(0.07), in: Capsule())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Text(preset.prompt.isEmpty ? "仅原文，不加引导词" : preset.prompt)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 6)
+                    Button("编辑") { beginEditingScene(preset) }
+                        .buttonStyle(.borderless)
+                        .font(.system(size: 11))
+                    if !preset.isBuiltIn {
+                        Button("删除") { state.deleteScenePreset(id: preset.id) }
+                            .buttonStyle(.borderless)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.red)
+                    } else if preset != ScenePreset.defaults.first(where: { $0.id == preset.id }) {
+                        Button("恢复") { state.deleteScenePreset(id: preset.id) }
+                            .buttonStyle(.borderless)
+                            .font(.system(size: 11))
+                            .help("恢复为内置默认文案")
+                    }
+                }
+            }
+
+            if showSceneForm {
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField("场景名称，例如：生成周报", text: $sceneNameText)
+                        .textFieldStyle(.roundedBorder)
+                    TextField("Prompt（留空 = 仅原文），会放在聊天记录前面", text: $scenePromptText, axis: .vertical)
+                        .textFieldStyle(.roundedBorder)
+                        .lineLimit(2...5)
+                    HStack {
+                        if !scenePromptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Text("预览：\(TextSanitizer.singleLine(scenePromptText)) … [微信聊天 · …]")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Button("取消") { resetSceneForm() }
+                        Button(sceneEditingID == nil ? "添加" : "保存") { saveSceneForm() }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(sceneNameText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+
+            HStack {
+                Text("用于「带场景发给 Codex」与分批浮条；Prompt 会拼在聊天记录 / @路径前面")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if !showSceneForm {
+                    Button("+ 新增场景") {
+                        resetSceneForm()
+                        showSceneForm = true
+                    }
+                }
+                Button("恢复默认") { state.resetScenePresets() }
+            }
+        } header: {
+            Text("场景 Prompt 模板")
+        }
+    }
+
+    private func beginEditingScene(_ preset: ScenePreset) {
+        sceneEditingID = preset.id
+        sceneNameText = preset.name
+        scenePromptText = preset.prompt
+        showSceneForm = true
+    }
+
+    private func resetSceneForm() {
+        sceneEditingID = nil
+        sceneNameText = ""
+        scenePromptText = ""
+        showSceneForm = false
+    }
+
+    private func saveSceneForm() {
+        let name = sceneNameText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        let prompt = scenePromptText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existing = sceneEditingID.flatMap { id in state.scenePresets.first { $0.id == id } }
+        let preset = ScenePreset(
+            id: existing?.id ?? "",
+            name: name,
+            icon: existing?.icon ?? "sparkles",
+            prompt: prompt,
+            isBuiltIn: existing?.isBuiltIn ?? false
+        )
+        state.upsertScenePreset(preset)
+        resetSceneForm()
+    }
+
     // MARK: - 1. 微信内秒发
 
     private var instantSendSection: some View {
@@ -63,7 +276,7 @@ struct SettingsView: View {
                 Button("重置贴窗条位置") { state.resetDockOffset() }
             }
         } header: {
-            Text("微信内秒发（体验 1）")
+            Text("轻场景 2 步快发（⌘C 贴窗条 · ⌥⇧C · ⌥⇧W）")
         }
     }
 
