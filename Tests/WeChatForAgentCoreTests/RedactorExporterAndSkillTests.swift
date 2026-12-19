@@ -136,19 +136,7 @@ final class RedactorExporterAndSkillTests: XCTestCase {
         XCTAssertNil(RawMemoryBridge.validatedLoopbackEndpoint("http://127.0.0.1:8765/other"))
     }
 
-    func testAutoScrollerGeometryAndRecognizerBubbles() {
-        let ctx = AutoScroller.StepContext(
-            windowFrame: CGRect(x: 100, y: 100, width: 1000, height: 800),
-            paneLeft: 0.30,
-            inputFloor: 0.20
-        )
-        // Scroll point must lie inside the right chat pane, never in the left sidebar (< 400) or bottom input (> 740)
-        XCTAssertGreaterThan(ctx.scrollPoint.x, 500)
-        XCTAssertLessThan(ctx.scrollPoint.x, 1000)
-        XCTAssertGreaterThan(ctx.scrollPoint.y, 220)
-        XCTAssertLessThan(ctx.scrollPoint.y, 650)
-        XCTAssertGreaterThanOrEqual(ctx.stepScrollPixels, 140)
-
+    func testRecognizerBubblesAndPendingSenderOrder() {
         let recognizer = WeChatFrameRecognizer()
         let obs: [WeChatFrameRecognizer.ObsItem] = [
             .init(text: "昨天 14:30", x: 0.58, y: 0.80, w: 0.14, h: 0.025, confidence: 0.98, isGreen: false),
@@ -174,6 +162,61 @@ final class RedactorExporterAndSkillTests: XCTestCase {
         XCTAssertEqual(pendingBubbles.map(\.text), ["收到", "马上发你"])
         XCTAssertEqual(pendingBubbles[0].side, .peer)
         XCTAssertEqual(pendingBubbles[1].side, .selfUser)
+    }
+
+    @MainActor
+    func testNotificationBannerParsingAndAmbientPolicy() {
+        // Group notification with [2条] prefix and sender colon
+        let groupMsg = WeChatNotificationSensor.parseBannerLines([
+            "微信",
+            "产品需求群(18)",
+            "[2条] Alice: 今晚十点前确认登录页改版",
+            "现在",
+        ])
+        XCTAssertNotNil(groupMsg)
+        XCTAssertEqual(groupMsg?.sessionTitle, "产品需求群")
+        XCTAssertEqual(groupMsg?.isGroup, true)
+        XCTAssertEqual(groupMsg?.sender, "Alice")
+        XCTAssertEqual(groupMsg?.text, "今晚十点前确认登录页改版")
+
+        // DM prose starting with "注意：" must stay a DM from the contact, not fake sender "注意"
+        let dmProse = WeChatNotificationSensor.parseBannerLines([
+            "微信",
+            "张三",
+            "注意：明天上午十点开会",
+        ])
+        XCTAssertNotNil(dmProse)
+        XCTAssertEqual(dmProse?.isGroup, false)
+        XCTAssertEqual(dmProse?.sender, "张三")
+        XCTAssertEqual(dmProse?.text, "注意：明天上午十点开会")
+
+        // Message body starting with "微信，" must not be dropped as an app label
+        let wechatBody = WeChatNotificationSensor.parseBannerLines([
+            "微信",
+            "张三",
+            "微信，刚才那个链接打不开",
+        ])
+        XCTAssertNotNil(wechatBody)
+        XCTAssertEqual(wechatBody?.text, "微信，刚才那个链接打不开")
+
+        // Masked lock-screen body must be ignored
+        let masked = WeChatNotificationSensor.parseBannerLines([
+            "微信",
+            "张三",
+            "你收到了一条消息",
+        ])
+        XCTAssertNil(masked)
+
+        // Ambient policy: blacklist overrides all; whitelist restricts strictly
+        var settings = AppSettings()
+        settings.excludedTitles = ["家人群"]
+        XCTAssertTrue(settings.allowsAmbientCapture(forTitle: "产品需求群"))
+        XCTAssertFalse(settings.allowsAmbientCapture(forTitle: "家人群"))
+
+        settings.captureScopeMode = .whitelistOnly
+        settings.watchedTitles = ["产品需求群"]
+        XCTAssertTrue(settings.allowsAmbientCapture(forTitle: "产品需求群(18)"))
+        XCTAssertFalse(settings.allowsAmbientCapture(forTitle: "闲聊群"))
     }
 
     func testCJKAdjacentAPIKeyAscendingPlaceholdersAndSenderRedaction() {
@@ -256,44 +299,104 @@ final class RedactorExporterAndSkillTests: XCTestCase {
         XCTAssertNotEqual(TextSanitizer.safeFileSlug(for: longA), TextSanitizer.safeFileSlug(for: longB))
     }
 
-    @MainActor
-    func testAutoScrollerInitialProbeFlipSignOnce() {
-        let scroller = AutoScroller()
-        XCTAssertFalse(scroller.isInvertedSign)
-        XCTAssertTrue(scroller.tryFlipSignForInitialProbe())
-        XCTAssertTrue(scroller.isInvertedSign)
-        XCTAssertFalse(scroller.tryFlipSignForInitialProbe())
-        scroller.observeStitchDirection(.up)
-        XCTAssertTrue(scroller.hasCalibratedDirection)
-    }
-
-    func testCompactClipboardFormatAndArchiveRoundTrip() throws {
+    func testCompactClipboardScopeSlicingAndCanonicalDates() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("wfa-compact-\(UUID().uuidString)", isDirectory: true)
         defer { try? fm.removeItem(at: root) }
+
+        let cal = Calendar.current
+        let refDate = cal.date(from: DateComponents(year: 2026, month: 12, day: 19, hour: 23, minute: 0))!
+        XCTAssertNil(MarkdownExporter.resolveCanonicalTimeLabel(nil, referenceDate: refDate))
+        XCTAssertEqual(MarkdownExporter.resolveCanonicalTimeLabel("昨天 14:20", referenceDate: refDate), "2026-12-18 14:20")
+        XCTAssertEqual(MarkdownExporter.resolveCanonicalTimeLabel("14:35", referenceDate: refDate), "2026-12-19 14:35")
+        XCTAssertEqual(MarkdownExporter.resolveCanonicalTimeLabel("下午 3:20", referenceDate: refDate), "2026-12-19 15:20")
+        XCTAssertEqual(MarkdownExporter.resolveCanonicalTimeLabel("上午 9:05", referenceDate: refDate), "2026-12-19 09:05")
+        XCTAssertEqual(MarkdownExporter.resolveCanonicalTimeLabel("晚上 12:15", referenceDate: refDate), "2026-12-19 00:15")
 
         let exporter = MarkdownExporter()
         let draft = ChatSessionDraft(
             title: "核心需求群",
             isGroup: true,
-            source: .ocrAutoScroll,
+            source: .ambientOCR,
             messages: [
-                ChatMessage(sender: "Alice", side: .peer, text: "联系 13800138000 对齐接口", timeLabel: "昨天 14:00"),
-                ChatMessage(sender: "我", side: .selfUser, text: "好的，直接丢给 Codex 写", timeLabel: "昨天 14:00"),
+                ChatMessage(sender: "Bob", side: .peer, text: "昨天留下的旧需求", timeLabel: "2026-12-18 18:00"),
+                ChatMessage(sender: "Alice", side: .peer, text: "联系 13800138000 对齐接口", timeLabel: "2026-12-19 14:00"),
+                ChatMessage(sender: "我", side: .selfUser, text: "好的，直接丢给 Codex 写", timeLabel: "2026-12-19 14:05"),
             ]
         )
 
-        let (compact, stats) = exporter.renderCompactClipboardText(draft: draft, redaction: .allEnabled)
-        XCTAssertEqual(stats.phones, 1)
-        XCTAssertTrue(compact.hasPrefix("[微信聊天 · 核心需求群 · 共 2 条 · 已脱敏]"))
-        XCTAssertTrue(compact.contains("--- 昨天 14:00 ---"))
-        XCTAssertTrue(compact.contains("Alice: 联系 [PHONE_1] 对齐接口"))
-        XCTAssertTrue(compact.contains("我: 好的，直接丢给 Codex 写"))
-        XCTAssertFalse(compact.contains("13800138000"))
+        let res = try exporter.export(draft: draft, to: root, redaction: .disabled, mergeExisting: false)
+        // Today slice returns ONLY 2026-12-19 messages AND applies on-the-fly redaction!
+        let todayPack = try XCTUnwrap(exporter.compactClipboardText(
+            fromArchivedFile: res.summary.fileURL,
+            scope: .today,
+            redaction: .allEnabled,
+            referenceDate: refDate
+        ))
+        XCTAssertEqual(todayPack.count, 2)
+        XCTAssertFalse(todayPack.text.contains("昨天留下的旧需求"))
+        XCTAssertTrue(todayPack.text.contains("Alice: 联系 [PHONE_1] 对齐接口"))
+        XCTAssertTrue(todayPack.text.contains("我: 好的，直接丢给 Codex 写"))
 
-        let res = try exporter.export(draft: draft, to: root, redaction: .allEnabled, mergeExisting: false)
-        let recopied = try XCTUnwrap(exporter.compactClipboardText(fromArchivedFile: res.summary.fileURL))
-        XCTAssertTrue(recopied.contains("Alice: 联系 [PHONE_1] 对齐接口"))
-        XCTAssertTrue(recopied.contains("我: 好的，直接丢给 Codex 写"))
+        // Summary includes latestPreview for Quick Picker
+        let listed = exporter.listExportedChats(in: root)
+        XCTAssertEqual(listed.first?.latestPreview, "我: 好的，直接丢给 Codex 写")
+
+        // Lossless loadDraft preserves timestamps & multiline text
+        let loaded = try XCTUnwrap(exporter.loadDraft(fromArchivedFile: res.summary.fileURL))
+        XCTAssertEqual(loaded.messages.count, 3)
+        XCTAssertEqual(loaded.messages[0].timeLabel, "2026-12-18 18:00")
+    }
+
+    func testUpgradeAwareMergePreventsQuadraticDuplicationAndCoordinatorBlocksResurrection() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("wfa-coord-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let exporter = MarkdownExporter()
+        // Initial OCR flush had a clipped message and generic "群成员" sender
+        let flush1 = ChatSessionDraft(
+            title: "研发同步群",
+            isGroup: true,
+            source: .ambientOCR,
+            messages: [
+                ChatMessage(sender: "Alice", side: .peer, text: "第一条完整消息说明需求范围", timeLabel: "2026-12-19 10:00"),
+                ChatMessage(sender: "群成员", side: .peer, text: "接口文档放仓库根目录", timeLabel: "2026-12-19 10:01"),
+            ]
+        )
+        _ = try exporter.export(draft: flush1, to: root, redaction: .disabled, mergeExisting: true)
+
+        // Second OCR flush upgraded sender ("Bob"), unclipped bubble text, and appended 1 new message
+        let flush2 = ChatSessionDraft(
+            title: "研发同步群",
+            isGroup: true,
+            source: .ambientOCR,
+            messages: [
+                ChatMessage(sender: "Alice", side: .peer, text: "第一条完整消息说明需求范围", timeLabel: "2026-12-19 10:00"),
+                ChatMessage(sender: "Bob", side: .peer, text: "统一约定一下：接口文档放仓库根目录", timeLabel: "2026-12-19 10:01"),
+                ChatMessage(sender: "我", side: .selfUser, text: "收到，已经按这个落盘", timeLabel: "2026-12-19 10:02"),
+            ]
+        )
+        let res2 = try exporter.export(draft: flush2, to: root, redaction: .disabled, mergeExisting: true)
+        // Must NOT duplicate flush1; exact total is 3, newlyAdded is 1!
+        XCTAssertEqual(res2.summary.messageCount, 3)
+        XCTAssertEqual(res2.addedCount, 1)
+        XCTAssertEqual(res2.newlyAddedMessages.count, 1)
+        XCTAssertTrue(res2.markdown.contains("**Bob**: 统一约定一下：接口文档放仓库根目录"))
+
+        // ArchiveCoordinator epoch guard: stale ambient write after delete MUST NOT resurrect file
+        let coord = ArchiveCoordinator()
+        var settings = AppSettings(exportDirectoryPath: root.path)
+        let staleEpoch = await coord.currentEpoch(forTitle: "研发同步群")
+        try await coord.deleteChat(title: "研发同步群", fileURL: res2.summary.fileURL, in: root)
+        let resurrected = await coord.persistAmbient(draft: flush2, expectedEpoch: staleEpoch, settings: settings)
+        XCTAssertNil(resurrected)
+        XCTAssertFalse(fm.fileExists(atPath: res2.summary.fileURL.path))
+
+        // Excluded slug also blocks new epochs
+        settings.excludedTitles = ["研发同步群"]
+        let freshEpoch = await coord.currentEpoch(forTitle: "研发同步群")
+        let blocked = await coord.persistAmbient(draft: flush2, expectedEpoch: freshEpoch, settings: settings)
+        XCTAssertNil(blocked)
     }
 }

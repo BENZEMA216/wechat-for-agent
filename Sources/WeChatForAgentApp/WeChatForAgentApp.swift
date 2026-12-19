@@ -1,5 +1,5 @@
 import AppKit
-import Combine
+import CoreGraphics
 import SwiftUI
 import WeChatForAgentCore
 
@@ -8,12 +8,14 @@ import WeChatForAgentCore
 final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
-    private var hudPanel: CaptureHUDPanel?
+    private var quickPickerPanel: QuickPickerPanel?
+    private let quickPickerModel = QuickPickerModel()
+    private var toastPanel: ToastOverlayPanel?
     private var reviewWindow: NSWindow?
     private var settingsWindow: NSWindow?
     private var hotKeyManager: GlobalHotKeyManager?
-    private var hudPositionCancellable: AnyCancellable?
-    private var hudPositionedForCurrentSession = false
+    private var previousFrontmostApp: NSRunningApplication?
+    private var activeScreenForPicker: NSScreen?
     private let appState = AppState()
 
     static func main() {
@@ -30,11 +32,10 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
         wireCallbacks()
 
         hotKeyManager = GlobalHotKeyManager { [weak self] in
-            self?.appState.toggleCaptureFromHotKey()
+            self?.toggleQuickPicker()
         }
         hotKeyManager?.registerOptionShiftW()
 
-        // Ensure default export root exists on first launch so INDEX.md is immediately discoverable
         try? FileManager.default.createDirectory(
             at: appState.settings.exportDirectoryURL,
             withIntermediateDirectories: true
@@ -48,7 +49,8 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         hotKeyManager?.unregister()
-        appState.captureController.cancelSession()
+        quickPickerPanel?.removeKeyMonitor()
+        appState.collector.stop()
     }
 
     // MARK: - Setup
@@ -62,7 +64,7 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
             } else {
                 button.title = "W"
             }
-            button.toolTip = "RAW CONTEXT · WeChat for Agent (⌥⇧W)"
+            button.toolTip = "RAW CONTEXT · WeChat for Agent (⌥⇧W 速选微信记录)"
             button.action = #selector(togglePopover(_:))
             button.target = self
         }
@@ -73,6 +75,8 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
         pop.contentViewController = NSHostingController(
             rootView: MainPopoverView(
                 state: appState,
+                collector: appState.collector,
+                onOpenQuickPicker: { [weak self] in self?.openQuickPicker() },
                 onOpenSettings: { [weak self] in self?.openSettingsWindow() },
                 onQuit: { NSApp.terminate(nil) }
             )
@@ -84,11 +88,14 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
         appState.onClosePopover = { [weak self] in
             self?.popover.performClose(nil)
         }
-        appState.onShowHUD = { [weak self] in
-            self?.showCaptureHUD()
+        appState.onShowOverlayToast = { [weak self] in
+            self?.showToastOverlay()
         }
-        appState.onHideHUD = { [weak self] in
-            self?.hideCaptureHUD()
+        appState.onHideOverlayToast = { [weak self] in
+            self?.hideToastOverlay()
+        }
+        appState.onOpenQuickPicker = { [weak self] in
+            self?.openQuickPicker()
         }
         appState.onOpenReviewWindow = { [weak self] in
             self?.openReviewWindow()
@@ -97,6 +104,8 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
             self?.openSettingsWindow()
         }
     }
+
+    // MARK: - Popover
 
     @objc private func togglePopover(_ sender: AnyObject?) {
         if popover.isShown {
@@ -113,45 +122,147 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
         popover.contentViewController?.view.window?.makeKey()
     }
 
-    private func showCaptureHUD() {
-        if hudPanel == nil {
-            let hudView = CaptureHUDView(
+    // MARK: - Raycast-Style Quick Picker (`⌥⇧W`)
+
+    private func toggleQuickPicker() {
+        if quickPickerPanel?.isVisible == true {
+            dismissQuickPicker(restorePreviousApp: true)
+        } else {
+            openQuickPicker()
+        }
+    }
+
+    private func openQuickPicker() {
+        popover.performClose(nil)
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != myPID {
+            previousFrontmostApp = front
+            activeScreenForPicker = resolveScreen(forPID: front.processIdentifier)
+        } else {
+            activeScreenForPicker = nil
+        }
+
+        quickPickerModel.reset()
+        appState.refreshAllState()
+
+        if quickPickerPanel == nil {
+            let pickerView = QuickPickerView(
                 state: appState,
-                controller: appState.captureController,
-                onFinish: { [weak self] in self?.appState.finishCapture() },
-                onCancel: { [weak self] in self?.appState.cancelCapture() },
-                onOpenAccessibility: { [weak self] in self?.appState.openAccessibilitySettings() }
+                model: quickPickerModel,
+                onPickAndCopy: { [weak self] chat, scope, asFileRef in
+                    self?.completeQuickPickerSelection(chat: chat, scope: scope, asFileRef: asFileRef)
+                }
             )
-            let hosting = NSHostingView(rootView: hudView)
-            hosting.frame = NSRect(x: 0, y: 0, width: 470, height: 58)
-            hudPanel = CaptureHUDPanel(contentView: hosting)
-            appState.captureController.hudExclusionRectProvider = { [weak self] in
-                self?.hudPanel?.frame
+            let hosting = NSHostingView(rootView: pickerView)
+            hosting.frame = NSRect(x: 0, y: 0, width: 560, height: 390)
+
+            let panel = QuickPickerPanel(contentView: hosting)
+            panel.onResignFocus = { [weak self] in
+                self?.dismissQuickPicker(restorePreviousApp: false)
+            }
+            panel.onKeyAction = { [weak self] action in
+                self?.handleQuickPickerKeyAction(action)
+            }
+            quickPickerPanel = panel
+        }
+
+        // Order out non-picker windows so bringing the picker key never drags macOS back to another Space.
+        settingsWindow?.orderOut(nil)
+        reviewWindow?.orderOut(nil)
+
+        quickPickerPanel?.positionUpperCenter(preferredScreen: activeScreenForPicker)
+        quickPickerPanel?.installKeyMonitor()
+        NSApp.activate(ignoringOtherApps: true)
+        quickPickerPanel?.makeKeyAndOrderFront(nil)
+    }
+
+    private func handleQuickPickerKeyAction(_ action: QuickPickerPanel.KeyAction) {
+        let matches = quickPickerModel.filteredChats(from: appState.exportedChats)
+        switch action {
+        case .dismiss:
+            dismissQuickPicker(restorePreviousApp: true)
+        case .moveDown:
+            if !matches.isEmpty {
+                quickPickerModel.selectedIndex = (quickPickerModel.selectedIndex + 1) % matches.count
+            }
+        case .moveUp:
+            if !matches.isEmpty {
+                quickPickerModel.selectedIndex = (quickPickerModel.selectedIndex - 1 + matches.count) % matches.count
+            }
+        case .cycleScope:
+            let all = CopyMessageScope.allCases
+            if let idx = all.firstIndex(of: appState.settings.quickCopyScope) {
+                var next = appState.settings
+                next.quickCopyScope = all[(idx + 1) % all.count]
+                appState.saveSettings(next, refreshChats: false)
+            }
+        case .confirm(let asFileRef):
+            if matches.indices.contains(quickPickerModel.selectedIndex) {
+                completeQuickPickerSelection(
+                    chat: matches[quickPickerModel.selectedIndex],
+                    scope: appState.settings.quickCopyScope,
+                    asFileRef: asFileRef
+                )
             }
         }
-        hudPositionedForCurrentSession = false
-        hudPanel?.positionForCapture(targetWindowFrame: appState.captureController.targetWindowFrame)
-        hudPanel?.orderFrontRegardless()
+    }
 
-        hudPositionCancellable = appState.captureController.$targetWindowFrame
-            .compactMap { $0 }
-            .receive(on: RunLoop.main)
-            .sink { [weak self] frame in
-                guard let self, !self.hudPositionedForCurrentSession else { return }
-                self.hudPositionedForCurrentSession = true
-                self.hudPanel?.positionForCapture(targetWindowFrame: frame)
+    private func completeQuickPickerSelection(chat: ExportedChatSummary, scope: CopyMessageScope, asFileRef: Bool) {
+        dismissQuickPicker(restorePreviousApp: true)
+        appState.copyChatInstant(chat, scope: scope, forceFileRef: asFileRef)
+    }
+
+    private func dismissQuickPicker(restorePreviousApp: Bool) {
+        quickPickerPanel?.orderOut(nil)
+        if restorePreviousApp, let prev = previousFrontmostApp, !prev.isTerminated {
+            prev.activate()
+        }
+        previousFrontmostApp = nil
+    }
+
+    private func resolveScreen(forPID pid: pid_t) -> NSScreen? {
+        guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+            as? [[String: Any]] else {
+            return nil
+        }
+        let screens = NSScreen.screens
+        guard let primaryHeight = screens.first?.frame.height else { return nil }
+        for item in windows {
+            guard (item[kCGWindowLayer as String] as? Int) == 0,
+                  (item[kCGWindowOwnerPID as String] as? pid_t) == pid,
+                  let bounds = item[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: bounds),
+                  rect.width >= 100, rect.height >= 100 else {
+                continue
             }
+            let appKitCenter = NSPoint(x: rect.midX, y: primaryHeight - rect.midY)
+            if let screen = screens.first(where: { $0.frame.contains(appKitCenter) }) {
+                return screen
+            }
+        }
+        return nil
     }
 
-    private func hideCaptureHUD() {
-        hudPositionCancellable = nil
-        hudPositionedForCurrentSession = false
-        hudPanel?.orderOut(nil)
+    // MARK: - Non-Activating Confirmation Toast
+
+    private func showToastOverlay() {
+        if toastPanel == nil {
+            let hosting = NSHostingView(rootView: ToastOverlayView(state: appState))
+            hosting.frame = NSRect(x: 0, y: 0, width: 420, height: 50)
+            toastPanel = ToastOverlayPanel(contentView: hosting)
+        }
+        toastPanel?.positionTopCenter(preferredScreen: activeScreenForPicker)
+        toastPanel?.orderFrontRegardless()
     }
+
+    private func hideToastOverlay() {
+        toastPanel?.orderOut(nil)
+    }
+
+    // MARK: - Optional Preview & Settings Windows
 
     private func openReviewWindow() {
         guard let draft = appState.pendingDraft else { return }
-        // Close any previous review window before opening a new one to avoid orphaned windows.
         reviewWindow?.close()
         reviewWindow = nil
 
@@ -182,7 +293,7 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
             let win = NSWindow(contentViewController: controller)
             win.title = "设置 · WeChat for Agent"
             win.styleMask = [.titled, .closable, .miniaturizable]
-            win.setContentSize(NSSize(width: 500, height: 500))
+            win.setContentSize(NSSize(width: 520, height: 560))
             win.center()
             win.isReleasedWhenClosed = false
             settingsWindow = win
@@ -191,7 +302,6 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
         settingsWindow?.makeKeyAndOrderFront(nil)
     }
 
-    /// Standard macOS Edit menu so ⌘C / ⌘V / ⌘X / ⌘A work inside text fields in accessory menu-bar apps.
     private func setupEditMenu() {
         let mainMenu = NSMenu()
         let appMenuItem = NSMenuItem()

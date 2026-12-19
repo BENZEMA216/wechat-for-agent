@@ -129,19 +129,19 @@ struct ExportPreviewView: View {
                 Spacer()
 
                 Button("复制全文 Markdown") {
-                    if state.commitExport(draft: editedDraft, redaction: redaction, mergeExisting: mergeExisting, copyMode: .fullMarkdown) != nil {
+                    state.commitExport(draft: editedDraft, redaction: redaction, mergeExisting: mergeExisting, copyMode: .fullMarkdown) {
                         onClose()
                     }
                 }
 
                 Button("复制 Codex 提示词") {
-                    if state.commitExport(draft: editedDraft, redaction: redaction, mergeExisting: mergeExisting, copyMode: .codexPrompt) != nil {
+                    state.commitExport(draft: editedDraft, redaction: redaction, mergeExisting: mergeExisting, copyMode: .codexPrompt) {
                         onClose()
                     }
                 }
 
                 Button {
-                    if state.commitExport(draft: editedDraft, redaction: redaction, mergeExisting: mergeExisting, copyMode: .compactText) != nil {
+                    state.commitExport(draft: editedDraft, redaction: redaction, mergeExisting: mergeExisting, copyMode: .compactText) {
                         onClose()
                     }
                 } label: {

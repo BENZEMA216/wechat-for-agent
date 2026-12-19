@@ -95,7 +95,7 @@ cat > "${CONTENTS}/Info.plist" <<EOF
     <true/>
   </dict>
   <key>NSScreenCaptureUsageDescription</key>
-  <string>WeChat for Agent 仅在您主动触发抓取时，使用系统 ScreenCaptureKit 与 Apple Vision 纯内存识别当前微信聊天文字，绝不落盘截图、绝不后台常驻监听。</string>
+  <string>WeChat for Agent 仅在微信处于前台且您开启收录时，使用系统 ScreenCaptureKit 与 Apple Vision 纯内存识别可见聊天文字并本地归档至 ~/RawContext/WeChat，绝不落盘截图、绝不上传云端。</string>
 </dict>
 </plist>
 EOF

@@ -3,16 +3,50 @@ import WeChatForAgentCore
 
 struct SettingsView: View {
     @ObservedObject var state: AppState
+    @State private var watchedText: String = ""
+    @State private var excludedText: String = ""
     @State private var selfNamesText: String = ""
     @State private var endpointText: String = ""
     @State private var showAdvancedEcosystem = false
 
     var body: some View {
         Form {
-            Section("导出目录与格式") {
+            Section("后台无感收录（方案 A）") {
+                Toggle("开启后台无感收录", isOn: binding(\.ambientEnabled))
+                Toggle("浏览微信聊天时自动收录可见消息（仅微信在前台运行）", isOn: binding(\.ambientOCREnabled))
+                Toggle("后台收到微信通知横幅时自动收录（0% CPU 事件驱动）", isOn: binding(\.ambientNotifEnabled))
+
+                Picker("收录范围", selection: binding(\.captureScopeMode)) {
+                    ForEach(CaptureScopeMode.allCases) { mode in
+                        Text(mode.displayLabel).tag(mode)
+                    }
+                }
+
+                if state.settings.captureScopeMode == .whitelistOnly {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("仅收录这些群聊 / 联系人（逗号分隔）")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                        TextField("例如：产品需求群, 核心研发群", text: $watchedText)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit { saveWatchedTitles() }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("屏蔽名单（逗号分隔，命中则永不收录）")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                    TextField("例如：家人群, 个人私聊", text: $excludedText)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { saveExcludedTitles() }
+                }
+            }
+
+            Section("归档目录与速选复制") {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Markdown 归档根目录")
+                        Text("本地 Markdown 归档目录")
                             .font(.system(size: 12.5, weight: .medium))
                         Text(state.settings.displayExportPath)
                             .font(.system(size: 11, design: .monospaced))
@@ -23,21 +57,19 @@ struct SettingsView: View {
                     Button("更改…") { state.chooseExportDirectory() }
                 }
 
-                Toggle("同会话多次导出时自动增量合并去重", isOn: binding(\.mergeExistingSession))
+                Picker("按 ⌥⇧W 速选默认复制条数", selection: binding(\.quickCopyScope)) {
+                    ForEach(CopyMessageScope.allCases) { scope in
+                        Text(scope.displayLabel).tag(scope)
+                    }
+                }
 
-                Picker("默认复制到剪贴板格式", selection: binding(\.clipboardOutputMode)) {
+                Picker("点选菜单栏会话默认复制格式", selection: binding(\.clipboardOutputMode)) {
                     ForEach(ClipboardOutputMode.allCases) { mode in
                         Text(mode.displayLabel).tag(mode)
                     }
                 }
 
-                Toggle("复制完成时播放轻提示音", isOn: binding(\.playCompletionSound))
-
-                Picker("自动滚屏默认深度", selection: binding(\.autoScrollDepth)) {
-                    ForEach(AutoScrollDepth.allCases) { depth in
-                        Text(depth.displayLabel).tag(depth)
-                    }
-                }
+                Toggle("复制完成播放轻提示音", isOn: binding(\.playCompletionSound))
             }
 
             Section("Codex 接入（零 MCP 轻量 Skill）") {
@@ -67,7 +99,7 @@ struct SettingsView: View {
             }
 
             Section("隐私脱敏与身份") {
-                Toggle("导出预览默认开启本地脱敏", isOn: redactionBinding(\.enabled))
+                Toggle("自动本地脱敏（归档与复制时替换敏感信息）", isOn: redactionBinding(\.enabled))
                 if state.settings.defaultRedaction.enabled {
                     HStack(spacing: 14) {
                         Toggle("手机号", isOn: redactionBinding(\.redactPhone))
@@ -80,7 +112,7 @@ struct SettingsView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("本人微信昵称 / 别名（逗号分隔，导入文件时识别为「我」）")
+                    Text("本人昵称 / 别名（逗号分隔，导入历史包时识别为「我」）")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                     TextField("例如：张三, Alice", text: $selfNamesText)
@@ -91,19 +123,19 @@ struct SettingsView: View {
 
             Section("macOS 系统权限") {
                 HStack {
-                    Label("屏幕录制（抓屏 OCR 必需）", systemImage: state.hasScreenRecordingPermission ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    Label("屏幕录制（微信前台浏览自动收录）", systemImage: state.hasScreenRecordingPermission ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                         .foregroundStyle(state.hasScreenRecordingPermission ? .green : .orange)
                     Spacer()
                     Button("打开系统设置") { state.openScreenRecordingSettings() }
                 }
                 HStack {
-                    Label("辅助功能（仅「自动滚屏」需要）", systemImage: state.hasAccessibilityPermission ? "checkmark.circle.fill" : "circle")
+                    Label("辅助功能（后台微信通知横幅自动收录）", systemImage: state.hasAccessibilityPermission ? "checkmark.circle.fill" : "circle")
                         .foregroundStyle(state.hasAccessibilityPermission ? .green : .secondary)
                     Spacer()
                     Button("打开系统设置") { state.openAccessibilitySettings() }
                 }
                 HStack {
-                    Text("全局抓屏快捷键：⌥⇧W（无需辅助功能权限）")
+                    Text("全局速选浮窗快捷键：⌥⇧W（在 Codex 里直接调出）")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -132,7 +164,7 @@ struct SettingsView: View {
                         }
                     }
 
-                    Toggle("导出时同步写入本机 Raw Memory（local_only）", isOn: binding(\.rawMemorySyncEnabled))
+                    Toggle("同步写入本机 Raw Memory（local_only）", isOn: binding(\.rawMemorySyncEnabled))
                     if state.settings.rawMemorySyncEnabled {
                         TextField("本机地址", text: $endpointText)
                             .textFieldStyle(.roundedBorder)
@@ -143,16 +175,39 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 500, height: 500)
+        .frame(width: 520, height: 560)
         .onAppear {
-            selfNamesText = state.settings.selfNames.joined(separator: ", ")
-            endpointText = state.settings.rawMemoryEndpoint
+            syncFieldsFromState()
             state.refreshAllState()
         }
-        .onDisappear {
+        .onChange(of: state.settings.watchedTitles) { _, newVal in
+            let joined = newVal.joined(separator: ", ")
+            if joined != watchedText { watchedText = joined }
+        }
+        .onChange(of: state.settings.excludedTitles) { _, newVal in
+            let joined = newVal.joined(separator: ", ")
+            if joined != excludedText { excludedText = joined }
+        }
+        .onChange(of: state.settings.selfNames) { _, newVal in
+            let joined = newVal.joined(separator: ", ")
+            if joined != selfNamesText { selfNamesText = joined }
+        }
+        .onChange(of: state.settings.rawMemoryEndpoint) { _, newVal in
+            if newVal != endpointText { endpointText = newVal }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { _ in
+            saveWatchedTitles()
+            saveExcludedTitles()
             saveSelfNames()
             saveEndpoint()
         }
+    }
+
+    private func syncFieldsFromState() {
+        watchedText = state.settings.watchedTitles.joined(separator: ", ")
+        excludedText = state.settings.excludedTitles.joined(separator: ", ")
+        selfNamesText = state.settings.selfNames.joined(separator: ", ")
+        endpointText = state.settings.rawMemoryEndpoint
     }
 
     private func binding<T>(_ keyPath: WritableKeyPath<AppSettings, T>) -> Binding<T> {
@@ -177,23 +232,41 @@ struct SettingsView: View {
         )
     }
 
-    private func saveSelfNames() {
-        let parsed = selfNamesText
-            .split(whereSeparator: { $0 == "," || $0 == "，" })
+    private func splitList(_ raw: String) -> [String] {
+        raw.split(whereSeparator: { $0 == "," || $0 == "，" || $0 == "\n" })
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        if parsed != state.settings.selfNames {
-            var next = state.settings
-            next.selfNames = parsed
-            state.saveSettings(next, refreshChats: false)
-        }
+    }
+
+    private func saveWatchedTitles() {
+        let list = splitList(watchedText)
+        guard list != state.settings.watchedTitles else { return }
+        var next = state.settings
+        next.watchedTitles = list
+        state.saveSettings(next, refreshChats: false)
+    }
+
+    private func saveExcludedTitles() {
+        let list = splitList(excludedText)
+        guard list != state.settings.excludedTitles else { return }
+        var next = state.settings
+        next.excludedTitles = list
+        state.saveSettings(next, refreshChats: false)
+    }
+
+    private func saveSelfNames() {
+        let list = splitList(selfNamesText)
+        guard list != state.settings.selfNames else { return }
+        var next = state.settings
+        next.selfNames = list
+        state.saveSettings(next, refreshChats: false)
     }
 
     private func saveEndpoint() {
-        let trimmed = endpointText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed != state.settings.rawMemoryEndpoint else { return }
+        let ep = endpointText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !ep.isEmpty, ep != state.settings.rawMemoryEndpoint else { return }
         var next = state.settings
-        next.rawMemoryEndpoint = trimmed
+        next.rawMemoryEndpoint = ep
         state.saveSettings(next, refreshChats: false)
     }
 }
