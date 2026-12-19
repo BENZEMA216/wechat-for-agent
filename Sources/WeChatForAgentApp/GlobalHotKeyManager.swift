@@ -1,23 +1,75 @@
 import Carbon
 import Foundation
 
-/// Registers a global macOS shortcut (`⌥⇧W`) using Carbon's EventHotKey API,
-/// which works reliably without requiring Accessibility or Input Monitoring permissions.
+/// Registers global macOS shortcuts using Carbon's EventHotKey API, which works reliably
+/// without requiring Accessibility or Input Monitoring permissions.
+///
+/// - `⌥⇧W` (id 1) → quick picker
+/// - `⌥⇧C` (id 2) → instant grab of the current WeChat chat (copy-only, never steals focus)
+///
+/// Both hotkeys share ONE application event handler that dispatches on `EventHotKeyID.id`.
 final class GlobalHotKeyManager {
-    private var hotKeyRef: EventHotKeyRef?
-    private var eventHandlerRef: EventHandlerRef?
-    private let onTrigger: @MainActor () -> Void
+    enum HotKeyAction: UInt32 {
+        case quickPicker = 1
+        case instantGrab = 2
+    }
 
+    /// 'RCWA' signature shared by every hotkey this manager registers.
+    private static let signature = OSType(0x52435741)
+
+    private var hotKeyRefs: [HotKeyAction: EventHotKeyRef] = [:]
+    private var eventHandlerRef: EventHandlerRef?
+    private let onQuickPicker: @MainActor () -> Void
+    private let onInstantGrab: (@MainActor () -> Void)?
+
+    /// Legacy single-action initializer (`⌥⇧W` only).
     init(onTrigger: @escaping @MainActor () -> Void) {
-        self.onTrigger = onTrigger
+        self.onQuickPicker = onTrigger
+        self.onInstantGrab = nil
+    }
+
+    init(onQuickPicker: @escaping @MainActor () -> Void, onInstantGrab: @escaping @MainActor () -> Void) {
+        self.onQuickPicker = onQuickPicker
+        self.onInstantGrab = onInstantGrab
     }
 
     deinit {
         unregister()
     }
 
+    /// Legacy entry point: registers `⌥⇧W` only.
     func registerOptionShiftW() {
         unregister()
+        guard installHandlerIfNeeded() else { return }
+        register(.quickPicker, keyCode: UInt32(kVK_ANSI_W))
+    }
+
+    /// Registers `⌥⇧W` → quick picker and `⌥⇧C` → instant grab (the latter only when an
+    /// `onInstantGrab` callback was supplied).
+    func registerDefaults() {
+        unregister()
+        guard installHandlerIfNeeded() else { return }
+        register(.quickPicker, keyCode: UInt32(kVK_ANSI_W))
+        if onInstantGrab != nil {
+            register(.instantGrab, keyCode: UInt32(kVK_ANSI_C))
+        }
+    }
+
+    func unregister() {
+        for (_, ref) in hotKeyRefs {
+            UnregisterEventHotKey(ref)
+        }
+        hotKeyRefs.removeAll()
+        if let handler = eventHandlerRef {
+            RemoveEventHandler(handler)
+            eventHandlerRef = nil
+        }
+    }
+
+    // MARK: - Private
+
+    private func installHandlerIfNeeded() -> Bool {
+        if eventHandlerRef != nil { return true }
 
         var eventSpec = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),
@@ -27,12 +79,25 @@ final class GlobalHotKeyManager {
 
         let status = InstallEventHandler(
             GetApplicationEventTarget(),
-            { _, _, userData -> OSStatus in
-                guard let userData else { return noErr }
-                let manager = Unmanaged<GlobalHotKeyManager>.fromOpaque(userData).takeUnretainedValue()
-                Task { @MainActor in
-                    manager.onTrigger()
+            { _, event, userData -> OSStatus in
+                guard let userData, let event else { return OSStatus(eventNotHandledErr) }
+                var hotKeyID = EventHotKeyID()
+                let err = GetEventParameter(
+                    event,
+                    EventParamName(kEventParamDirectObject),
+                    EventParamType(typeEventHotKeyID),
+                    nil,
+                    MemoryLayout<EventHotKeyID>.size,
+                    nil,
+                    &hotKeyID
+                )
+                guard err == noErr,
+                      hotKeyID.signature == GlobalHotKeyManager.signature,
+                      let action = HotKeyAction(rawValue: hotKeyID.id) else {
+                    return OSStatus(eventNotHandledErr)
                 }
+                let manager = Unmanaged<GlobalHotKeyManager>.fromOpaque(userData).takeUnretainedValue()
+                manager.dispatch(action)
                 return noErr
             },
             1,
@@ -40,28 +105,33 @@ final class GlobalHotKeyManager {
             selfPtr,
             &eventHandlerRef
         )
-        guard status == noErr else { return }
+        return status == noErr
+    }
 
-        // 'RCWA' signature, keyCode 13 = 'W', modifiers = Option + Shift
-        let hotKeyID = EventHotKeyID(signature: OSType(0x52435741), id: 1)
-        RegisterEventHotKey(
-            UInt32(kVK_ANSI_W),
+    private func dispatch(_ action: HotKeyAction) {
+        switch action {
+        case .quickPicker:
+            let handler = onQuickPicker
+            Task { @MainActor in handler() }
+        case .instantGrab:
+            guard let handler = onInstantGrab else { return }
+            Task { @MainActor in handler() }
+        }
+    }
+
+    private func register(_ action: HotKeyAction, keyCode: UInt32) {
+        var ref: EventHotKeyRef?
+        let hotKeyID = EventHotKeyID(signature: Self.signature, id: action.rawValue)
+        let status = RegisterEventHotKey(
+            keyCode,
             UInt32(optionKey | shiftKey),
             hotKeyID,
             GetApplicationEventTarget(),
             0,
-            &hotKeyRef
+            &ref
         )
-    }
-
-    func unregister() {
-        if let ref = hotKeyRef {
-            UnregisterEventHotKey(ref)
-            hotKeyRef = nil
-        }
-        if let handler = eventHandlerRef {
-            RemoveEventHandler(handler)
-            eventHandlerRef = nil
+        if status == noErr, let ref {
+            hotKeyRefs[action] = ref
         }
     }
 }

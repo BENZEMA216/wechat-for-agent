@@ -9,12 +9,16 @@ let package = Package(
     products: [
         .library(name: "WeChatForAgentCore", targets: ["WeChatForAgentCore"]),
         .library(name: "WeChatCaptureEngine", targets: ["WeChatCaptureEngine"]),
-        .executable(name: "WeChatForAgent", targets: ["WeChatForAgentApp"])
+        .executable(name: "WeChatForAgent", targets: ["WeChatForAgentApp"]),
+        .executable(name: "wechat-ctx", targets: ["WeChatContextCLI"])
     ],
     targets: [
         .target(
             name: "WeChatForAgentCore",
-            path: "Sources/WeChatForAgentCore"
+            path: "Sources/WeChatForAgentCore",
+            linkerSettings: [
+                .linkedLibrary("sqlite3")
+            ]
         ),
         .target(
             name: "WeChatCaptureEngine",
@@ -38,6 +42,11 @@ let package = Package(
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("UniformTypeIdentifiers")
             ]
+        ),
+        .executableTarget(
+            name: "WeChatContextCLI",
+            dependencies: ["WeChatForAgentCore"],
+            path: "Sources/WeChatContextCLI"
         ),
         .testTarget(
             name: "WeChatForAgentCoreTests",

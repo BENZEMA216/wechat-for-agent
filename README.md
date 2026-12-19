@@ -1,36 +1,81 @@
 # RAW CONTEXT / WeChat for Agent
 
-> **平时无感攒微信记录，在 Codex 里用时 0 秒直取（不切微信、不等滚屏、不弹大窗）。**
-
-- **平时静默无感收录（仅本机 `~/RawContext/WeChat/`）**：
-  - **浏览微信自动攒**：仅在微信处于前台时每 2.5 秒对比像素哈希（静止画面不跑 OCR，离开微信立刻停，0 后台空转），使用 `ScreenCaptureKit` + `Apple Vision` 纯内存识别并按时间线去重归档；
-  - **通知横幅自动攒**：通过 macOS 辅助功能 0% CPU 事件驱动监听微信系统通知，连微信窗口都不用点开，来信即入库；
-  - 支持随时一键暂停、屏蔽私密会话或切为白名单模式。
-- **用时 0.1 秒丝滑直出（在 Codex 里直接用）**：
-  1. **Raycast 风格速选浮窗（`⌥⇧W`）**：在 Codex / 终端里直接按 `⌥⇧W` → 搜群名 / 选条数（`30 条` / `100 条` / `今天` / `全部`）→ 按 **`↵ Enter`** 瞬间把干净正文复制进剪贴板并**自动切回 Codex 焦点**，直接 `⌘V`！按 **`⌘↵`** 直接复制 `@~/RawContext/WeChat/chats/<会话>.md`。
-  2. **Codex 轻量 Skill 直读**：菜单栏底部一键安装 40 行轻量 Skill（`~/.codex/skills/wechat-for-agent/SKILL.md`，零 MCP 端口依赖），之后在 Codex 里直接开口问就能按 `INDEX.md` 自动读你刚攒下的微信聊天记录。
-  3. **零权限补导入历史**：支持拖入 WeFlow JSON / ChatLab / HTML / CSV / TXT / ZIP 或一键洗净剪贴板微信记录。
+> **在微信里秒拿聊天记录发给 Codex / Claude Code；在 Codex / Claude Code 里毫秒级问微信记录。** 100% 本地、只读、不联网。
 
 ---
 
-## 隐私与合规边界
+## 体验 1：在微信里秒拿聊天记录发给 Codex / Claude Code
 
-- **100% 本地原生 Swift 应用**：零 Python 依赖、不联网、不上传云端。
-- **绝不破解微信数据库、绝不注入微信进程、绝不落盘任何截屏图片**。
-- 可选勾选「自动脱敏」（本地替换手机号、邮箱、证件号、银行卡、API Key，保留实体共指）。
+默认只复制到剪贴板并弹一条顶部轻提示，**不会切走微信窗口、不抢焦点**。
+
+- **零权限 `⌘C` 捕获篮 + 贴窗悬浮胶囊**
+  - 微信在前台时，窗口右上角出现一个非激活悬浮胶囊。
+  - 单条或多选后按 `⌘C`（可连续多次复制，支持图片 / 文件），胶囊立即亮起「已捕 N 条」。
+  - 点「复制给 Codex」：清洗为干净 Markdown 写入剪贴板，顶部轻提示，不抢焦点。
+  - 可选菜单：`复制 @路径`（复制归档文件的 `@~/RawContext/WeChat/...` 引用）、`codex://` 新建对话。
+- **免多选抓当前群（`⌥⇧C` 或点胶囊「复制当前群」）**
+  - 合并当前屏幕即时抓取（需授权录屏，可选）与本地统一归档。
+  - 一键打包最近 30 / 100 条或今天的对话。
+- **全局多源速选浮窗（`⌥⇧W`）**
+  - 任意位置按 `⌥⇧W`，跨全部数据源搜索会话。
+  - `↵` 仅复制正文；`⌘↵` 复制 `@路径`。
+
+## 体验 2：在 Codex / Claude Code 里毫秒级问微信记录
+
+菜单栏一键安装：
+
+- 升级版 Skill：`~/.codex/skills/wechat-for-agent/SKILL.md` 与 `~/.claude/skills/wechat-for-agent/SKILL.md`
+- 原生 Swift CLI：`~/.local/bin/wechat-ctx`（零 Python、零 MCP 端口）
+
+之后直接在 Codex / Claude Code 里开口问，Agent 会调用：
+
+```bash
+wechat-ctx status
+wechat-ctx chats [--query <关键词>]
+wechat-ctx search "<关键词>" [--chat "<群名>"] [--since 30d] [--context 3]
+wechat-ctx read "<群名>" [--last 50 | --today]
+```
+
+所有子命令支持 `--json`；`search` / `read` 支持 `--redact` 本地脱敏输出。
+
+---
+
+## 统一多源 & 隐私边界
+
+统一只读挂载三类本机数据源：
+
+1. **本机捕获归档**：`~/RawContext/WeChat/`
+2. **本机已有 Raw Memory 数据库**：`~/.local/share/context-hub-v2/hub.sqlite3`
+   - 严格只读打开（`?mode=ro`）。
+   - **默认 fail-closed，仅读 `shareable` / `redacted` 记录**；需在设置中显式开启（或 CLI 传 `--include-local-only`）才包含 `local_only`。
+3. **外部导出目录**：WeFlow / ChatLab / `chatlog` / Markdown 导出。
+
+合规承诺：
+
+- 100% 本地原生 Swift 应用。
+- **绝不破解微信数据库、绝不重签 / 注入微信、绝不落盘截图、绝不联网。**
+- 可选「自动脱敏」：本地替换手机号、邮箱、证件号、银行卡、API Key。
 - 本项目为独立开源工具，与腾讯 / 微信无任何官方关联。
 
 ---
 
-## 本地构建与测试
+## 构建与测试
 
 ```bash
-# 运行完整单元测试
+# 运行单元测试
 swift test
 
-# 构建 WeChat for Agent.app（公开发布默认 ad-hoc 签名）
+# 构建 WeChat for Agent.app（内含 WeChatForAgent + wechat-ctx，公开发布默认 ad-hoc 签名）
 SIGN_IDENTITY="-" ./scripts/build_app.sh
 
-# 可选：同时安装到 ~/Applications 或打包 DMG
-SIGN_IDENTITY="-" ./scripts/build_app.sh --install --dmg
+# 安装到 ~/Applications，并将 ~/.local/bin/wechat-ctx 链接到 app 内的 CLI
+SIGN_IDENTITY="-" ./scripts/build_app.sh --install
+
+# 验证 CLI
+wechat-ctx status
+
+# 可选：打包 DMG
+SIGN_IDENTITY="-" ./scripts/build_app.sh --dmg
 ```
+
+> `~/.local/bin` 不在 `PATH` 中时，安装脚本会给出提示。

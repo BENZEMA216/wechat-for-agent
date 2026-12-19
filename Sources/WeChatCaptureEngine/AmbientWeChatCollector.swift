@@ -16,6 +16,10 @@ public final class AmbientWeChatCollector: ObservableObject {
     @Published public private(set) var lastCapturedAt: Date? = nil
     @Published public private(set) var todayAddedCount: Int = 0
     @Published public private(set) var statusSummary: String = "未启动"
+    /// Best-known title of the WeChat chat window currently in front (in-memory only, never persisted).
+    /// Updated on WeChat activation, passive OCR recognition and explicit single-frame grabs;
+    /// cleared when WeChat resigns frontmost or the system sleeps / locks.
+    @Published public private(set) var currentWeChatWindowTitle: String? = nil
 
     private let recognizer = WeChatFrameRecognizer()
     private let notifSensor = WeChatNotificationSensor()
@@ -82,6 +86,7 @@ public final class AmbientWeChatCollector: ObservableObject {
         notifSensor.stop()
         removeWorkspaceObservers()
         isWeChatFrontmost = false
+        currentWeChatWindowTitle = nil
         lastFrameHashes.removeAll()
         updateStatusSummary()
     }
@@ -166,6 +171,11 @@ public final class AmbientWeChatCollector: ObservableObject {
     private func handleAppActivation(_ app: NSRunningApplication) {
         let active = (app.bundleIdentifier == CaptureBoundary.chatBundleID)
         isWeChatFrontmost = active
+        if active {
+            refreshCurrentWeChatWindowTitle()
+        } else {
+            currentWeChatWindowTitle = nil
+        }
         if active && isRunning && settingsProvider().ambientOCREnabled {
             startForegroundTimerIfNeeded()
             triggerPassiveOCRScan()
@@ -179,7 +189,137 @@ public final class AmbientWeChatCollector: ObservableObject {
         stopForegroundTimer()
         lastFrameHashes.removeAll()
         isWeChatFrontmost = false
+        currentWeChatWindowTitle = nil
         updateStatusSummary()
+    }
+
+    // MARK: - Current Window Title (Cheap, CGWindowList Only)
+
+    /// Re-reads the frontmost WeChat chat window title via `CGWindowListCopyWindowInfo` (no pixels, no OCR).
+    /// Clears `currentWeChatWindowTitle` when WeChat is not frontmost. Safe to call from a UI tracking timer.
+    public func refreshCurrentWeChatWindowTitle() {
+        guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == CaptureBoundary.chatBundleID else {
+            if currentWeChatWindowTitle != nil { currentWeChatWindowTitle = nil }
+            return
+        }
+        guard let win = CaptureBoundary.findWeChatChatWindow(requireFrontmost: true) else { return }
+        if let title = Self.meaningfulTitle(win.title), title != currentWeChatWindowTitle {
+            currentWeChatWindowTitle = title
+        }
+    }
+
+    nonisolated private static func meaningfulTitle(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        if trimmed == "微信" || trimmed.lowercased() == "wechat" { return nil }
+        return trimmed
+    }
+
+    // MARK: - Explicit Single-Frame Grab (User Click / ⌥⇧C)
+
+    /// Captures ONE fresh frame of the active WeChat chat window on explicit user request.
+    /// - Bypasses the passive pixel-hash skip so a click ALWAYS yields freshly recognized text.
+    /// - Runs geometry + Vision OCR off the main thread.
+    /// - Persists via `ArchiveCoordinator.persistAmbient` only when `allowsAmbientCapture(forTitle:)` permits;
+    ///   otherwise the recognized messages are still returned in memory (copy without archive writes).
+    /// - Returns: the chat title, the session's stitched chronological messages (including this frame),
+    ///   and the number of messages newly added to the archive (or to the in-memory timeline when not archived).
+    ///   `nil` when Screen Recording is denied, the session is locked, or no chat window / bubbles were found.
+    @MainActor
+    public func captureCurrentWindowOnce() async -> (title: String, messages: [ChatMessage], newlyAdded: Int)? {
+        guard CaptureBoundary.hasScreenCapturePermission(), CaptureBoundary.sessionAvailable() else { return nil }
+        guard let win = CaptureBoundary.findWeChatChatWindow(requireFrontmost: true)
+            ?? CaptureBoundary.findWeChatChatWindow(requireFrontmost: false) else {
+            return nil
+        }
+
+        let windowID = win.windowID
+        let recognizerRef = recognizer
+        let frame: RecognizedChatFrame?
+        do {
+            guard let captured = try await recognizerRef.captureWindowImage(windowID: windowID) else { return nil }
+            frame = try await Task.detached(priority: .userInitiated) { () throws -> RecognizedChatFrame? in
+                let geo = recognizerRef.inspectGeometryAndHash(
+                    cgImage: captured.image,
+                    windowFrameWidth: captured.windowFrame.width,
+                    windowTitle: captured.windowTitle
+                )
+                let titleHint = Self.meaningfulTitle(captured.windowTitle)
+                return try recognizerRef.recognizeFrame(
+                    cgImage: captured.image,
+                    paneLeft: geo.paneLeft,
+                    inputFloor: geo.inputFloor,
+                    frameHash: geo.frameHash,
+                    windowTitleHint: titleHint,
+                    fallbackSessionTitle: nil
+                )
+            }.value
+        } catch {
+            return nil
+        }
+        guard let frame, !frame.bubbles.isEmpty else { return nil }
+        lastFrameHashes[windowID] = frame.frameHash
+
+        let captureTime = Date()
+        let canonicalBubbles = frame.bubbles.map { bubble -> CapturedBubble in
+            var copy = bubble
+            copy.timeLabel = MarkdownExporter.resolveCanonicalTimeLabel(bubble.timeLabel, referenceDate: captureTime)
+            return copy
+        }
+
+        let stitcher = sessionStitcher(forTitle: frame.title)
+        let report = stitcher.ingestFrame(
+            title: frame.title,
+            isGroup: frame.isGroup,
+            bubbles: canonicalBubbles,
+            preferredGapDirection: .down
+        )
+        let draft = stitcher.buildDraft(source: .ambientOCR, fallbackTitle: frame.title)
+        guard !draft.messages.isEmpty else { return nil }
+        currentWeChatWindowTitle = Self.meaningfulTitle(frame.title) ?? currentWeChatWindowTitle
+
+        var added = report.addedCount
+        let settings = settingsProvider()
+        if settings.allowsAmbientCapture(forTitle: frame.title) {
+            let coord = coordinator
+            let expectedEpoch = await coord.currentEpoch(forTitle: draft.title)
+            if let result = await coord.persistAmbient(draft: draft, expectedEpoch: expectedEpoch, settings: settings) {
+                added = result.addedCount
+                rollDayIfNeeded()
+                if result.addedCount > 0 {
+                    todayAddedCount += result.addedCount
+                }
+                lastCapturedChat = result.summary.title
+                lastCapturedAt = Date()
+                updateStatusSummary()
+                onArchiveUpdated?()
+            }
+        } else {
+            lastCapturedChat = frame.title
+            lastCapturedAt = Date()
+        }
+
+        return (title: frame.title, messages: draft.messages, newlyAdded: added)
+    }
+
+    private func sessionStitcher(forTitle title: String) -> TimelineStitcher {
+        let slug = TextSanitizer.safeFileSlug(for: title).lowercased()
+        if let existing = stitchersBySlug[slug] {
+            return existing
+        }
+        if stitchersBySlug.count >= 40 {
+            stitchersBySlug.removeAll(keepingCapacity: true)
+        }
+        let created = TimelineStitcher()
+        stitchersBySlug[slug] = created
+        return created
+    }
+
+    private func rollDayIfNeeded() {
+        let dayKey = Self.todayKey()
+        if dayKey != currentDayKey {
+            currentDayKey = dayKey
+            todayAddedCount = 0
+        }
     }
 
     private func startForegroundTimerIfNeeded() {
@@ -265,6 +405,9 @@ public final class AmbientWeChatCollector: ObservableObject {
     }
 
     private func ingestRecognizedOCRFrame(_ frame: RecognizedChatFrame, settings: AppSettings) {
+        if isWeChatFrontmost, let title = Self.meaningfulTitle(frame.title), title != currentWeChatWindowTitle {
+            currentWeChatWindowTitle = title
+        }
         guard settings.allowsAmbientCapture(forTitle: frame.title) else { return }
 
         // Resolve relative WeChat time dividers ("昨天 14:20", "下午 3:20") at capture time BEFORE stitching
@@ -276,18 +419,7 @@ public final class AmbientWeChatCollector: ObservableObject {
             return copy
         }
 
-        let slug = TextSanitizer.safeFileSlug(for: frame.title).lowercased()
-        let stitcher: TimelineStitcher
-        if let existing = stitchersBySlug[slug] {
-            stitcher = existing
-        } else {
-            if stitchersBySlug.count >= 40 {
-                stitchersBySlug.removeAll(keepingCapacity: true)
-            }
-            let created = TimelineStitcher()
-            stitchersBySlug[slug] = created
-            stitcher = created
-        }
+        let stitcher = sessionStitcher(forTitle: frame.title)
 
         let report = stitcher.ingestFrame(
             title: frame.title,
@@ -348,11 +480,7 @@ public final class AmbientWeChatCollector: ObservableObject {
 
             await MainActor.run {
                 guard let self else { return }
-                let dayKey = Self.todayKey()
-                if dayKey != self.currentDayKey {
-                    self.currentDayKey = dayKey
-                    self.todayAddedCount = 0
-                }
+                self.rollDayIfNeeded()
                 if result.addedCount > 0 {
                     self.todayAddedCount += result.addedCount
                     self.lastCapturedChat = result.summary.title

@@ -6,9 +6,10 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 APP_NAME="WeChat for Agent"
 EXECUTABLE_NAME="WeChatForAgent"
+CLI_NAME="wechat-ctx"
 BUNDLE_ID="${WECHAT_FOR_AGENT_BUNDLE_ID:-app.rawcontext.wechat-for-agent}"
-VERSION="${WECHAT_FOR_AGENT_VERSION:-0.1.0}"
-BUILD_NUM="${WECHAT_FOR_AGENT_BUILD:-100}"
+VERSION="${WECHAT_FOR_AGENT_VERSION:-0.3.0}"
+BUILD_NUM="${WECHAT_FOR_AGENT_BUILD:-300}"
 OUT_DIR="${WECHAT_FOR_AGENT_OUT_DIR:-${REPO_ROOT}/dist}"
 MAKE_DMG=0
 INSTALL_LOCAL=0
@@ -18,17 +19,27 @@ for arg in "$@"; do
     --dmg) MAKE_DMG=1 ;;
     --install) INSTALL_LOCAL=1 ;;
     --out-dir=*) OUT_DIR="${arg#*=}" ;;
+    -h|--help)
+      echo "Usage: SIGN_IDENTITY=\"-\" $0 [--install] [--dmg] [--out-dir=<dir>]"
+      exit 0
+      ;;
+    *)
+      echo "[WeChat for Agent] ERROR: unknown argument: ${arg}" >&2
+      exit 2
+      ;;
   esac
 done
 
-echo "[WeChat for Agent] Building release binary..."
+echo "[WeChat for Agent] Building release binaries (${EXECUTABLE_NAME} + ${CLI_NAME}) v${VERSION}..."
 (cd "${REPO_ROOT}" && swift build -c release)
 BIN_DIR="$(cd "${REPO_ROOT}" && swift build -c release --show-bin-path)"
-BIN_PATH="${BIN_DIR}/${EXECUTABLE_NAME}"
-if [[ ! -x "${BIN_PATH}" ]]; then
-  echo "[WeChat for Agent] ERROR: executable not found at ${BIN_PATH}" >&2
-  exit 1
-fi
+
+for exe in "${EXECUTABLE_NAME}" "${CLI_NAME}"; do
+  if [[ ! -x "${BIN_DIR}/${exe}" ]]; then
+    echo "[WeChat for Agent] ERROR: executable not found at ${BIN_DIR}/${exe}" >&2
+    exit 1
+  fi
+done
 
 APP_BUNDLE="${OUT_DIR}/${APP_NAME}.app"
 CONTENTS="${APP_BUNDLE}/Contents"
@@ -37,8 +48,10 @@ RES_DIR="${CONTENTS}/Resources"
 
 rm -rf "${APP_BUNDLE}"
 mkdir -p "${MACOS_DIR}" "${RES_DIR}"
-cp "${BIN_PATH}" "${MACOS_DIR}/${EXECUTABLE_NAME}"
-chmod 755 "${MACOS_DIR}/${EXECUTABLE_NAME}"
+for exe in "${EXECUTABLE_NAME}" "${CLI_NAME}"; do
+  cp "${BIN_DIR}/${exe}" "${MACOS_DIR}/${exe}"
+  chmod 755 "${MACOS_DIR}/${exe}"
+done
 
 # Generate AppIcon.icns cleanly if missing or script is available
 ICON_PNG="${REPO_ROOT}/assets/AppIcon-1024.png"
@@ -47,7 +60,8 @@ if [[ ! -f "${ICON_PNG}" && -f "${SCRIPT_DIR}/generate_icon.swift" ]]; then
   swift "${SCRIPT_DIR}/generate_icon.swift" "${ICON_PNG}"
 fi
 if [[ -f "${ICON_PNG}" ]]; then
-  ICONSET_TMP="$(mktemp -d)/AppIcon.iconset"
+  ICONSET_PARENT="$(mktemp -d)"
+  ICONSET_TMP="${ICONSET_PARENT}/AppIcon.iconset"
   mkdir -p "${ICONSET_TMP}"
   for sz in 16 32 128 256 512; do
     sips -z "${sz}" "${sz}" "${ICON_PNG}" --out "${ICONSET_TMP}/icon_${sz}x${sz}.png" >/dev/null
@@ -55,7 +69,7 @@ if [[ -f "${ICON_PNG}" ]]; then
     sips -z "${sz2}" "${sz2}" "${ICON_PNG}" --out "${ICONSET_TMP}/icon_${sz}x${sz}@2x.png" >/dev/null
   done
   iconutil -c icns "${ICONSET_TMP}" -o "${RES_DIR}/AppIcon.icns"
-  rm -rf "$(dirname "${ICONSET_TMP}")"
+  rm -rf "${ICONSET_PARENT}"
 fi
 
 cat > "${CONTENTS}/Info.plist" <<EOF
@@ -95,7 +109,7 @@ cat > "${CONTENTS}/Info.plist" <<EOF
     <true/>
   </dict>
   <key>NSScreenCaptureUsageDescription</key>
-  <string>WeChat for Agent 仅在微信处于前台且您开启收录时，使用系统 ScreenCaptureKit 与 Apple Vision 纯内存识别可见聊天文字并本地归档至 ~/RawContext/WeChat，绝不落盘截图、绝不上传云端。</string>
+  <string>WeChat for Agent 仅在微信处于前台且您主动抓取或开启收录时，使用系统 ScreenCaptureKit 与 Apple Vision 纯内存识别可见聊天文字并本地归档至 ~/RawContext/WeChat，绝不落盘截图、绝不上传云端。</string>
 </dict>
 </plist>
 EOF
@@ -124,8 +138,26 @@ if [[ "${MAKE_DMG}" -eq 1 ]]; then
 fi
 
 if [[ "${INSTALL_LOCAL}" -eq 1 ]]; then
+  INSTALLED_APP="${HOME}/Applications/${APP_NAME}.app"
+  CLI_LINK_DIR="${HOME}/.local/bin"
+  CLI_LINK="${CLI_LINK_DIR}/${CLI_NAME}"
+  CLI_TARGET="${INSTALLED_APP}/Contents/MacOS/${CLI_NAME}"
+
   mkdir -p "${HOME}/Applications"
-  rm -rf "${HOME}/Applications/${APP_NAME}.app"
-  cp -R "${APP_BUNDLE}" "${HOME}/Applications/${APP_NAME}.app"
-  echo "[WeChat for Agent] Installed to ${HOME}/Applications/${APP_NAME}.app"
+  rm -rf "${INSTALLED_APP}"
+  cp -R "${APP_BUNDLE}" "${INSTALLED_APP}"
+
+  # Atomic symlink update: create a temp link next to the target, then rename over it.
+  mkdir -p "${CLI_LINK_DIR}"
+  TMP_LINK="${CLI_LINK_DIR}/.${CLI_NAME}.tmp.$$"
+  ln -sfn "${CLI_TARGET}" "${TMP_LINK}"
+  mv -f "${TMP_LINK}" "${CLI_LINK}"
+
+  echo "[WeChat for Agent] Installed app: ${INSTALLED_APP}"
+  echo "[WeChat for Agent] Installed CLI: ${CLI_LINK} -> ${CLI_TARGET}"
+  case ":${PATH}:" in
+    *":${CLI_LINK_DIR}:"*) ;;
+    *) echo "[WeChat for Agent] NOTE: add ${CLI_LINK_DIR} to PATH to run '${CLI_NAME}' directly." ;;
+  esac
+  echo "[WeChat for Agent] Try: ${CLI_NAME} status"
 fi

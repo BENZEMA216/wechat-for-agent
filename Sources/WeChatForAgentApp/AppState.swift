@@ -4,6 +4,14 @@ import Foundation
 import WeChatCaptureEngine
 import WeChatForAgentCore
 
+/// Central app state for WeChat for Agent v0.3.
+///
+/// Delivery contract (A1 + A2):
+/// - Every DEFAULT action is copy-to-clipboard + non-activating toast. Nothing here activates
+///   WeChat for Agent or switches the foreground app.
+/// - `codex://` deep links are only reachable via explicit, menu-only `open…InCodexDeepLink` actions.
+/// - Raw Memory `local_only` records stay excluded unless the user flips `rawMemoryIncludeLocalOnly`
+///   in Settings (fail-closed; handled inside `UnifiedWeChatRepository`).
 @MainActor
 final class AppState: ObservableObject {
     enum CopyMode {
@@ -21,9 +29,11 @@ final class AppState: ObservableObject {
 
     @Published var settings: AppSettings
     @Published var exportedChats: [ExportedChatSummary] = []
+    @Published var repositoryStatus: RepositoryStatus? = nil
     @Published var searchQuery: String = ""
     @Published var codexSkillStatus: AgentSkillInstaller.InstallStatus = .notInstalled(clientDetected: false)
     @Published var claudeSkillStatus: AgentSkillInstaller.InstallStatus = .notInstalled(clientDetected: false)
+    @Published var isCLIInstalled: Bool = false
     @Published var hasScreenRecordingPermission: Bool = false
     @Published var hasAccessibilityPermission: Bool = false
     @Published var clipboardHasWeChatThread: Bool = false
@@ -33,9 +43,16 @@ final class AppState: ObservableObject {
     @Published var overlayToast: OverlayToast? = nil
     @Published var pendingDraft: ChatSessionDraft? = nil
     @Published var isImportingFiles: Bool = false
+    @Published var isGrabbingCurrentChat: Bool = false
+    @Published var basketMessageCount: Int = 0
+    @Published var basketAttachmentCount: Int = 0
+    @Published var basketTitle: String = ""
+    @Published var basketPreview: String = ""
 
     let archiveCoordinator = ArchiveCoordinator()
     let collector: AmbientWeChatCollector
+    let unifiedRepository = UnifiedWeChatRepository()
+    let clipboardWatcher = WeChatClipboardWatcher()
 
     private let settingsStore = SettingsStore()
     private let parser = ClipboardAndFileParser()
@@ -43,6 +60,12 @@ final class AppState: ObservableObject {
     private let skillInstaller = AgentSkillInstaller()
     private var toastTask: Task<Void, Never>?
     private var overlayTask: Task<Void, Never>?
+    private var chatsRefreshGeneration: UInt64 = 0
+    private var watcherAttachmentsDirectory: URL?
+
+    private static let codexDeepLinkPrompt = "请阅读并分析以下微信聊天记录："
+    /// Upper bound of messages written into a materialized `exports/<slug>.md` for Raw Memory / external sessions.
+    nonisolated private static let materializeMessageLimit = 5000
 
     var onOpenReviewWindow: (() -> Void)?
     var onClosePopover: (() -> Void)?
@@ -50,6 +73,10 @@ final class AppState: ObservableObject {
     var onHideOverlayToast: (() -> Void)?
     var onOpenQuickPicker: (() -> Void)?
     var onOpenSettingsWindow: (() -> Void)?
+    /// Fired whenever basket / grab / chat-count / permission state changes so the companion dock can re-sync.
+    var onDockStateChanged: (() -> Void)?
+    /// Wired by the app delegate to `WeChatCompanionDockController.resetOffset()`.
+    var onResetDockOffset: (() -> Void)?
 
     init() {
         let loaded = settingsStore.load()
@@ -65,9 +92,13 @@ final class AppState: ObservableObject {
         collector.onArchiveUpdated = { [weak self] in
             self?.refreshExportedChatsAsync()
         }
+        clipboardWatcher.onBasketChanged = { [weak self] in
+            self?.syncBasketState()
+        }
 
         refreshAllState()
         collector.start()
+        applyClipboardWatcherSettings()
     }
 
     var filteredChats: [ExportedChatSummary] {
@@ -77,26 +108,45 @@ final class AppState: ObservableObject {
             $0.title.lowercased().contains(q)
                 || ($0.latestPreview?.lowercased().contains(q) ?? false)
                 || $0.source.displayName.lowercased().contains(q)
+                || $0.origin.displayName.lowercased().contains(q)
         }
     }
+
+    var hasBasketItems: Bool { basketMessageCount > 0 || basketAttachmentCount > 0 }
+
+    // MARK: - State Refresh
 
     func refreshAllState() {
         hasScreenRecordingPermission = CaptureBoundary.hasScreenCapturePermission()
         hasAccessibilityPermission = CaptureBoundary.hasAccessibilityPermission()
-        codexSkillStatus = skillInstaller.status(for: .codex, exportDirectory: settings.exportDirectoryURL)
-        claudeSkillStatus = skillInstaller.status(for: .claudeCode, exportDirectory: settings.exportDirectoryURL)
+        refreshSkillAndCLIStatus()
         refreshClipboardDetection()
         refreshExportedChatsAsync()
+        onDockStateChanged?()
     }
 
+    private func refreshSkillAndCLIStatus() {
+        isCLIInstalled = skillInstaller.isCLIInstalled()
+        let cliPath = skillCLIBinaryPath()
+        codexSkillStatus = skillInstaller.status(for: .codex, exportDirectory: settings.exportDirectoryURL, cliBinaryPath: cliPath)
+        claudeSkillStatus = skillInstaller.status(for: .claudeCode, exportDirectory: settings.exportDirectoryURL, cliBinaryPath: cliPath)
+    }
+
+    /// Lists unified sessions (local archive + Raw Memory Hub + external dirs) and repository status
+    /// OFF the main actor, so large Raw Memory databases never hitch the UI. Stale results are dropped.
     func refreshExportedChatsAsync() {
-        let root = settings.exportDirectoryURL
-        let coord = archiveCoordinator
+        chatsRefreshGeneration &+= 1
+        let generation = chatsRefreshGeneration
+        let repo = unifiedRepository
+        let snapshot = settings
         Task { [weak self] in
-            let list = await coord.listChats(in: root)
-            await MainActor.run {
-                self?.exportedChats = list
-            }
+            let (list, status) = await Task.detached(priority: .userInitiated) {
+                (repo.listSessions(settings: snapshot), repo.status(settings: snapshot))
+            }.value
+            guard let self, generation == self.chatsRefreshGeneration else { return }
+            if self.exportedChats != list { self.exportedChats = list }
+            if self.repositoryStatus != status { self.repositoryStatus = status }
+            self.onDockStateChanged?()
         }
     }
 
@@ -106,7 +156,7 @@ final class AppState: ObservableObject {
             clipboardPreviewSnippet = ""
             return
         }
-        if text.hasPrefix("[微信聊天 · ") {
+        if CaptureBasket.isSelfExportedBundle(text) || text.hasPrefix("[微信聊天 · ") {
             clipboardHasWeChatThread = false
             clipboardPreviewSnippet = ""
             return
@@ -124,7 +174,14 @@ final class AppState: ObservableObject {
     }
 
     func saveSettings(_ updated: AppSettings, refreshChats: Bool = true) {
-        let dirChanged = updated.exportDirectoryPath != settings.exportDirectoryPath
+        let previous = settings
+        let dirChanged = updated.exportDirectoryPath != previous.exportDirectoryPath
+        let sourcesChanged = dirChanged
+            || updated.rawMemoryHubEnabled != previous.rawMemoryHubEnabled
+            || updated.rawMemoryHubPath != previous.rawMemoryHubPath
+            || updated.rawMemoryIncludeLocalOnly != previous.rawMemoryIncludeLocalOnly
+            || updated.externalSourceDirs != previous.externalSourceDirs
+            || updated.selfNames != previous.selfNames
         settings = updated
         do {
             try settingsStore.save(updated)
@@ -132,8 +189,14 @@ final class AppState: ObservableObject {
             showToast("保存设置失败：\(error.localizedDescription)", isError: true)
         }
         collector.applyUpdatedSettings()
+        applyClipboardWatcherSettings()
         if refreshChats || dirChanged {
             refreshAllState()
+        } else {
+            if sourcesChanged {
+                refreshExportedChatsAsync()
+            }
+            onDockStateChanged?()
         }
     }
 
@@ -143,7 +206,273 @@ final class AppState: ObservableObject {
         saveSettings(next, refreshChats: false)
     }
 
-    // MARK: - 0.05s Instant Copy From Collected Archive
+    func setCompanionDockEnabled(_ enabled: Bool) {
+        guard settings.companionDockEnabled != enabled else { return }
+        var next = settings
+        next.companionDockEnabled = enabled
+        saveSettings(next, refreshChats: false)
+    }
+
+    func setClipboardAutoWatchEnabled(_ enabled: Bool) {
+        guard settings.clipboardAutoWatchEnabled != enabled else { return }
+        var next = settings
+        next.clipboardAutoWatchEnabled = enabled
+        saveSettings(next, refreshChats: false)
+    }
+
+    func resetDockOffset() {
+        onResetDockOffset?()
+        showToast("贴窗条已回到默认位置（微信窗口右上角）")
+    }
+
+    // MARK: - Zero-Permission `⌘C` Capture Basket
+
+    private func applyClipboardWatcherSettings() {
+        if settings.clipboardAutoWatchEnabled {
+            let dir = settings.exportDirectoryURL.appendingPathComponent("attachments", isDirectory: true)
+            if !clipboardWatcher.isWatching || watcherAttachmentsDirectory != dir {
+                watcherAttachmentsDirectory = dir
+                clipboardWatcher.start(
+                    attachmentsDirectory: dir,
+                    selfNamesProvider: { [weak self] in self?.settings.selfNames ?? [] }
+                )
+            }
+        } else if clipboardWatcher.isWatching {
+            clipboardWatcher.stop()
+            watcherAttachmentsDirectory = nil
+        }
+    }
+
+    private func syncBasketState() {
+        let w = clipboardWatcher
+        if basketMessageCount != w.basketMessageCount { basketMessageCount = w.basketMessageCount }
+        if basketAttachmentCount != w.basketAttachmentCount { basketAttachmentCount = w.basketAttachmentCount }
+        if basketTitle != w.basketTitle { basketTitle = w.basketTitle }
+        if basketPreview != w.lastCapturedPreview { basketPreview = w.lastCapturedPreview }
+        onDockStateChanged?()
+    }
+
+    func clearBasket() {
+        clipboardWatcher.clearBasket()
+        syncBasketState()
+    }
+
+    /// Removes exactly the basket entries that were delivered, so anything `⌘C`-ed meanwhile survives.
+    private func clearDeliveredBasketEntries(_ ids: [String]) {
+        let current = clipboardWatcher.basket.entries.map(\.id)
+        if Set(current).isSubset(of: Set(ids)) {
+            clipboardWatcher.clearBasket()
+        } else {
+            for id in ids {
+                clipboardWatcher.removeEntry(id: id)
+            }
+        }
+        syncBasketState()
+    }
+
+    /// Copies the `⌘C` capture basket to the clipboard (default) or its saved `@path` (`asFileRef`).
+    /// Copy-only: never switches the foreground app.
+    func copyBasketToClipboard(asFileRef: Bool = false) {
+        let redaction = settings.defaultRedaction
+        guard let snapshot = clipboardWatcher.exportBasketSnapshot(redaction: redaction),
+              !snapshot.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            showOverlayFlash(title: "发送篮还是空的", subtitle: "在微信里多选消息按 ⌘C 即可收入", isError: true)
+            return
+        }
+        let basket = clipboardWatcher.basket
+        let title = basket.inferredChatTitle
+        let count = snapshot.messageCount
+        let entryIDs = basket.entries.map(\.id)
+        let draft = basket.toDraft()
+        let shouldArchive = asFileRef || (settings.clipboardAutoArchiveEnabled && !isExcludedTitle(title))
+
+        if !asFileRef {
+            // Instant path: clipboard + toast first, archive in the background.
+            copyToPasteboard(snapshot.text)
+            playSuccessSoundIfEnabled()
+            showOverlayFlash(
+                title: basketToastTitle(title: title, count: count, attachments: snapshot.attachmentCount),
+                subtitle: "已写入剪贴板，切去 Codex 直接 ⌘V",
+                isError: false
+            )
+            clearDeliveredBasketEntries(entryIDs)
+            if shouldArchive, let draft {
+                archiveDraftInBackground(draft)
+            }
+            return
+        }
+
+        guard let draft else {
+            // Attachment-only basket: nothing to write as Markdown; fall back to the clean text bundle.
+            copyToPasteboard(snapshot.text)
+            playSuccessSoundIfEnabled()
+            showOverlayFlash(
+                title: basketToastTitle(title: title, count: count, attachments: snapshot.attachmentCount),
+                subtitle: "仅含附件，已复制附件路径清单，直接 ⌘V",
+                isError: false
+            )
+            clearDeliveredBasketEntries(entryIDs)
+            return
+        }
+
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let result = try await self.archiveDraft(draft)
+                let ref = CodexDeliveryHelper.codexReference(for: result.summary.fileURL)
+                self.copyToPasteboard(ref)
+                self.playSuccessSoundIfEnabled()
+                self.showOverlayFlash(
+                    title: "已复制 @路径「\(title)」· \(count) 条",
+                    subtitle: "已写入剪贴板，切去 Codex 直接 ⌘V",
+                    isError: false
+                )
+                self.clearDeliveredBasketEntries(entryIDs)
+                self.refreshExportedChatsAsync()
+            } catch {
+                self.showOverlayFlash(title: "保存发送篮失败", subtitle: error.localizedDescription, isError: true)
+            }
+        }
+    }
+
+    /// Explicit, menu-only action: archives the basket, copies the bundle as a fallback, then opens `codex://`.
+    func openBasketInCodexDeepLink() {
+        let redaction = settings.defaultRedaction
+        guard let snapshot = clipboardWatcher.exportBasketSnapshot(redaction: redaction),
+              !snapshot.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            showOverlayFlash(title: "发送篮还是空的", subtitle: "在微信里多选消息按 ⌘C 即可收入", isError: true)
+            return
+        }
+        let basket = clipboardWatcher.basket
+        let title = basket.inferredChatTitle
+        let entryIDs = basket.entries.map(\.id)
+        let draft = basket.toDraft()
+        let bundleText = snapshot.text
+        copyToPasteboard(bundleText)
+
+        Task { [weak self] in
+            guard let self else { return }
+            var savedURL: URL? = nil
+            if let draft {
+                savedURL = try? await self.archiveDraft(draft).summary.fileURL
+            }
+            self.clearDeliveredBasketEntries(entryIDs)
+            self.openCodexDeepLink(fileURL: savedURL, bundleText: bundleText, title: title)
+            self.refreshExportedChatsAsync()
+        }
+    }
+
+    // MARK: - `⌥⇧C` Grab Current Chat (Copy-Only)
+
+    /// `⌥⇧C` / dock primary action. Delivers the `⌘C` basket when it has items; otherwise grabs the
+    /// current WeChat chat (fresh OCR when permitted + unified repository history) and copies it.
+    func grabCurrentChatAndCopy(asFileRef: Bool = false) {
+        if !clipboardWatcher.basket.isEmpty {
+            copyBasketToClipboard(asFileRef: asFileRef)
+            return
+        }
+        guard !isGrabbingCurrentChat else { return }
+        isGrabbingCurrentChat = true
+        onDockStateChanged?()
+
+        Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.isGrabbingCurrentChat = false
+                self.onDockStateChanged?()
+            }
+
+            var fresh: (title: String, messages: [ChatMessage], newlyAdded: Int)? = nil
+            if CaptureBoundary.hasScreenCapturePermission() {
+                fresh = await self.collector.captureCurrentWindowOnce()
+            }
+
+            self.collector.refreshCurrentWeChatWindowTitle()
+            let title = Self.meaningfulTitle(fresh?.title)
+                ?? Self.meaningfulTitle(self.collector.currentWeChatWindowTitle)
+                ?? Self.meaningfulTitle(CaptureBoundary.findWeChatChatWindow(requireFrontmost: false)?.title)
+
+            guard let title else {
+                self.showNoCurrentChatToast()
+                return
+            }
+
+            let snapshot = self.settings
+            let repo = self.unifiedRepository
+            let (summary, stored) = await Task.detached(priority: .userInitiated) { () -> (ExportedChatSummary?, [ChatMessage]) in
+                guard let found = repo.findSession(matchingTitle: title, settings: snapshot) else { return (nil, []) }
+                let msgs = repo.loadMessages(for: found, settings: snapshot, scope: snapshot.quickCopyScope)
+                return (found, msgs)
+            }.value
+
+            let merged = Self.mergeMessages(
+                stored: stored,
+                fresh: fresh?.messages ?? [],
+                redaction: snapshot.defaultRedaction
+            )
+            let finalMessages = Self.applyScope(snapshot.quickCopyScope, to: merged)
+            guard !finalMessages.isEmpty else {
+                self.showNoCurrentChatToast()
+                return
+            }
+            let displayTitle = summary?.title ?? title
+            let addedFresh = merged.count > stored.count
+
+            if asFileRef {
+                do {
+                    let fileURL: URL
+                    if let summary, summary.origin == .localArchive, !addedFresh,
+                       FileManager.default.fileExists(atPath: summary.fileURL.path) {
+                        fileURL = summary.fileURL
+                    } else {
+                        let draft = ChatSessionDraft(
+                            title: displayTitle,
+                            isGroup: summary?.isGroup ?? false,
+                            source: fresh != nil ? .ambientOCR : (summary?.source ?? .clipboardPaste),
+                            messages: finalMessages
+                        )
+                        fileURL = try await self.archiveDraft(draft).summary.fileURL
+                        self.refreshExportedChatsAsync()
+                    }
+                    let ref = CodexDeliveryHelper.codexReference(for: fileURL)
+                    self.copyToPasteboard(ref)
+                    self.playSuccessSoundIfEnabled()
+                    self.showOverlayFlash(
+                        title: "已复制当前群 @路径「\(displayTitle)」· \(finalMessages.count) 条",
+                        subtitle: "已写入剪贴板，不切换当前窗口",
+                        isError: false
+                    )
+                } catch {
+                    self.showOverlayFlash(title: "保存当前聊天失败", subtitle: error.localizedDescription, isError: true)
+                }
+                return
+            }
+
+            let bundle = CodexDeliveryHelper.formatClipboardBundle(
+                title: displayTitle,
+                messages: finalMessages,
+                redaction: snapshot.defaultRedaction
+            )
+            self.copyToPasteboard(bundle.text)
+            self.playSuccessSoundIfEnabled()
+            self.showOverlayFlash(
+                title: "已复制当前群「\(displayTitle)」· \(finalMessages.count) 条",
+                subtitle: "已写入剪贴板，不切换当前窗口",
+                isError: false
+            )
+        }
+    }
+
+    private func showNoCurrentChatToast() {
+        showOverlayFlash(
+            title: "未获取到当前聊天记录",
+            subtitle: "可在微信里多选消息按 ⌘C，或开启录屏权限自动抓当前群",
+            isError: false,
+            durationSeconds: 2.6
+        )
+    }
+
+    // MARK: - Instant Copy From Any Source (Local / Raw Memory / External)
 
     func copyChatInstant(
         _ summary: ExportedChatSummary,
@@ -154,39 +483,131 @@ final class AppState: ObservableObject {
         let useFileRef = forceFileRef || (settings.clipboardOutputMode == .codexFileRef && scope == nil)
 
         if useFileRef {
-            let ref = exporter.codexReference(for: summary.fileURL)
-            copyToPasteboard(ref)
-            playSuccessSoundIfEnabled()
-            showToast("已复制 \(ref) 给 Codex")
-            showOverlayFlash(
-                title: "已复制 @路径「\(summary.title)」",
-                subtitle: "\(ref) — 直接 ⌘V 给 Codex",
-                isError: false
-            )
-            return
-        }
-
-        guard let packed = exporter.compactClipboardText(
-            fromArchivedFile: summary.fileURL,
-            scope: effectiveScope,
-            redaction: settings.defaultRedaction
-        ) else {
-            // Fail closed when redaction is enabled: never fall back to copying unredacted raw Markdown!
-            if settings.defaultRedaction.enabled {
-                showToast("无法读取或脱敏「\(summary.title)」", isError: true)
+            if summary.origin == .localArchive, FileManager.default.fileExists(atPath: summary.fileURL.path) {
+                let ref = CodexDeliveryHelper.codexReference(for: summary.fileURL)
+                copyToPasteboard(ref)
+                playSuccessSoundIfEnabled()
+                showToast("已复制 \(ref) 给 Codex")
+                showOverlayFlash(
+                    title: "已复制 @路径「\(summary.title)」",
+                    subtitle: "已写入剪贴板，切去 Codex 直接 ⌘V",
+                    isError: false
+                )
                 return
             }
-            copyFullMarkdown(for: summary)
+            let snapshot = settings
+            let repo = unifiedRepository
+            Task { [weak self] in
+                let fileURL = await Task.detached(priority: .userInitiated) {
+                    Self.materializeSession(summary, settings: snapshot, repository: repo)
+                }.value
+                guard let self else { return }
+                guard let fileURL else {
+                    self.showToast("无法读取「\(summary.title)」", isError: true)
+                    self.showOverlayFlash(title: "无法读取「\(summary.title)」", subtitle: "该来源暂时没有可读消息", isError: true)
+                    return
+                }
+                let ref = CodexDeliveryHelper.codexReference(for: fileURL)
+                self.copyToPasteboard(ref)
+                self.playSuccessSoundIfEnabled()
+                self.showToast("已生成并复制 \(ref) 给 Codex")
+                self.showOverlayFlash(
+                    title: "已复制 @路径「\(summary.title)」",
+                    subtitle: "已从\(summary.origin.displayName)生成本地 Markdown，直接 ⌘V",
+                    isError: false
+                )
+            }
             return
         }
 
-        copyToPasteboard(packed.text)
-        playSuccessSoundIfEnabled()
-        let title = "已复制「\(packed.title)」\(packed.effectiveScopeLabel)（\(packed.count) 条）"
-        let sub = settings.defaultRedaction.enabled ? "已自动脱敏 — 直接 ⌘V 粘贴给 Agent" : "直接 ⌘V 粘贴给 Agent"
-        showToast("\(title) · \(sub)")
-        showOverlayFlash(title: title, subtitle: sub, isError: false)
+        let snapshot = settings
+        let repo = unifiedRepository
+        Task { [weak self] in
+            let packed = await Task.detached(priority: .userInitiated) { () -> (text: String, count: Int)? in
+                let msgs = repo.loadMessages(for: summary, settings: snapshot, scope: effectiveScope)
+                    .filter { !$0.isGapMarker }
+                guard !msgs.isEmpty else { return nil }
+                let bundle = CodexDeliveryHelper.formatClipboardBundle(
+                    title: summary.title,
+                    messages: msgs,
+                    redaction: snapshot.defaultRedaction
+                )
+                return (bundle.text, msgs.count)
+            }.value
+            guard let self else { return }
+            guard let packed else {
+                // Fail closed when redaction is enabled: never fall back to copying unredacted raw Markdown.
+                if summary.origin == .localArchive, !snapshot.defaultRedaction.enabled,
+                   FileManager.default.fileExists(atPath: summary.fileURL.path) {
+                    self.copyFullMarkdown(for: summary)
+                } else {
+                    self.showToast("无法读取或脱敏「\(summary.title)」", isError: true)
+                    self.showOverlayFlash(title: "无法读取「\(summary.title)」", subtitle: "未复制任何内容", isError: true)
+                }
+                return
+            }
+            self.copyToPasteboard(packed.text)
+            self.playSuccessSoundIfEnabled()
+            let title = "已复制「\(summary.title)」\(effectiveScope.displayLabel)（\(packed.count) 条）"
+            let sub = snapshot.defaultRedaction.enabled
+                ? "已自动脱敏 · 已写入剪贴板，不切换当前窗口"
+                : "已写入剪贴板，不切换当前窗口"
+            self.showToast("\(title) · 直接 ⌘V")
+            self.showOverlayFlash(title: title, subtitle: sub, isError: false)
+        }
     }
+
+    /// Explicit, menu-only action: copies the bundle as a fallback, then opens the chat in Codex via `codex://`.
+    func openChatInCodexDeepLink(_ summary: ExportedChatSummary, scope: CopyMessageScope? = nil) {
+        let effectiveScope = scope ?? settings.quickCopyScope
+        let snapshot = settings
+        let repo = unifiedRepository
+        Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) { () -> (fileURL: URL?, text: String)? in
+                let msgs = repo.loadMessages(for: summary, settings: snapshot, scope: effectiveScope)
+                    .filter { !$0.isGapMarker }
+                guard !msgs.isEmpty else { return nil }
+                let bundle = CodexDeliveryHelper.formatClipboardBundle(
+                    title: summary.title,
+                    messages: msgs,
+                    redaction: snapshot.defaultRedaction
+                )
+                let fileURL: URL?
+                if summary.origin == .localArchive, FileManager.default.fileExists(atPath: summary.fileURL.path) {
+                    fileURL = summary.fileURL
+                } else {
+                    fileURL = Self.materializeSession(summary, settings: snapshot, repository: repo)
+                }
+                return (fileURL, bundle.text)
+            }.value
+            guard let self else { return }
+            guard let result else {
+                self.showOverlayFlash(title: "无法读取「\(summary.title)」", subtitle: "未打开 Codex", isError: true)
+                return
+            }
+            self.copyToPasteboard(result.text)
+            self.openCodexDeepLink(fileURL: result.fileURL, bundleText: result.text, title: summary.title)
+        }
+    }
+
+    private func openCodexDeepLink(fileURL: URL?, bundleText: String, title: String) {
+        guard let url = CodexDeliveryHelper.codexDeepLinkURL(
+            fileURL: fileURL,
+            promptPrefix: Self.codexDeepLinkPrompt,
+            inlineSnippet: bundleText
+        ) else {
+            showOverlayFlash(title: "无法生成 Codex 链接", subtitle: "内容已复制到剪贴板，可手动 ⌘V", isError: true)
+            return
+        }
+        if NSWorkspace.shared.open(url) {
+            playSuccessSoundIfEnabled()
+            showOverlayFlash(title: "已在 Codex 中打开「\(title)」", subtitle: "正文也已复制到剪贴板作为兜底", isError: false)
+        } else {
+            showOverlayFlash(title: "未找到 Codex", subtitle: "内容已复制到剪贴板，可手动 ⌘V", isError: true)
+        }
+    }
+
+    // MARK: - Exclusion & Deletion (Local Archive Only)
 
     func excludeChat(_ summary: ExportedChatSummary, alsoDeleteFile: Bool = true) {
         var next = settings
@@ -196,7 +617,8 @@ final class AppState: ObservableObject {
             next.excludedTitles.append(summary.title)
         }
         // Also record the canonical filename slug in case `summary.title` was previously redacted.
-        if !next.excludedTitles.contains(where: { TextSanitizer.safeFileSlug(for: $0).lowercased() == slug.lowercased() }) {
+        if summary.origin == .localArchive,
+           !next.excludedTitles.contains(where: { TextSanitizer.safeFileSlug(for: $0).lowercased() == slug.lowercased() }) {
             next.excludedTitles.append(slug)
         }
         saveSettings(next, refreshChats: false)
@@ -204,17 +626,22 @@ final class AppState: ObservableObject {
 
         let coord = archiveCoordinator
         let root = settings.exportDirectoryURL
+        let deleteLocal = alsoDeleteFile && summary.origin == .localArchive
         Task { [weak self] in
-            if alsoDeleteFile {
+            if deleteLocal {
                 try? await coord.deleteChat(title: summary.title, fileURL: summary.fileURL, in: root)
             } else {
                 _ = await coord.invalidate(title: summary.title)
             }
-            await MainActor.run {
-                self?.refreshExportedChatsAsync()
-                self?.showToast("已屏蔽「\(summary.title)」，后续不再收录")
-            }
+            self?.refreshExportedChatsAsync()
+            self?.showToast("已屏蔽「\(summary.title)」，后续不再收录")
         }
+    }
+
+    private func isExcludedTitle(_ title: String) -> Bool {
+        let norm = TextSanitizer.normalizeTitle(title).lowercased()
+        guard !norm.isEmpty else { return false }
+        return settings.excludedTitles.contains { TextSanitizer.normalizeTitle($0).lowercased() == norm }
     }
 
     // MARK: - Secondary Zero-Permission Import (Clipboard Clean / File Drop)
@@ -275,7 +702,7 @@ final class AppState: ObservableObject {
 
                 self.refreshExportedChatsAsync()
                 let indexURL = exportRoot.appendingPathComponent("INDEX.md")
-                let ref = self.exporter.codexReference(for: indexURL)
+                let ref = CodexDeliveryHelper.codexReference(for: indexURL)
                 self.copyToPasteboard(ref)
                 self.playSuccessSoundIfEnabled()
                 self.showToast("已导入 \(drafts.count) 个会话（+\(totalAdded) 条），已复制 \(ref)")
@@ -315,7 +742,11 @@ final class AppState: ObservableObject {
         Task { [weak self] in
             guard let self else { return }
             do {
-                let (compact, _) = self.exporter.renderCompactClipboardText(draft: draft, redaction: redaction)
+                let bundle = CodexDeliveryHelper.formatClipboardBundle(
+                    title: draft.title,
+                    messages: draft.messages.filter { !$0.isGapMarker },
+                    redaction: redaction
+                )
                 let result = try await coord.exportExplicit(
                     draft: draft,
                     to: root,
@@ -325,11 +756,11 @@ final class AppState: ObservableObject {
                     rawMemoryEndpoint: endpoint
                 )
                 if outputMode == .codexFileRef {
-                    let ref = self.exporter.codexReference(for: result.summary.fileURL)
+                    let ref = CodexDeliveryHelper.codexReference(for: result.summary.fileURL)
                     self.copyToPasteboard(ref)
                     self.showOverlayFlash(title: "已导入「\(draft.title)」", subtitle: "已复制 \(ref) — 直接粘进 Codex", isError: false)
                 } else {
-                    self.copyToPasteboard(compact)
+                    self.copyToPasteboard(bundle.text)
                     self.showOverlayFlash(title: "已复制 \(draft.nonGapMessageCount) 条「\(draft.title)」", subtitle: "直接 ⌘V 粘贴给 Agent", isError: false)
                 }
                 self.playSuccessSoundIfEnabled()
@@ -343,7 +774,8 @@ final class AppState: ObservableObject {
     // MARK: - Lossless Preview & Manual Review Export
 
     func openPreviewForExistingChat(_ summary: ExportedChatSummary) {
-        guard let loadedDraft = exporter.loadDraft(fromArchivedFile: summary.fileURL) else {
+        guard summary.origin == .localArchive,
+              let loadedDraft = exporter.loadDraft(fromArchivedFile: summary.fileURL) else {
             showToast("无法读取会话文件", isError: true)
             return
         }
@@ -385,7 +817,7 @@ final class AppState: ObservableObject {
                     self.copyToPasteboard(compact)
                     self.showToast("已复制 \(result.summary.messageCount) 条正文 — 直接 ⌘V 粘贴")
                 case .codexReference:
-                    let ref = self.exporter.codexReference(for: result.summary.fileURL)
+                    let ref = CodexDeliveryHelper.codexReference(for: result.summary.fileURL)
                     self.copyToPasteboard(ref)
                     self.showToast("已保存并复制 \(ref) 给 Codex")
                 case .codexPrompt:
@@ -417,24 +849,27 @@ final class AppState: ObservableObject {
             if !FileManager.default.fileExists(atPath: indexURL.path) {
                 try? await coord.rebuildIndex(in: root)
             }
-            await MainActor.run {
-                guard let self else { return }
-                let ref = self.exporter.codexReference(for: indexURL)
-                self.copyToPasteboard(ref)
-                self.playSuccessSoundIfEnabled()
-                self.showToast("已复制总索引 \(ref) 给 Codex")
-            }
+            guard let self else { return }
+            let ref = CodexDeliveryHelper.codexReference(for: indexURL)
+            self.copyToPasteboard(ref)
+            self.playSuccessSoundIfEnabled()
+            self.showToast("已复制总索引 \(ref) 给 Codex")
         }
     }
 
     func copyCodexPrompt(for summary: ExportedChatSummary) {
+        guard summary.origin == .localArchive else {
+            copyChatInstant(summary, forceFileRef: true)
+            return
+        }
         copyToPasteboard(exporter.codexPromptSnippet(for: summary))
         playSuccessSoundIfEnabled()
         showToast("已复制 Codex 引导提示词")
     }
 
     func copyFullMarkdown(for summary: ExportedChatSummary) {
-        guard let text = try? String(contentsOf: summary.fileURL, encoding: .utf8) else {
+        guard summary.origin == .localArchive,
+              let text = try? String(contentsOf: summary.fileURL, encoding: .utf8) else {
             showToast("无法读取文件内容", isError: true)
             return
         }
@@ -444,20 +879,20 @@ final class AppState: ObservableObject {
     }
 
     func deleteChat(_ summary: ExportedChatSummary) {
+        guard summary.origin == .localArchive else {
+            showToast("「\(summary.title)」来自\(summary.origin.displayName)（只读挂载），不会被删除", isError: true)
+            return
+        }
         collector.forgetSession(title: summary.title)
         let coord = archiveCoordinator
         let root = settings.exportDirectoryURL
         Task { [weak self] in
             do {
                 try await coord.deleteChat(title: summary.title, fileURL: summary.fileURL, in: root)
-                await MainActor.run {
-                    self?.refreshExportedChatsAsync()
-                    self?.showToast("已删除「\(summary.title)」")
-                }
+                self?.refreshExportedChatsAsync()
+                self?.showToast("已删除「\(summary.title)」")
             } catch {
-                await MainActor.run {
-                    self?.showToast("删除失败：\(error.localizedDescription)", isError: true)
-                }
+                self?.showToast("删除失败：\(error.localizedDescription)", isError: true)
             }
         }
     }
@@ -472,34 +907,108 @@ final class AppState: ObservableObject {
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
-    // MARK: - Codex & Optional Secondary Skill Installation
+    // MARK: - External Read-Only Sources
 
-    func installSkill(for target: AgentSkillInstaller.AgentTarget) {
+    func addExternalSourceDirectory() {
+        let panel = NSOpenPanel()
+        panel.title = "选择外部微信导出目录（WeFlow / ChatLab / chatlog / Markdown，只读）"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = false
+        panel.allowsMultipleSelection = true
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK else { return }
+        var next = settings
+        var added = 0
+        for url in panel.urls {
+            let path = url.standardizedFileURL.path
+            if !next.externalSourceDirs.contains(path) {
+                next.externalSourceDirs.append(path)
+                added += 1
+            }
+        }
+        guard added > 0 else { return }
+        saveSettings(next, refreshChats: false)
+        showToast("已挂载 \(added) 个外部目录（只读）")
+    }
+
+    func removeExternalSourceDirectory(_ path: String) {
+        var next = settings
+        next.externalSourceDirs.removeAll { $0 == path }
+        guard next.externalSourceDirs != settings.externalSourceDirs else { return }
+        saveSettings(next, refreshChats: false)
+    }
+
+    // MARK: - Codex / Claude Code Skill & `wechat-ctx` CLI
+
+    /// The CLI path embedded in `SKILL.md` (only when the symlink is actually installed).
+    private func skillCLIBinaryPath() -> String? {
+        skillInstaller.isCLIInstalled() ? skillInstaller.cliInstallPath().path : nil
+    }
+
+    /// `wechat-ctx` shipped next to the app executable (`WeChatForAgent.app/Contents/MacOS/wechat-ctx`
+    /// or the SwiftPM build directory). Never resolves to the installed symlink itself.
+    private func bundledCLIBinaryURL() -> URL? {
+        guard let exe = Bundle.main.executableURL else { return nil }
+        let candidate = exe.deletingLastPathComponent().appendingPathComponent("wechat-ctx")
+        let installed = skillInstaller.cliInstallPath().standardizedFileURL.path
+        guard candidate.standardizedFileURL.path != installed,
+              FileManager.default.isExecutableFile(atPath: candidate.path) else {
+            return nil
+        }
+        return candidate
+    }
+
+    func installSkillAndCLI(for targets: [AgentSkillInstaller.AgentTarget]) {
         let root = settings.exportDirectoryURL
         let coord = archiveCoordinator
         Task { [weak self] in
             guard let self else { return }
+            var notes: [String] = []
+            if let bundled = self.bundledCLIBinaryURL() {
+                do {
+                    try self.skillInstaller.installCLISymlink(from: bundled)
+                    notes.append("wechat-ctx 已链接到 ~/.local/bin")
+                } catch {
+                    notes.append("wechat-ctx 链接失败：\(error.localizedDescription)")
+                }
+            } else if !self.skillInstaller.isCLIInstalled() {
+                notes.append("未找到内置 wechat-ctx，Skill 将直接读取 Markdown 归档")
+            }
+
             do {
                 try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
                 try? await coord.rebuildIndex(in: root)
-                let path = try self.skillInstaller.install(for: target, exportDirectory: root)
-                self.refreshAllState()
-                self.showToast("已为 \(target.displayName) 安装轻量 Skill（\(path.lastPathComponent)）")
+                let cliPath = self.skillCLIBinaryPath()
+                for target in targets {
+                    try self.skillInstaller.install(for: target, exportDirectory: root, cliBinaryPath: cliPath)
+                }
+                self.refreshSkillAndCLIStatus()
+                let names = targets.map(\.displayName).joined(separator: " + ")
+                let suffix = notes.isEmpty ? "" : "（\(notes.joined(separator: "；"))）"
+                self.showToast("已为 \(names) 安装 Skill\(suffix)")
             } catch {
-                self.showToast("安装 \(target.displayName) Skill 失败：\(error.localizedDescription)", isError: true)
+                self.refreshSkillAndCLIStatus()
+                self.showToast("安装 Skill 失败：\(error.localizedDescription)", isError: true)
             }
         }
+    }
+
+    func installSkill(for target: AgentSkillInstaller.AgentTarget) {
+        installSkillAndCLI(for: [target])
     }
 
     func uninstallSkill(for target: AgentSkillInstaller.AgentTarget) {
         do {
             try skillInstaller.uninstall(for: target)
-            refreshAllState()
+            refreshSkillAndCLIStatus()
             showToast("已卸载 \(target.displayName) Skill")
         } catch {
             showToast("卸载失败：\(error.localizedDescription)", isError: true)
         }
     }
+
+    var cliInstallDisplayPath: String { "~/.local/bin/wechat-ctx" }
 
     // MARK: - Permissions & Utilities
 
@@ -544,6 +1053,7 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// Non-activating floating toast (never takes focus or switches apps).
     func showOverlayFlash(title: String, subtitle: String, isError: Bool, durationSeconds: Double = 1.7) {
         overlayTask?.cancel()
         overlayToast = OverlayToast(title: title, subtitle: subtitle, isError: isError)
@@ -568,5 +1078,124 @@ final class AppState: ObservableObject {
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(text, forType: .string)
+        // Loop guard: the `⌘C` watcher must never re-ingest our own writes.
+        clipboardWatcher.markSelfClipboardWrite(changeCount: pb.changeCount)
+    }
+
+    // MARK: - Archiving Helpers
+
+    private func archiveDraft(_ draft: ChatSessionDraft) async throws -> ExportResult {
+        try await archiveCoordinator.exportExplicit(
+            draft: draft,
+            to: settings.exportDirectoryURL,
+            redaction: settings.defaultRedaction,
+            mergeExisting: settings.mergeExistingSession,
+            pushRawMemory: settings.rawMemorySyncEnabled,
+            rawMemoryEndpoint: settings.rawMemoryEndpoint
+        )
+    }
+
+    private func archiveDraftInBackground(_ draft: ChatSessionDraft) {
+        Task { [weak self] in
+            guard let self else { return }
+            if (try? await self.archiveDraft(draft)) != nil {
+                self.refreshExportedChatsAsync()
+            }
+        }
+    }
+
+    private func basketToastTitle(title: String, count: Int, attachments: Int) -> String {
+        if count == 0, attachments > 0 {
+            return "已复制「\(title)」· \(attachments) 个附件"
+        }
+        let attachmentNote = attachments > 0 ? " + \(attachments) 个附件" : ""
+        return "已复制「\(title)」· \(count) 条\(attachmentNote)"
+    }
+
+    // MARK: - Pure Helpers (nonisolated)
+
+    nonisolated private static func meaningfulTitle(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        if trimmed == "微信" || trimmed.lowercased() == "wechat" { return nil }
+        return trimmed
+    }
+
+    /// Appends freshly OCR-ed messages that are not already present in the stored history.
+    /// Fresh messages are redacted with the same options first, so redacted archive copies dedupe cleanly.
+    nonisolated static func mergeMessages(
+        stored: [ChatMessage],
+        fresh: [ChatMessage],
+        redaction: RedactionOptions
+    ) -> [ChatMessage] {
+        let storedClean = stored.filter { !$0.isGapMarker }
+        var freshClean = fresh.filter { !$0.isGapMarker }
+        guard !freshClean.isEmpty else { return storedClean }
+        if redaction.enabled {
+            let draft = ChatSessionDraft(title: "", isGroup: false, source: .ambientOCR, messages: freshClean)
+            freshClean = PrivacyRedactor().redact(draft, options: redaction).0.messages
+        }
+        guard !storedClean.isEmpty else { return freshClean }
+
+        func key(_ m: ChatMessage) -> String {
+            "\(m.side.rawValue)|\(TextSanitizer.normalizeForDedup(m.text))"
+        }
+        var seenIDs = Set(storedClean.map(\.id))
+        var seenKeys = Set(storedClean.map(key))
+        var merged = storedClean
+        for msg in freshClean {
+            let k = key(msg)
+            guard !seenIDs.contains(msg.id), !seenKeys.contains(k) else { continue }
+            seenIDs.insert(msg.id)
+            seenKeys.insert(k)
+            merged.append(msg)
+        }
+        return merged
+    }
+
+    nonisolated static func applyScope(_ scope: CopyMessageScope, to messages: [ChatMessage]) -> [ChatMessage] {
+        switch scope {
+        case .last30: return Array(messages.suffix(30))
+        case .last100: return Array(messages.suffix(100))
+        case .today, .all: return messages
+        }
+    }
+
+    /// Writes a clean (redaction-honoring) Markdown copy of a Raw Memory / external session to
+    /// `<exportDir>/exports/<slug>.md` so `@path` references point at a real, Codex-readable file.
+    nonisolated static func materializeSession(
+        _ summary: ExportedChatSummary,
+        settings: AppSettings,
+        repository: UnifiedWeChatRepository
+    ) -> URL? {
+        let fm = FileManager.default
+        if summary.origin == .localArchive, fm.fileExists(atPath: summary.fileURL.path) {
+            return summary.fileURL
+        }
+        let messages = repository.loadMessages(
+            for: summary,
+            settings: settings,
+            scope: .all,
+            limit: materializeMessageLimit
+        ).filter { !$0.isGapMarker }
+        guard !messages.isEmpty else { return nil }
+
+        let draft = ChatSessionDraft(
+            title: summary.title,
+            isGroup: summary.isGroup,
+            source: summary.source,
+            messages: messages,
+            sourceDetail: summary.origin.displayName
+        )
+        let (markdown, _) = MarkdownExporter().renderPreviewMarkdown(draft: draft, redaction: settings.defaultRedaction)
+        let exportsDir = settings.exportDirectoryURL.appendingPathComponent("exports", isDirectory: true)
+        let fileURL = exportsDir.appendingPathComponent("\(TextSanitizer.safeFileSlug(for: summary.title)).md")
+        do {
+            try fm.createDirectory(at: exportsDir, withIntermediateDirectories: true)
+            try Data(markdown.utf8).write(to: fileURL, options: .atomic)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+            return fileURL
+        } catch {
+            return nil
+        }
     }
 }

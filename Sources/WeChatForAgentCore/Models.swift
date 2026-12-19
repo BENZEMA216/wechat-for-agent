@@ -165,7 +165,37 @@ public struct RedactionOptions: Codable, Equatable, Sendable {
     public static let disabled = RedactionOptions(enabled: false)
 }
 
-public struct RedactionStats: Equatable, Sendable {
+public enum DataSourceOrigin: String, Codable, CaseIterable, Sendable {
+    case localArchive = "local_archive"
+    case rawMemoryHub = "raw_memory_hub"
+    case externalFolder = "external_folder"
+
+    public var displayName: String {
+        switch self {
+        case .localArchive: return "本地归档"
+        case .rawMemoryHub: return "Raw Memory"
+        case .externalFolder: return "外部目录"
+        }
+    }
+}
+
+public enum DeliveryAction: String, Codable, CaseIterable, Identifiable, Sendable {
+    case clipboardOnly = "clipboard_only"
+    case codexFileRef = "codex_file_ref"
+    case codexDeepLink = "codex_deep_link"
+
+    public var id: String { rawValue }
+
+    public var displayLabel: String {
+        switch self {
+        case .clipboardOnly: return "仅复制到剪贴板（不切窗口）"
+        case .codexFileRef: return "复制 @路径给 Codex"
+        case .codexDeepLink: return "直接发送到 Codex（Deep Link）"
+        }
+    }
+}
+
+public struct RedactionStats: Codable, Equatable, Sendable {
     public var phones: Int = 0
     public var emails: Int = 0
     public var idCards: Int = 0
@@ -185,8 +215,13 @@ public struct RedactionStats: Equatable, Sendable {
     }
 }
 
-public struct ExportedChatSummary: Identifiable, Equatable, Sendable {
-    public var id: String { fileURL.path }
+public struct ExportedChatSummary: Identifiable, Codable, Equatable, Sendable {
+    public var id: String {
+        if let externalKey, !externalKey.isEmpty {
+            return "\(origin.rawValue):\(externalKey)"
+        }
+        return fileURL.path
+    }
     public var title: String
     public var fileURL: URL
     public var relativePath: String
@@ -197,6 +232,8 @@ public struct ExportedChatSummary: Identifiable, Equatable, Sendable {
     public var exportedAt: Date
     public var dateRange: String?
     public var latestPreview: String?
+    public var origin: DataSourceOrigin
+    public var externalKey: String?
 
     public init(
         title: String,
@@ -208,7 +245,9 @@ public struct ExportedChatSummary: Identifiable, Equatable, Sendable {
         redacted: Bool,
         exportedAt: Date,
         dateRange: String?,
-        latestPreview: String? = nil
+        latestPreview: String? = nil,
+        origin: DataSourceOrigin = .localArchive,
+        externalKey: String? = nil
     ) {
         self.title = title
         self.fileURL = fileURL
@@ -220,6 +259,8 @@ public struct ExportedChatSummary: Identifiable, Equatable, Sendable {
         self.exportedAt = exportedAt
         self.dateRange = dateRange
         self.latestPreview = latestPreview
+        self.origin = origin
+        self.externalKey = externalKey
     }
 }
 
@@ -322,6 +363,14 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var mergeExistingSession: Bool
     public var rawMemorySyncEnabled: Bool
     public var rawMemoryEndpoint: String
+    public var companionDockEnabled: Bool
+    public var clipboardAutoWatchEnabled: Bool
+    public var clipboardAutoArchiveEnabled: Bool
+    public var rawMemoryHubEnabled: Bool
+    public var rawMemoryHubPath: String
+    public var rawMemoryIncludeLocalOnly: Bool
+    public var externalSourceDirs: [String]
+    public var defaultDeliveryAction: DeliveryAction
 
     public init(
         exportDirectoryPath: String = AppSettings.defaultExportDirectoryPath(),
@@ -338,7 +387,15 @@ public struct AppSettings: Codable, Equatable, Sendable {
         playCompletionSound: Bool = true,
         mergeExistingSession: Bool = true,
         rawMemorySyncEnabled: Bool = false,
-        rawMemoryEndpoint: String = "http://127.0.0.1:8765"
+        rawMemoryEndpoint: String = "http://127.0.0.1:8765",
+        companionDockEnabled: Bool = true,
+        clipboardAutoWatchEnabled: Bool = true,
+        clipboardAutoArchiveEnabled: Bool = true,
+        rawMemoryHubEnabled: Bool = true,
+        rawMemoryHubPath: String = AppSettings.defaultRawMemoryHubPath(),
+        rawMemoryIncludeLocalOnly: Bool = false,
+        externalSourceDirs: [String] = [],
+        defaultDeliveryAction: DeliveryAction = .clipboardOnly
     ) {
         self.exportDirectoryPath = exportDirectoryPath
         self.defaultRedaction = defaultRedaction
@@ -355,6 +412,14 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.mergeExistingSession = mergeExistingSession
         self.rawMemorySyncEnabled = rawMemorySyncEnabled
         self.rawMemoryEndpoint = rawMemoryEndpoint
+        self.companionDockEnabled = companionDockEnabled
+        self.clipboardAutoWatchEnabled = clipboardAutoWatchEnabled
+        self.clipboardAutoArchiveEnabled = clipboardAutoArchiveEnabled
+        self.rawMemoryHubEnabled = rawMemoryHubEnabled
+        self.rawMemoryHubPath = rawMemoryHubPath
+        self.rawMemoryIncludeLocalOnly = rawMemoryIncludeLocalOnly
+        self.externalSourceDirs = externalSourceDirs
+        self.defaultDeliveryAction = defaultDeliveryAction
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -363,6 +428,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case captureScopeMode, watchedTitles, excludedTitles, quickCopyScope
         case clipboardOutputMode, playCompletionSound, mergeExistingSession
         case rawMemorySyncEnabled, rawMemoryEndpoint
+        case companionDockEnabled, clipboardAutoWatchEnabled, clipboardAutoArchiveEnabled
+        case rawMemoryHubEnabled, rawMemoryHubPath, rawMemoryIncludeLocalOnly
+        case externalSourceDirs, defaultDeliveryAction
     }
 
     public init(from decoder: Decoder) throws {
@@ -382,6 +450,14 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.mergeExistingSession = try c.decodeIfPresent(Bool.self, forKey: .mergeExistingSession) ?? true
         self.rawMemorySyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .rawMemorySyncEnabled) ?? false
         self.rawMemoryEndpoint = try c.decodeIfPresent(String.self, forKey: .rawMemoryEndpoint) ?? "http://127.0.0.1:8765"
+        self.companionDockEnabled = try c.decodeIfPresent(Bool.self, forKey: .companionDockEnabled) ?? true
+        self.clipboardAutoWatchEnabled = try c.decodeIfPresent(Bool.self, forKey: .clipboardAutoWatchEnabled) ?? true
+        self.clipboardAutoArchiveEnabled = try c.decodeIfPresent(Bool.self, forKey: .clipboardAutoArchiveEnabled) ?? true
+        self.rawMemoryHubEnabled = try c.decodeIfPresent(Bool.self, forKey: .rawMemoryHubEnabled) ?? true
+        self.rawMemoryHubPath = try c.decodeIfPresent(String.self, forKey: .rawMemoryHubPath) ?? AppSettings.defaultRawMemoryHubPath()
+        self.rawMemoryIncludeLocalOnly = try c.decodeIfPresent(Bool.self, forKey: .rawMemoryIncludeLocalOnly) ?? false
+        self.externalSourceDirs = try c.decodeIfPresent([String].self, forKey: .externalSourceDirs) ?? []
+        self.defaultDeliveryAction = try c.decodeIfPresent(DeliveryAction.self, forKey: .defaultDeliveryAction) ?? .clipboardOnly
     }
 
     /// Evaluates whether a WeChat session title is eligible for passive ambient collection.
@@ -416,18 +492,39 @@ public struct AppSettings: Codable, Equatable, Sendable {
             .path
     }
 
+    public static func defaultRawMemoryHubPath(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) -> String {
+        homeDirectory
+            .appendingPathComponent(".local", isDirectory: true)
+            .appendingPathComponent("share", isDirectory: true)
+            .appendingPathComponent("context-hub-v2", isDirectory: true)
+            .appendingPathComponent("hub.sqlite3")
+            .path
+    }
+
     public var exportDirectoryURL: URL {
         URL(fileURLWithPath: (exportDirectoryPath as NSString).expandingTildeInPath, isDirectory: true)
     }
 
+    public var rawMemoryHubURL: URL {
+        URL(fileURLWithPath: (rawMemoryHubPath as NSString).expandingTildeInPath)
+    }
+
     public var displayExportPath: String {
+        Self.abbreviateHomePath(exportDirectoryPath)
+    }
+
+    public var displayRawMemoryHubPath: String {
+        Self.abbreviateHomePath(rawMemoryHubPath)
+    }
+
+    private static func abbreviateHomePath(_ path: String) -> String {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        if exportDirectoryPath == home {
+        if path == home {
             return "~"
         }
-        if exportDirectoryPath.hasPrefix(home + "/") {
-            return "~" + exportDirectoryPath.dropFirst(home.count)
+        if path.hasPrefix(home + "/") {
+            return "~" + path.dropFirst(home.count)
         }
-        return exportDirectoryPath
+        return path
     }
 }

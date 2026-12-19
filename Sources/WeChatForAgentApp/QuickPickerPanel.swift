@@ -6,6 +6,8 @@ import WeChatForAgentCore
 final class QuickPickerModel: ObservableObject {
     @Published var query: String = ""
     @Published var selectedIndex: Int = 0
+    /// Bumped on every `reset()` so the reused picker panel re-focuses its search field on each open.
+    @Published var focusTrigger: Int = 0
 
     func filteredChats(from all: [ExportedChatSummary]) -> [ExportedChatSummary] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -13,12 +15,48 @@ final class QuickPickerModel: ObservableObject {
         return all.filter {
             $0.title.lowercased().contains(q)
                 || ($0.latestPreview?.lowercased().contains(q) ?? false)
+                || SourceOriginBadge.label(for: $0.origin).lowercased().contains(q)
         }
     }
 
     func reset() {
         query = ""
         selectedIndex = 0
+        focusTrigger &+= 1
+    }
+}
+
+/// Compact source badge shown on every session row so multi-source sessions are unambiguous.
+struct SourceOriginBadge: View {
+    let origin: DataSourceOrigin
+    var inverted: Bool = false
+
+    static func label(for origin: DataSourceOrigin) -> String {
+        switch origin {
+        case .localArchive: return "本机"
+        case .rawMemoryHub: return "Raw Memory"
+        case .externalFolder: return "外部"
+        }
+    }
+
+    private var tint: Color {
+        switch origin {
+        case .localArchive: return Color(red: 0.06, green: 0.56, blue: 0.34)
+        case .rawMemoryHub: return Color(red: 0.36, green: 0.33, blue: 0.86)
+        case .externalFolder: return Color(red: 0.80, green: 0.47, blue: 0.10)
+        }
+    }
+
+    var body: some View {
+        Text(Self.label(for: origin))
+            .font(.system(size: 9, weight: .semibold))
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(inverted ? Color.white.opacity(0.22) : tint.opacity(0.13), in: Capsule())
+            .foregroundStyle(inverted ? Color.white : tint)
+            .help("来源：\(origin.displayName)")
     }
 }
 
@@ -155,7 +193,7 @@ struct QuickPickerView: View {
                     .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(.secondary)
 
-                TextField("搜索微信会话…（↵ 直接复制正文 · ⌘↵ 复制 @路径）", text: $model.query)
+                TextField("搜索微信会话（本机 / Raw Memory / 外部目录）…", text: $model.query)
                     .textFieldStyle(.plain)
                     .font(.system(size: 14.5))
                     .focused($searchFocused)
@@ -193,11 +231,11 @@ struct QuickPickerView: View {
                     Image(systemName: state.exportedChats.isEmpty ? "bubble.left.and.text.bubble.right" : "magnifyingglass")
                         .font(.system(size: 26))
                         .foregroundStyle(.tertiary)
-                    Text(state.exportedChats.isEmpty ? "暂无已自动攒下的微信聊天" : "没有找到匹配的会话")
+                    Text(state.exportedChats.isEmpty ? "暂无可用的微信会话" : "没有找到匹配的会话")
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(.secondary)
                     if state.exportedChats.isEmpty {
-                        Text("只需打开微信正常浏览或收到新消息，WeChat for Agent 会无感攒在这里；也可把导出文件拖入菜单栏。")
+                        Text("在微信里多选消息按 ⌘C 即可收入；也可在设置里挂载 Raw Memory 或 WeFlow / chatlog 导出目录。")
                             .font(.system(size: 11.5))
                             .foregroundStyle(.tertiary)
                             .multilineTextAlignment(.center)
@@ -244,11 +282,13 @@ struct QuickPickerView: View {
 
                 Spacer()
 
-                HStack(spacing: 10) {
+                HStack(spacing: 9) {
                     shortcutHint("↵", "复制正文")
                     shortcutHint("⌘↵", "复制 @路径")
-                    shortcutHint("Tab", "切换条数")
-                    shortcutHint("Esc", "关闭")
+                    shortcutHint("Tab", "切条数")
+                    Text("仅复制不切窗")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
                 }
             }
             .padding(.horizontal, 14)
@@ -262,9 +302,18 @@ struct QuickPickerView: View {
                 .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.9)
         )
         .onAppear {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
-                searchFocused = true
-            }
+            focusSearchFieldSoon()
+        }
+        .onChange(of: model.focusTrigger) { _, _ in
+            focusSearchFieldSoon()
+        }
+    }
+
+    /// Deferred a tick so the panel has become key before the TextField claims first responder.
+    private func focusSearchFieldSoon() {
+        searchFocused = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+            searchFocused = true
         }
     }
 
@@ -285,6 +334,8 @@ struct QuickPickerView: View {
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(isSelected ? .white : .primary)
                         .lineLimit(1)
+
+                    SourceOriginBadge(origin: chat.origin, inverted: isSelected)
 
                     Text("\(chat.messageCount) 条")
                         .font(.system(size: 10.5, weight: .medium, design: .monospaced))
