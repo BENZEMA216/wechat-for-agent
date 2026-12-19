@@ -7,9 +7,16 @@ import WeChatForAgentCore
 @MainActor
 final class AppState: ObservableObject {
     enum CopyMode {
+        case compactText
         case codexReference
         case codexPrompt
         case fullMarkdown
+    }
+
+    struct HUDFlashBanner: Equatable {
+        let title: String
+        let subtitle: String
+        let isError: Bool
     }
 
     @Published var settings: AppSettings
@@ -23,6 +30,7 @@ final class AppState: ObservableObject {
     @Published var clipboardPreviewSnippet: String = ""
     @Published var toastMessage: String? = nil
     @Published var toastIsError: Bool = false
+    @Published var hudFlashBanner: HUDFlashBanner? = nil
     @Published var pendingDraft: ChatSessionDraft? = nil
     @Published var isImportingFiles: Bool = false
 
@@ -34,6 +42,7 @@ final class AppState: ObservableObject {
     private let skillInstaller = AgentSkillInstaller()
     private let rawMemoryBridge = RawMemoryBridge()
     private var toastTask: Task<Void, Never>?
+    private var hudFlashTask: Task<Void, Never>?
     private var cancellables: Set<AnyCancellable> = []
 
     var onOpenReviewWindow: (() -> Void)?
@@ -47,22 +56,21 @@ final class AppState: ObservableObject {
         self.settings = loaded
         self.captureController.autoScrollDepth = loaded.autoScrollDepth
 
+        // Zero-modal instant clipboard delivery when capture finishes!
         captureController.onSessionFinished = { [weak self] draft in
             guard let self else { return }
-            self.onHideHUD?()
-            self.pendingDraft = draft
-            self.onOpenReviewWindow?()
+            self.deliverInstantClipboard(draft: draft)
         }
 
-        captureController.$phase
-            .receive(on: RunLoop.main)
-            .sink { [weak self] phase in
-                guard let self else { return }
-                if phase == .idle {
-                    self.onHideHUD?()
-                }
-            }
-            .store(in: &cancellables)
+        captureController.onSessionCancelled = { [weak self] in
+            guard let self else { return }
+            self.showHUDFlash(
+                title: "已取消抓取",
+                subtitle: "剪贴板未被修改",
+                isError: false,
+                durationSeconds: 1.2
+            )
+        }
 
         refreshAllState()
     }
@@ -88,6 +96,12 @@ final class AppState: ObservableObject {
 
     func refreshClipboardDetection() {
         guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else {
+            clipboardHasWeChatThread = false
+            clipboardPreviewSnippet = ""
+            return
+        }
+        // Don't re-flag our own already-cleaned compact output
+        if text.hasPrefix("[微信聊天 · ") {
             clipboardHasWeChatThread = false
             clipboardPreviewSnippet = ""
             return
@@ -118,27 +132,32 @@ final class AppState: ObservableObject {
         }
     }
 
-    // MARK: - Capture Flow
+    // MARK: - One-Keystroke Instant Capture Flow
 
-    func startCapture(autoScroll: Bool) {
+    /// Starts capture immediately. Auto-scroll engages automatically whenever Accessibility permission is available,
+    /// falling back seamlessly to manual scrolling otherwise — zero extra clicks needed.
+    func startInstantCapture(preferAutoScroll: Bool = true) {
+        hudFlashTask?.cancel()
+        hudFlashBanner = nil
         hasScreenRecordingPermission = CaptureBoundary.hasScreenCapturePermission()
         hasAccessibilityPermission = CaptureBoundary.hasAccessibilityPermission()
 
         if !hasScreenRecordingPermission {
             _ = CaptureBoundary.requestScreenCapturePermission()
-            showToast("请先授予「屏幕录制」权限（也可直接使用剪贴板或文件导入）", isError: true)
+            showToast("请先授予「屏幕录制」权限（也可直接使用剪贴板清洗或拖入文件）", isError: true)
+            showHUDFlash(
+                title: "需要「屏幕录制」权限",
+                subtitle: "请在系统设置 → 隐私与安全性 → 屏幕录制勾选 WeChat for Agent",
+                isError: true,
+                durationSeconds: 3.0
+            )
             return
-        }
-
-        if autoScroll && !hasAccessibilityPermission {
-            _ = CaptureBoundary.requestAccessibilityPermission(prompt: true)
-            showToast("自动滚屏需先在系统设置勾选「辅助功能」，本次先以手动滚屏启动", isError: false)
         }
 
         onClosePopover?()
         onShowHUD?()
         captureController.startSession(
-            autoScroll: autoScroll && hasAccessibilityPermission,
+            autoScroll: preferAutoScroll && hasAccessibilityPermission,
             depth: settings.autoScrollDepth
         )
     }
@@ -147,37 +166,92 @@ final class AppState: ObservableObject {
         if captureController.phase == .capturing {
             finishCapture()
         } else {
-            startCapture(autoScroll: false)
+            startInstantCapture(preferAutoScroll: true)
         }
     }
 
     func finishCapture() {
         let draft = captureController.finishSession()
         if draft == nil {
-            onHideHUD?()
-            showToast("暂未捕获到微信消息，请确认已打开聊天窗口", isError: true)
+            showHUDFlash(
+                title: "未识别到微信聊天消息",
+                subtitle: "请确认已打开微信聊天窗口后重试",
+                isError: true,
+                durationSeconds: 2.0
+            )
         }
     }
 
     func cancelCapture() {
         captureController.cancelSession()
-        onHideHUD?()
     }
 
-    // MARK: - Clipboard & File Import Flow
+    // MARK: - Zero-Modal Instant Clipboard Delivery
 
-    func importFromClipboard() {
-        guard let text = NSPasteboard.general.string(forType: .string), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+    private func deliverInstantClipboard(draft: ChatSessionDraft) {
+        let redaction = settings.defaultRedaction
+        let exportRoot = settings.exportDirectoryURL
+        let mergeExisting = settings.mergeExistingSession
+        let outputMode = settings.clipboardOutputMode
+        let pushRawMemory = settings.rawMemorySyncEnabled
+        let rawMemoryEndpoint = settings.rawMemoryEndpoint
+
+        do {
+            // 1. Format compact clipboard payload & write to system pasteboard IMMEDIATELY (zero latency!)
+            let (compactText, compactStats) = exporter.renderCompactClipboardText(draft: draft, redaction: redaction)
+            let result = try exporter.export(
+                draft: draft,
+                to: exportRoot,
+                redaction: redaction,
+                mergeExisting: mergeExisting
+            )
+
+            let finalClipboard: String
+            let subtitle: String
+            switch outputMode {
+            case .compactText:
+                finalClipboard = compactText
+                let redactNote = (redaction.enabled && compactStats.total > 0) ? "（已脱敏 \(compactStats.total) 处）" : ""
+                subtitle = "直接切回 Agent 按 ⌘V 粘贴即可\(redactNote)"
+            case .codexFileRef:
+                let ref = exporter.codexReference(for: result.summary.fileURL)
+                finalClipboard = ref
+                subtitle = "已复制 \(ref) — 直接粘进 Codex"
+            }
+
+            copyToPasteboard(finalClipboard)
+            playSuccessSoundIfEnabled()
+
+            if pushRawMemory {
+                let safeDraft = result.exportedDraft
+                Task { _ = await rawMemoryBridge.push(draft: safeDraft, endpoint: rawMemoryEndpoint) }
+            }
+
+            refreshAllState()
+            let title = "已复制 \(draft.nonGapMessageCount) 条「\(draft.title)」"
+            showToast("\(title) · \(subtitle)")
+            showHUDFlash(title: title, subtitle: subtitle, isError: false, durationSeconds: 2.0)
+        } catch {
+            showToast("导出失败：\(error.localizedDescription)", isError: true)
+            showHUDFlash(title: "导出失败", subtitle: error.localizedDescription, isError: true, durationSeconds: 2.5)
+        }
+    }
+
+    // MARK: - Zero-Modal Clipboard Clean & File Import
+
+    /// Cleans WeChat copy-paste / merged-forward text straight back into the clipboard with zero popup dialogs.
+    func cleanClipboardInstant() {
+        guard let text = NSPasteboard.general.string(forType: .string),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             showToast("剪贴板里没有文本内容", isError: true)
             return
         }
         do {
             let draft = try parser.parsePastedText(text, selfNames: settings.selfNames, source: .clipboardPaste)
             onClosePopover?()
-            pendingDraft = draft
-            onOpenReviewWindow?()
+            deliverInstantClipboard(draft: draft)
         } catch {
-            showToast("未能识别微信聊天格式：\(error.localizedDescription)", isError: true)
+            showToast("剪贴板内容不像微信聊天记录：\(error.localizedDescription)", isError: true)
         }
     }
 
@@ -202,8 +276,7 @@ final class AppState: ObservableObject {
 
                 if drafts.count == 1, let single = drafts.first {
                     self.onClosePopover?()
-                    self.pendingDraft = single
-                    self.onOpenReviewWindow?()
+                    self.deliverInstantClipboard(draft: single)
                     return
                 }
 
@@ -226,15 +299,22 @@ final class AppState: ObservableObject {
                 let totalAdded = results.reduce(0) { $0 + $1.addedCount }
                 if pushRawMemory {
                     for res in results {
-                        // Push redacted draft when redaction is enabled!
                         let safeDraft = res.exportedDraft
                         Task { _ = await self.rawMemoryBridge.push(draft: safeDraft, endpoint: rawMemoryEndpoint) }
                     }
                 }
                 self.refreshAllState()
                 let indexURL = exportRoot.appendingPathComponent("INDEX.md")
-                self.copyToPasteboard(self.exporter.codexReference(for: indexURL))
-                self.showToast("已批量导入 \(drafts.count) 个会话（+\(totalAdded) 条），已复制 INDEX 路径给 Codex")
+                let ref = self.exporter.codexReference(for: indexURL)
+                self.copyToPasteboard(ref)
+                self.playSuccessSoundIfEnabled()
+                self.showToast("已批量导入 \(drafts.count) 个会话（+\(totalAdded) 条），已复制 \(ref)")
+                self.showHUDFlash(
+                    title: "已导入 \(drafts.count) 个微信会话",
+                    subtitle: "已复制索引 \(ref) — 直接粘进 Codex",
+                    isError: false,
+                    durationSeconds: 2.2
+                )
             } catch {
                 self.showToast("导入失败：\(error.localizedDescription)", isError: true)
             }
@@ -254,7 +334,24 @@ final class AppState: ObservableObject {
         }
     }
 
-    // MARK: - Commit Export & Copy to Codex
+    // MARK: - Optional Review & Existing Chat Actions
+
+    func openPreviewForExistingChat(_ summary: ExportedChatSummary) {
+        guard let md = try? String(contentsOf: summary.fileURL, encoding: .utf8),
+              let compact = exporter.compactClipboardText(fromArchivedFile: summary.fileURL) else {
+            showToast("无法读取文件", isError: true)
+            return
+        }
+        // Build lightweight draft so power users can still inspect/re-redact an existing chat on demand.
+        if let parsed = try? parser.parsePastedText(compact, fallbackTitle: summary.title, selfNames: settings.selfNames, source: summary.source) {
+            onClosePopover?()
+            pendingDraft = parsed
+            onOpenReviewWindow?()
+        } else {
+            copyToPasteboard(md)
+            showToast("已复制「\(summary.title)」全文")
+        }
+    }
 
     func renderPreview(for draft: ChatSessionDraft, redaction: RedactionOptions) -> (markdown: String, stats: RedactionStats) {
         exporter.renderPreviewMarkdown(draft: draft, redaction: redaction)
@@ -281,19 +378,23 @@ final class AppState: ObservableObject {
             }
 
             switch copyMode {
+            case .compactText:
+                let (compact, _) = exporter.renderCompactClipboardText(draft: draft, redaction: redaction)
+                copyToPasteboard(compact)
+                showToast("已复制 \(result.summary.messageCount) 条聊天正文 — 直接 ⌘V 粘贴")
             case .codexReference:
                 let ref = exporter.codexReference(for: result.summary.fileURL)
                 copyToPasteboard(ref)
                 showToast("已保存并复制 \(ref) — 切回 Codex 直接粘贴即可")
             case .codexPrompt:
-                let prompt = exporter.codexPromptSnippet(for: result.summary)
-                copyToPasteboard(prompt)
+                copyToPasteboard(exporter.codexPromptSnippet(for: result.summary))
                 showToast("已复制带引导词的 Codex 上下文引用")
             case .fullMarkdown:
                 copyToPasteboard(result.markdown)
                 showToast("已保存并复制完整 Markdown（\(result.summary.messageCount) 条）")
             }
 
+            playSuccessSoundIfEnabled()
             pendingDraft = nil
             refreshAllState()
             return result
@@ -303,9 +404,21 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// Primary 1-click action on any exported chat row: copies clean compact text straight to clipboard!
+    func copyCompactText(for summary: ExportedChatSummary) {
+        guard let text = exporter.compactClipboardText(fromArchivedFile: summary.fileURL) else {
+            copyFullMarkdown(for: summary)
+            return
+        }
+        copyToPasteboard(text)
+        playSuccessSoundIfEnabled()
+        showToast("已复制「\(summary.title)」(\(summary.messageCount) 条) — 直接 ⌘V 粘贴")
+    }
+
     func copyCodexReference(for summary: ExportedChatSummary) {
         let ref = exporter.codexReference(for: summary.fileURL)
         copyToPasteboard(ref)
+        playSuccessSoundIfEnabled()
         showToast("已复制 \(ref) 给 Codex")
     }
 
@@ -316,11 +429,13 @@ final class AppState: ObservableObject {
         }
         let ref = exporter.codexReference(for: indexURL)
         copyToPasteboard(ref)
+        playSuccessSoundIfEnabled()
         showToast("已复制总索引 \(ref) 给 Codex")
     }
 
     func copyCodexPrompt(for summary: ExportedChatSummary) {
         copyToPasteboard(exporter.codexPromptSnippet(for: summary))
+        playSuccessSoundIfEnabled()
         showToast("已复制 Codex 引导提示词")
     }
 
@@ -330,6 +445,7 @@ final class AppState: ObservableObject {
             return
         }
         copyToPasteboard(text)
+        playSuccessSoundIfEnabled()
         showToast("已复制完整 Markdown（\(summary.messageCount) 条）")
     }
 
@@ -414,9 +530,31 @@ final class AppState: ObservableObject {
         toastMessage = message
         toastIsError = isError
         toastTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 3_600_000_000)
+            try? await Task.sleep(nanoseconds: 3_200_000_000)
             guard !Task.isCancelled else { return }
             self?.toastMessage = nil
+        }
+    }
+
+    func showHUDFlash(title: String, subtitle: String, isError: Bool, durationSeconds: Double) {
+        hudFlashTask?.cancel()
+        hudFlashBanner = HUDFlashBanner(title: title, subtitle: subtitle, isError: isError)
+        onShowHUD?()
+        hudFlashTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(durationSeconds * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.hudFlashBanner = nil
+            if self?.captureController.phase == .idle {
+                self?.onHideHUD?()
+            }
+        }
+    }
+
+    private func playSuccessSoundIfEnabled() {
+        guard settings.playCompletionSound else { return }
+        if let sound = NSSound(named: NSSound.Name("Pop")) ?? NSSound(named: NSSound.Name("Glass")) {
+            sound.volume = 0.45
+            sound.play()
         }
     }
 

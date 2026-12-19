@@ -266,4 +266,34 @@ final class RedactorExporterAndSkillTests: XCTestCase {
         scroller.observeStitchDirection(.up)
         XCTAssertTrue(scroller.hasCalibratedDirection)
     }
+
+    func testCompactClipboardFormatAndArchiveRoundTrip() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("wfa-compact-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let exporter = MarkdownExporter()
+        let draft = ChatSessionDraft(
+            title: "核心需求群",
+            isGroup: true,
+            source: .ocrAutoScroll,
+            messages: [
+                ChatMessage(sender: "Alice", side: .peer, text: "联系 13800138000 对齐接口", timeLabel: "昨天 14:00"),
+                ChatMessage(sender: "我", side: .selfUser, text: "好的，直接丢给 Codex 写", timeLabel: "昨天 14:00"),
+            ]
+        )
+
+        let (compact, stats) = exporter.renderCompactClipboardText(draft: draft, redaction: .allEnabled)
+        XCTAssertEqual(stats.phones, 1)
+        XCTAssertTrue(compact.hasPrefix("[微信聊天 · 核心需求群 · 共 2 条 · 已脱敏]"))
+        XCTAssertTrue(compact.contains("--- 昨天 14:00 ---"))
+        XCTAssertTrue(compact.contains("Alice: 联系 [PHONE_1] 对齐接口"))
+        XCTAssertTrue(compact.contains("我: 好的，直接丢给 Codex 写"))
+        XCTAssertFalse(compact.contains("13800138000"))
+
+        let res = try exporter.export(draft: draft, to: root, redaction: .allEnabled, mergeExisting: false)
+        let recopied = try XCTUnwrap(exporter.compactClipboardText(fromArchivedFile: res.summary.fileURL))
+        XCTAssertTrue(recopied.contains("Alice: 联系 [PHONE_1] 对齐接口"))
+        XCTAssertTrue(recopied.contains("我: 好的，直接丢给 Codex 写"))
+    }
 }

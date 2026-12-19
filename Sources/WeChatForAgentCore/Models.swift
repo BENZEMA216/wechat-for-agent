@@ -266,11 +266,27 @@ public struct ExportResult: Equatable, Sendable {
     }
 }
 
+public enum ClipboardOutputMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case compactText = "compact_text"
+    case codexFileRef = "codex_file_ref"
+
+    public var id: String { rawValue }
+
+    public var displayLabel: String {
+        switch self {
+        case .compactText: return "直接复制正文"
+        case .codexFileRef: return "复制 @路径"
+        }
+    }
+}
+
 public struct AppSettings: Codable, Equatable, Sendable {
     public var exportDirectoryPath: String
     public var defaultRedaction: RedactionOptions
     public var selfNames: [String]
     public var autoScrollDepth: AutoScrollDepth
+    public var clipboardOutputMode: ClipboardOutputMode
+    public var playCompletionSound: Bool
     public var mergeExistingSession: Bool
     public var rawMemorySyncEnabled: Bool
     public var rawMemoryEndpoint: String
@@ -280,6 +296,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         defaultRedaction: RedactionOptions = .disabled,
         selfNames: [String] = [],
         autoScrollDepth: AutoScrollDepth = .screens25,
+        clipboardOutputMode: ClipboardOutputMode = .compactText,
+        playCompletionSound: Bool = true,
         mergeExistingSession: Bool = true,
         rawMemorySyncEnabled: Bool = false,
         rawMemoryEndpoint: String = "http://127.0.0.1:8765"
@@ -288,9 +306,30 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.defaultRedaction = defaultRedaction
         self.selfNames = selfNames
         self.autoScrollDepth = autoScrollDepth
+        self.clipboardOutputMode = clipboardOutputMode
+        self.playCompletionSound = playCompletionSound
         self.mergeExistingSession = mergeExistingSession
         self.rawMemorySyncEnabled = rawMemorySyncEnabled
         self.rawMemoryEndpoint = rawMemoryEndpoint
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case exportDirectoryPath, defaultRedaction, selfNames, autoScrollDepth
+        case clipboardOutputMode, playCompletionSound, mergeExistingSession
+        case rawMemorySyncEnabled, rawMemoryEndpoint
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.exportDirectoryPath = try c.decodeIfPresent(String.self, forKey: .exportDirectoryPath) ?? AppSettings.defaultExportDirectoryPath()
+        self.defaultRedaction = try c.decodeIfPresent(RedactionOptions.self, forKey: .defaultRedaction) ?? .disabled
+        self.selfNames = try c.decodeIfPresent([String].self, forKey: .selfNames) ?? []
+        self.autoScrollDepth = try c.decodeIfPresent(AutoScrollDepth.self, forKey: .autoScrollDepth) ?? .screens25
+        self.clipboardOutputMode = try c.decodeIfPresent(ClipboardOutputMode.self, forKey: .clipboardOutputMode) ?? .compactText
+        self.playCompletionSound = try c.decodeIfPresent(Bool.self, forKey: .playCompletionSound) ?? true
+        self.mergeExistingSession = try c.decodeIfPresent(Bool.self, forKey: .mergeExistingSession) ?? true
+        self.rawMemorySyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .rawMemorySyncEnabled) ?? false
+        self.rawMemoryEndpoint = try c.decodeIfPresent(String.self, forKey: .rawMemoryEndpoint) ?? "http://127.0.0.1:8765"
     }
 
     public static func defaultExportDirectoryPath(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) -> String {

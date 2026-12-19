@@ -141,14 +141,14 @@ struct ExportPreviewView: View {
                 }
 
                 Button {
-                    if state.commitExport(draft: editedDraft, redaction: redaction, mergeExisting: mergeExisting, copyMode: .codexReference) != nil {
+                    if state.commitExport(draft: editedDraft, redaction: redaction, mergeExisting: mergeExisting, copyMode: .compactText) != nil {
                         onClose()
                     }
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "doc.on.doc.fill")
                             .font(.system(size: 11.5))
-                        Text("保存并复制 @路径给 Codex")
+                        Text("保存并复制正文")
                             .font(.system(size: 12.5, weight: .semibold))
                     }
                     .padding(.horizontal, 12)

@@ -215,6 +215,50 @@ public final class MarkdownExporter {
         return "请先阅读这份微信聊天记录 \(ref)（会话：\(summary.title)，共 \(summary.messageCount) 条），结合里面的上下文帮我处理下面的需求：\n"
     }
 
+    /// Ultra-clean, token-efficient plain chat transcript ready for immediate `⌘V` into Codex or any Agent.
+    public func renderCompactClipboardText(
+        draft: ChatSessionDraft,
+        redaction: RedactionOptions = .disabled
+    ) -> (text: String, stats: RedactionStats) {
+        let (processed, stats) = redactor.redact(draft, options: redaction)
+        let title = TextSanitizer.singleLine(processed.title)
+        let count = processed.nonGapMessageCount
+        let redactedTag = (redaction.enabled && stats.total > 0) ? " · 已脱敏" : ""
+
+        var lines: [String] = [
+            "[微信聊天 · \(title) · 共 \(count) 条\(redactedTag)]",
+        ]
+        var lastTime: String? = nil
+        for msg in processed.messages {
+            if msg.isGapMarker {
+                lines.append("…（此处省略部分消息）…")
+                continue
+            }
+            if let t = msg.timeLabel, !t.isEmpty, t != lastTime {
+                lines.append("--- \(TextSanitizer.singleLine(t)) ---")
+                lastTime = t
+            }
+            let sender = msg.side == .selfUser ? "我" : TextSanitizer.singleLine(msg.sender)
+            lines.append("\(sender): \(msg.text)")
+        }
+        return (lines.joined(separator: "\n"), stats)
+    }
+
+    /// Reads an archived Markdown chat file back into the clean compact clipboard format for 1-click re-copy.
+    public func compactClipboardText(fromArchivedFile url: URL) -> String? {
+        guard let md = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        let summary = parseSummary(from: md, fileURL: url)
+        let msgs = parseExistingMessages(from: md)
+        guard !msgs.isEmpty else { return nil }
+        let draft = ChatSessionDraft(
+            title: summary.title,
+            isGroup: summary.isGroup,
+            source: summary.source,
+            messages: msgs
+        )
+        return renderCompactClipboardText(draft: draft, redaction: .disabled).text
+    }
+
     // MARK: - Markdown Rendering & Merging
 
     private func escapeYAML(_ raw: String) -> String {

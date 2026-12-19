@@ -116,14 +116,18 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
     private func showCaptureHUD() {
         if hudPanel == nil {
             let hudView = CaptureHUDView(
+                state: appState,
                 controller: appState.captureController,
                 onFinish: { [weak self] in self?.appState.finishCapture() },
                 onCancel: { [weak self] in self?.appState.cancelCapture() },
                 onOpenAccessibility: { [weak self] in self?.appState.openAccessibilitySettings() }
             )
             let hosting = NSHostingView(rootView: hudView)
-            hosting.frame = NSRect(x: 0, y: 0, width: 536, height: 82)
+            hosting.frame = NSRect(x: 0, y: 0, width: 470, height: 58)
             hudPanel = CaptureHUDPanel(contentView: hosting)
+            appState.captureController.hudExclusionRectProvider = { [weak self] in
+                self?.hudPanel?.frame
+            }
         }
         hudPositionedForCurrentSession = false
         hudPanel?.positionForCapture(targetWindowFrame: appState.captureController.targetWindowFrame)

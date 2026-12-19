@@ -47,15 +47,22 @@ public final class AutoScroller {
         }
     }
 
+    public enum InterventionKind: Equatable, Sendable {
+        case none
+        case finishNow
+        case cancelEscape
+    }
+
     private static let syntheticEventTag: Int64 = 0x5243_5741 // 'RCWA'
 
     private var eventMonitors: [Any] = []
-    private var userIntervenedFlag = false
+    public private(set) var interventionKind: InterventionKind = .none
     private var anchorPoint: CGPoint?
     private var suppressMoveMonitorUntil: TimeInterval = 0
     public private(set) var isInvertedSign = false
     public private(set) var hasCalibratedDirection = false
     private var hasRetriedFlippedSign = false
+    public var ignoredAppKitRectProvider: (() -> CGRect?)?
 
     public init() {}
 
@@ -63,7 +70,7 @@ public final class AutoScroller {
         isInvertedSign = false
         hasCalibratedDirection = false
         hasRetriedFlippedSign = false
-        userIntervenedFlag = false
+        interventionKind = .none
         anchorPoint = nil
         suppressMoveMonitorUntil = 0
     }
@@ -91,12 +98,12 @@ public final class AutoScroller {
     }
 
     public var didUserIntervene: Bool {
-        userIntervenedFlag
+        interventionKind != .none
     }
 
     public func beginMonitoringUserIntervention(at scrollPoint: CGPoint) {
         stopMonitoringUserIntervention()
-        userIntervenedFlag = false
+        interventionKind = .none
         anchorPoint = scrollPoint
         suppressMoveMonitorUntil = ProcessInfo.processInfo.systemUptime + 0.16
 
@@ -107,12 +114,20 @@ public final class AutoScroller {
             if let cg = event.cgEvent, cg.getIntegerValueField(.eventSourceUserData) == Self.syntheticEventTag {
                 return
             }
-            if event.type == .keyDown
-                || event.type == .leftMouseDown
-                || event.type == .rightMouseDown
-                || event.type == .otherMouseDown
-            {
-                self.userIntervenedFlag = true
+            if event.type == .keyDown {
+                // Esc (keyCode 53) cancels without copying; Space/Return/other finishes and copies immediately.
+                self.interventionKind = (event.keyCode == 53) ? .cancelEscape : .finishNow
+                return
+            }
+
+            // Let clicks / hover inside our own floating HUD pill be handled by HUD buttons directly.
+            let mouseLoc = NSEvent.mouseLocation
+            if let hudRect = self.ignoredAppKitRectProvider?(), hudRect.insetBy(dx: -8, dy: -8).contains(mouseLoc) {
+                return
+            }
+
+            if event.type == .leftMouseDown || event.type == .rightMouseDown || event.type == .otherMouseDown {
+                self.interventionKind = .finishNow
                 return
             }
             if event.type == .mouseMoved {
@@ -120,11 +135,10 @@ public final class AutoScroller {
                     return
                 }
                 guard let anchor = self.anchorPoint else { return }
-                let loc = NSEvent.mouseLocation
                 let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
-                let quartzPoint = CGPoint(x: loc.x, y: primaryHeight - loc.y)
-                if hypot(quartzPoint.x - anchor.x, quartzPoint.y - anchor.y) > 28 {
-                    self.userIntervenedFlag = true
+                let quartzPoint = CGPoint(x: mouseLoc.x, y: primaryHeight - mouseLoc.y)
+                if hypot(quartzPoint.x - anchor.x, quartzPoint.y - anchor.y) > 36 {
+                    self.interventionKind = .finishNow
                 }
             }
         }
@@ -166,7 +180,7 @@ public final class AutoScroller {
         }
 
         for _ in 0..<pulses {
-            if userIntervenedFlag { return false }
+            if didUserIntervene { return false }
             if let scrollEvent = CGEvent(
                 scrollWheelEvent2Source: nil,
                 units: .pixel,
@@ -181,6 +195,6 @@ public final class AutoScroller {
             }
             try? await Task.sleep(nanoseconds: 28_000_000)
         }
-        return !userIntervenedFlag
+        return !didUserIntervene
     }
 }

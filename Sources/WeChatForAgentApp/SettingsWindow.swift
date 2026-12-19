@@ -25,6 +25,14 @@ struct SettingsView: View {
 
                 Toggle("同会话多次导出时自动增量合并去重", isOn: binding(\.mergeExistingSession))
 
+                Picker("默认复制到剪贴板格式", selection: binding(\.clipboardOutputMode)) {
+                    ForEach(ClipboardOutputMode.allCases) { mode in
+                        Text(mode.displayLabel).tag(mode)
+                    }
+                }
+
+                Toggle("复制完成时播放轻提示音", isOn: binding(\.playCompletionSound))
+
                 Picker("自动滚屏默认深度", selection: binding(\.autoScrollDepth)) {
                     ForEach(AutoScrollDepth.allCases) { depth in
                         Text(depth.displayLabel).tag(depth)

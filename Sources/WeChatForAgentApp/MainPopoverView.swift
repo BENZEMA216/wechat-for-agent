@@ -16,23 +16,24 @@ struct MainPopoverView: View {
             Divider().opacity(0.5)
 
             ScrollView {
-                VStack(spacing: 12) {
+                VStack(spacing: 11) {
                     if let msg = state.toastMessage {
                         toastBanner(msg, isError: state.toastIsError)
                     }
 
-                    captureActionCard
-                    importActionCard
-                    exportedChatsSection
+                    instantCopyHeroCard
+                    quickTogglesRow
+                    clipboardAndDropStrip
+                    recentChatsSection
                 }
                 .padding(14)
             }
-            .frame(maxHeight: 460)
+            .frame(maxHeight: 450)
 
             Divider().opacity(0.5)
             codexSkillFooter
         }
-        .frame(width: 392)
+        .frame(width: 376)
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
             state.refreshAllState()
@@ -47,10 +48,10 @@ struct MainPopoverView: View {
                     .background(Color.green.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .overlay {
                         VStack(spacing: 6) {
-                            Image(systemName: "tray.and.arrow.down.fill")
+                            Image(systemName: "doc.on.clipboard.fill")
                                 .font(.system(size: 24))
                                 .foregroundStyle(.green)
-                            Text("松手导入微信记录并转 Markdown")
+                            Text("松手洗净并直接复制到剪贴板")
                                 .font(.system(size: 13, weight: .semibold))
                         }
                     }
@@ -72,19 +73,19 @@ struct MainPopoverView: View {
                             endPoint: .bottomTrailing
                         )
                     )
-                    .frame(width: 30, height: 30)
+                    .frame(width: 28, height: 28)
                 Image(systemName: "bubble.left.and.text.bubble.right.fill")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(.white)
             }
 
             VStack(alignment: .leading, spacing: 1) {
                 Text("RAW CONTEXT")
-                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
                     .tracking(1.1)
                     .foregroundStyle(.secondary)
                 Text("WeChat for Agent")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: 13.5, weight: .semibold))
             }
 
             Spacer()
@@ -100,10 +101,10 @@ struct MainPopoverView: View {
             .help("设置")
 
             Menu {
-                Button("打开导出目录 (\(state.settings.displayExportPath))") {
+                Button("打开本地归档 (\(state.settings.displayExportPath))") {
                     state.openExportDirectoryInFinder()
                 }
-                Button("复制总索引 INDEX.md 给 Codex") {
+                Button("复制总索引 @INDEX.md 给 Codex") {
                     state.copyCodexIndexReference()
                 }
                 Divider()
@@ -119,119 +120,144 @@ struct MainPopoverView: View {
             .fixedSize()
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 11)
+        .padding(.vertical, 10)
     }
 
-    // MARK: - Capture Card (OCR + Auto Scroll)
+    // MARK: - Single Hero Action (One Keystroke -> Straight to Clipboard)
 
-    private var captureActionCard: some View {
+    private var instantCopyHeroCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("抓取当前微信聊天", systemImage: "viewfinder")
-                    .font(.system(size: 12.5, weight: .semibold))
-                Spacer()
-                Text("⌥⇧W")
-                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 5))
-                    .foregroundStyle(.secondary)
-            }
+            Button {
+                state.startInstantCapture(preferAutoScroll: true)
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "doc.on.clipboard.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 32, height: 32)
+                        .background(Color.white.opacity(0.18), in: RoundedRectangle(cornerRadius: 8))
 
-            Text("打开目标微信会话，悬浮条纯内存 OCR 实时拼接。零破库、零截图落盘，导完即停。")
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("抓取当前微信 → 直接进剪贴板")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.white)
+                        Text(
+                            state.hasAccessibilityPermission
+                                ? "自动向上滚屏，动鼠标或再按 ⌥⇧W 即刻 ⌘V"
+                                : "按 ⌥⇧W 开始，滚够再按 ⌥⇧W 即刻 ⌘V"
+                        )
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.white.opacity(0.84))
+                    }
 
-            if !state.hasScreenRecordingPermission {
-                HStack(spacing: 8) {
-                    Image(systemName: "lock.shield")
-                        .foregroundStyle(.orange)
-                    Text("抓屏需一次性授予「屏幕录制」权限")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
                     Spacer()
-                    Button("去授权") {
-                        state.openScreenRecordingSettings()
-                    }
-                    .font(.system(size: 11, weight: .semibold))
-                    .buttonStyle(.borderedProminent)
-                    .tint(.orange)
-                    .controlSize(.small)
+
+                    Text("⌥⇧W")
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.black.opacity(0.20), in: RoundedRectangle(cornerRadius: 6))
+                        .foregroundStyle(.white)
                 }
-                .padding(8)
-                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 11)
+                .background(
+                    LinearGradient(
+                        colors: [Color(red: 0.08, green: 0.68, blue: 0.43), Color(red: 0.05, green: 0.55, blue: 0.36)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                )
             }
+            .buttonStyle(.plain)
 
-            HStack(spacing: 8) {
-                Button {
-                    state.startCapture(autoScroll: false)
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "record.circle")
-                            .font(.system(size: 12))
-                        Text("手动滚屏抓")
-                            .font(.system(size: 12, weight: .semibold))
+            // Compact permission hints ONLY when missing
+            if !state.hasScreenRecordingPermission || !state.hasAccessibilityPermission {
+                HStack(spacing: 8) {
+                    if !state.hasScreenRecordingPermission {
+                        Button {
+                            state.openScreenRecordingSettings()
+                        } label: {
+                            Label("开启录屏权限（必需）", systemImage: "lock.shield")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Color.orange.opacity(0.14), in: Capsule())
+                                .foregroundStyle(.orange)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-                    .background(Color(red: 0.07, green: 0.65, blue: 0.40), in: RoundedRectangle(cornerRadius: 9))
-                    .foregroundStyle(.white)
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    state.startCapture(autoScroll: true)
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .font(.system(size: 12))
-                        Text("自动滚 \(state.settings.autoScrollDepth.displayLabel)")
-                            .font(.system(size: 12, weight: .semibold))
+                    if !state.hasAccessibilityPermission {
+                        Button {
+                            state.openAccessibilitySettings()
+                        } label: {
+                            Label("开启自动向上滚（辅助功能）", systemImage: "arrow.up.circle")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Color.primary.opacity(0.06), in: Capsule())
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-                    .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 9))
-                    .foregroundStyle(.primary)
+                    Spacer()
                 }
-                .buttonStyle(.plain)
             }
         }
-        .padding(12)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8)
-        )
     }
 
-    // MARK: - Clipboard & File Drop Card (Zero Permission)
+    // MARK: - Lightweight Inline Mode Switches (Zero Modal Friction)
 
-    private var importActionCard: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            HStack {
-                Label("剪贴板 & 文件导入", systemImage: "doc.on.clipboard")
-                    .font(.system(size: 12.5, weight: .semibold))
-                Spacer()
-                Text("零权限")
-                    .font(.system(size: 10, weight: .medium))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.blue.opacity(0.12), in: Capsule())
-                    .foregroundStyle(.blue)
+    private var quickTogglesRow: some View {
+        HStack(spacing: 8) {
+            Picker("", selection: Binding(
+                get: { state.settings.clipboardOutputMode },
+                set: { mode in
+                    var next = state.settings
+                    next.clipboardOutputMode = mode
+                    state.saveSettings(next, refreshChats: false)
+                }
+            )) {
+                ForEach(ClipboardOutputMode.allCases) { mode in
+                    Text(mode.displayLabel).tag(mode)
+                }
             }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(maxWidth: 200)
 
+            Spacer()
+
+            Toggle("自动脱敏", isOn: Binding(
+                get: { state.settings.defaultRedaction.enabled },
+                set: { enabled in
+                    var next = state.settings
+                    next.defaultRedaction.enabled = enabled
+                    state.saveSettings(next, refreshChats: false)
+                }
+            ))
+            .toggleStyle(.checkbox)
+            .font(.system(size: 11.5))
+            .help("复制时自动把手机号、邮箱、证件号和 API Key 替换为占位符")
+        }
+        .padding(.horizontal, 2)
+    }
+
+    // MARK: - Zero-Permission Clipboard Clean & File Drop Strip
+
+    private var clipboardAndDropStrip: some View {
+        VStack(spacing: 7) {
             if state.clipboardHasWeChatThread {
                 Button {
-                    state.importFromClipboard()
+                    state.cleanClipboardInstant()
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "sparkles")
                             .foregroundStyle(Color(red: 0.07, green: 0.65, blue: 0.40))
                         VStack(alignment: .leading, spacing: 1) {
-                            Text("检测到剪贴板微信聊天 · 点此一键转 Markdown")
+                            Text("检测到剪贴板微信记录 · 点此直接洗净")
                                 .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundStyle(.primary)
                             if !state.clipboardPreviewSnippet.isEmpty {
                                 Text(state.clipboardPreviewSnippet)
                                     .font(.system(size: 10.5))
@@ -240,9 +266,8 @@ struct MainPopoverView: View {
                             }
                         }
                         Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.secondary)
+                        Image(systemName: "arrow.right.circle.fill")
+                            .foregroundStyle(Color(red: 0.07, green: 0.65, blue: 0.40))
                     }
                     .padding(9)
                     .background(Color.green.opacity(0.10), in: RoundedRectangle(cornerRadius: 9))
@@ -256,12 +281,12 @@ struct MainPopoverView: View {
 
             HStack(spacing: 8) {
                 Button {
-                    state.importFromClipboard()
+                    state.cleanClipboardInstant()
                 } label: {
-                    Label("从剪贴板解析", systemImage: "clipboard")
+                    Label("洗净剪贴板", systemImage: "wand.and.stars")
                         .font(.system(size: 11.5, weight: .medium))
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 7)
+                        .padding(.vertical, 6.5)
                         .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
                 }
                 .buttonStyle(.plain)
@@ -269,70 +294,46 @@ struct MainPopoverView: View {
                 Button {
                     state.openFilePickerAndImport()
                 } label: {
-                    Label("选择或拖入文件", systemImage: "folder.badge.plus")
+                    Label("拖入 / 导入导出包", systemImage: "tray.and.arrow.down")
                         .font(.system(size: 11.5, weight: .medium))
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 7)
+                        .padding(.vertical, 6.5)
                         .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
                 }
                 .buttonStyle(.plain)
             }
-
-            Text("支持微信多选复制 / 合并转发、WeFlow JSON、ChatLab、HTML、CSV、TXT、ZIP 拖拽导入")
-                .font(.system(size: 10.5))
-                .foregroundStyle(.tertiary)
         }
-        .padding(12)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8)
-        )
     }
 
-    // MARK: - Exported Chats List
+    // MARK: - Recent Exported Chats (Click to Copy Instantly)
 
-    private var exportedChatsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private var recentChatsSection: some View {
+        VStack(alignment: .leading, spacing: 7) {
             HStack {
-                Text("已导出会话")
-                    .font(.system(size: 12, weight: .semibold))
-                Text("\(state.exportedChats.count)")
-                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                Text("最近抓取（点一下即复制）")
+                    .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1)
-                    .background(Color.primary.opacity(0.06), in: Capsule())
                 Spacer()
-                Button {
-                    state.openExportDirectoryInFinder()
-                } label: {
-                    Label(state.settings.displayExportPath, systemImage: "folder")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                if !state.exportedChats.isEmpty {
+                    Button {
+                        state.openExportDirectoryInFinder()
+                    } label: {
+                        Text("\(state.exportedChats.count) 个归档")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
 
-            if !state.exportedChats.isEmpty {
+            if state.exportedChats.count >= 5 {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
-                    TextField("搜索会话名称…", text: $state.searchQuery)
+                    TextField("筛选会话…", text: $state.searchQuery)
                         .textFieldStyle(.plain)
                         .font(.system(size: 11.5))
-                    if !state.searchQuery.isEmpty {
-                        Button {
-                            state.searchQuery = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.tertiary)
-                        }
-                        .buttonStyle(.plain)
-                    }
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
@@ -340,21 +341,13 @@ struct MainPopoverView: View {
             }
 
             if state.filteredChats.isEmpty {
-                VStack(spacing: 5) {
-                    Text(state.exportedChats.isEmpty ? "还没有导出的微信会话" : "没有匹配的会话")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    if state.exportedChats.isEmpty {
-                        Text("按 ⌥⇧W 抓屏或拖入导出文件，10 秒即可喂给 Codex")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 20)
-                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 10))
+                Text("在微信里按 ⌥⇧W 即可开始抓取，完成后直接 ⌘V 粘贴给 Agent")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 14)
             } else {
-                LazyVStack(spacing: 6) {
+                LazyVStack(spacing: 5) {
                     ForEach(state.filteredChats) { chat in
                         chatRow(chat)
                     }
@@ -364,130 +357,118 @@ struct MainPopoverView: View {
     }
 
     private func chatRow(_ chat: ExportedChatSummary) -> some View {
-        HStack(spacing: 9) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 5) {
-                    Text(chat.title)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .lineLimit(1)
-                    if chat.redacted {
-                        Image(systemName: "shield.lefthalf.filled")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.green)
-                            .help("已本地脱敏")
+        HStack(spacing: 8) {
+            Button {
+                state.copyCompactText(for: chat)
+            } label: {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 4) {
+                            Text(chat.title)
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            if chat.redacted {
+                                Image(systemName: "shield.lefthalf.filled")
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(.green)
+                            }
+                        }
+                        HStack(spacing: 5) {
+                            Text("\(chat.messageCount) 条")
+                            Text("·")
+                            Text(relativeTime(chat.exportedAt))
+                        }
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
                     }
+                    Spacer(minLength: 4)
                 }
-                HStack(spacing: 6) {
-                    Text("\(chat.messageCount) 条")
-                    Text("·")
-                    Text(chat.source.displayName)
-                    Text("·")
-                    Text(relativeTime(chat.exportedAt))
-                }
-                .font(.system(size: 10.5))
-                .foregroundStyle(.secondary)
+                .contentShape(Rectangle())
             }
-
-            Spacer(minLength: 4)
+            .buttonStyle(.plain)
+            .help("点此立即复制聊天正文到剪贴板")
 
             Button {
                 state.copyCodexReference(for: chat)
             } label: {
-                Text("复制 @路径")
-                    .font(.system(size: 11, weight: .semibold))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4.5)
-                    .background(Color(red: 0.07, green: 0.65, blue: 0.40).opacity(0.14), in: Capsule())
-                    .foregroundStyle(Color(red: 0.06, green: 0.56, blue: 0.34))
+                Text("@路径")
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3.5)
+                    .background(Color.primary.opacity(0.06), in: Capsule())
+                    .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
-            .help("复制 @文件路径，直接粘贴进 Codex")
+            .help("复制 @文件路径 给 Codex")
 
             Menu {
+                Button("复制聊天正文（直接 ⌘V）") { state.copyCompactText(for: chat) }
                 Button("复制 @路径给 Codex") { state.copyCodexReference(for: chat) }
                 Button("复制带引导词的 Codex 提示词") { state.copyCodexPrompt(for: chat) }
-                Button("复制完整 Markdown") { state.copyFullMarkdown(for: chat) }
                 Divider()
+                Button("预览 / 重新脱敏编辑…") { state.openPreviewForExistingChat(chat) }
                 Button("在 Finder 中显示") { state.revealFileInFinder(chat.fileURL) }
-                Button("删除记录", role: .destructive) { state.deleteChat(chat) }
+                Button("删除归档", role: .destructive) { state.deleteChat(chat) }
             } label: {
-                Image(systemName: "ellipsis.circle")
-                    .font(.system(size: 13))
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 12))
                     .foregroundStyle(.secondary)
+                    .frame(width: 20, height: 20)
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .padding(.vertical, 7)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
+            RoundedRectangle(cornerRadius: 8.5, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.7)
         )
     }
 
-    // MARK: - Codex Skill Footer (Codex-First!)
+    // MARK: - Codex Skill Footer
 
     private var codexSkillFooter: some View {
         HStack(spacing: 10) {
             switch state.codexSkillStatus {
             case .installed:
-                Circle().fill(Color.green).frame(width: 8, height: 8)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Codex Skill 已就绪")
-                        .font(.system(size: 11.5, weight: .semibold))
-                    Text("直接对 Codex 说「看微信记录」即可自动检索")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
+                Circle().fill(Color.green).frame(width: 7.5, height: 7.5)
+                Text("Codex Skill 已就绪")
+                    .font(.system(size: 11, weight: .semibold))
                 Spacer()
-                Button("复制索引") {
-                    state.copyCodexIndexReference()
-                }
-                .font(.system(size: 11, weight: .medium))
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                Button("复制索引") { state.copyCodexIndexReference() }
+                    .font(.system(size: 10.5, weight: .medium))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
 
             case .needsUpdate:
-                Circle().fill(Color.orange).frame(width: 8, height: 8)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Codex Skill 路径需同步")
-                        .font(.system(size: 11.5, weight: .semibold))
-                    Text("导出目录已变动，点右侧同步至 ~/.codex/skills")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
+                Circle().fill(Color.orange).frame(width: 7.5, height: 7.5)
+                Text("Codex Skill 路径需同步")
+                    .font(.system(size: 11, weight: .semibold))
                 Spacer()
-                Button("同步更新") {
-                    state.installSkill(for: .codex)
-                }
-                .font(.system(size: 11, weight: .semibold))
-                .buttonStyle(.borderedProminent)
-                .tint(.orange)
-                .controlSize(.small)
+                Button("同步") { state.installSkill(for: .codex) }
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .controlSize(.small)
 
             case .notInstalled:
-                Circle().fill(Color.secondary.opacity(0.45)).frame(width: 8, height: 8)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("一键接入 Codex")
-                        .font(.system(size: 11.5, weight: .semibold))
-                    Text("安装 40 行轻量 Skill（零 MCP / 零后台端口）")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
+                Circle().fill(Color.secondary.opacity(0.45)).frame(width: 7.5, height: 7.5)
+                Text("可选：一键安装 Codex Skill")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
                 Spacer()
-                Button("安装 Skill") {
-                    state.installSkill(for: .codex)
-                }
-                .font(.system(size: 11, weight: .semibold))
-                .buttonStyle(.borderedProminent)
-                .tint(Color(red: 0.07, green: 0.65, blue: 0.40))
-                .controlSize(.small)
+                Button("安装") { state.installSkill(for: .codex) }
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .buttonStyle(.borderedProminent)
+                    .tint(Color(red: 0.07, green: 0.65, blue: 0.40))
+                    .controlSize(.small)
             }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.vertical, 9)
         .background(Color(nsColor: .underPageBackgroundColor).opacity(0.5))
     }
 
@@ -502,10 +483,10 @@ struct MainPopoverView: View {
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(.vertical, 7)
         .background(
             (isError ? Color.red : Color.green).opacity(0.11),
-            in: RoundedRectangle(cornerRadius: 9)
+            in: RoundedRectangle(cornerRadius: 8.5)
         )
     }
 

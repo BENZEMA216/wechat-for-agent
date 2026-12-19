@@ -46,6 +46,12 @@ public final class CaptureSessionController: ObservableObject {
     private var usedAutoScrollInSession = false
 
     public var onSessionFinished: ((ChatSessionDraft) -> Void)?
+    public var onSessionCancelled: (() -> Void)?
+    public var hudExclusionRectProvider: (() -> CGRect?)? {
+        didSet {
+            autoScroller.ignoredAppKitRectProvider = hudExclusionRectProvider
+        }
+    }
 
     public init() {}
 
@@ -92,7 +98,7 @@ public final class CaptureSessionController: ObservableObject {
         }
 
         phase = .capturing
-        statusHint = autoScroll ? "正在定位微信窗口并准备自动滚屏…" : "请向上滚动微信聊天，或点「自动滚屏」"
+        statusHint = autoScroll ? "正在自动向上滚屏抓取… 动鼠标或再按 ⌥⇧W 立即复制" : "向上滑动微信聊天，再按 ⌥⇧W 立即复制到剪贴板"
 
         captureTask = Task { [weak self] in
             guard let self else { return }
@@ -108,7 +114,7 @@ public final class CaptureSessionController: ObservableObject {
 
             // Continuous lightweight manual-scroll polling loop (pauses automatically while auto-scroll drives its own cadence)
             while !Task.isCancelled && self.phase == .capturing {
-                try? await Task.sleep(nanoseconds: 750_000_000)
+                try? await Task.sleep(nanoseconds: 680_000_000)
                 guard !Task.isCancelled && self.phase == .capturing else { break }
                 if !self.isAutoScrolling {
                     _ = await self.captureSingleFrame(force: false, preferredDirection: .up)
@@ -147,10 +153,18 @@ public final class CaptureSessionController: ObservableObject {
 
         autoScrollTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            var shouldAutoFinish = false
+            var shouldCancel = false
+
             defer {
                 if self.autoScrollRunID == myRunID {
                     self.autoScroller.stopMonitoringUserIntervention()
                     self.isAutoScrolling = false
+                    if shouldCancel {
+                        self.cancelSession()
+                    } else if shouldAutoFinish && self.phase == .capturing && self.stitcher.messageCount > 0 {
+                        _ = self.finishSession()
+                    }
                 }
             }
 
@@ -177,17 +191,21 @@ public final class CaptureSessionController: ObservableObject {
                 if Task.isCancelled || self.autoScrollRunID != myRunID || self.phase != .capturing || !self.isAutoScrolling {
                     return
                 }
-                if self.autoScroller.didUserIntervene {
-                    self.statusHint = "检测到手动接管，已暂停自动滚屏 · 共 \(self.messageCount) 条"
+                if self.autoScroller.interventionKind == .cancelEscape {
+                    shouldCancel = true
+                    return
+                }
+                if self.autoScroller.interventionKind == .finishNow {
+                    shouldAutoFinish = true
                     return
                 }
                 guard let currentWin = self.resolveActiveWindow(), currentWin.isFrontmost else {
-                    self.statusHint = "微信已切离前台，已暂停自动滚屏 · 共 \(self.messageCount) 条"
+                    shouldAutoFinish = self.stitcher.messageCount > 0
                     return
                 }
 
                 self.autoScrollStep = step
-                self.statusHint = "自动向上滚屏中 (\(step)/\(self.autoScrollMaxSteps)) · 动鼠标随时停止"
+                self.statusHint = "自动滚屏中 (\(step)/\(self.autoScrollMaxSteps)) · 动鼠标或再按 ⌥⇧W 立即复制 · Esc 取消"
 
                 let ctx = AutoScroller.StepContext(
                     windowFrame: currentWin.frame,
@@ -198,7 +216,11 @@ public final class CaptureSessionController: ObservableObject {
                 let ok = await self.autoScroller.performScrollStep(context: ctx)
                 if !ok || Task.isCancelled || self.autoScrollRunID != myRunID || self.phase != .capturing {
                     if self.autoScrollRunID == myRunID {
-                        self.statusHint = "已停止自动滚屏 · 共 \(self.messageCount) 条"
+                        if self.autoScroller.interventionKind == .cancelEscape {
+                            shouldCancel = true
+                        } else if self.autoScroller.interventionKind == .finishNow {
+                            shouldAutoFinish = true
+                        }
                     }
                     return
                 }
@@ -206,6 +228,14 @@ public final class CaptureSessionController: ObservableObject {
                 // Wait for WeChat to settle after smooth scroll
                 try? await Task.sleep(nanoseconds: 420_000_000)
                 if Task.isCancelled || self.autoScrollRunID != myRunID || self.phase != .capturing { return }
+                if self.autoScroller.interventionKind == .cancelEscape {
+                    shouldCancel = true
+                    return
+                }
+                if self.autoScroller.interventionKind == .finishNow {
+                    shouldAutoFinish = true
+                    return
+                }
 
                 let outcome = await self.captureSingleFrame(force: false, preferredDirection: .up)
                 if let report = outcome.report {
@@ -232,7 +262,7 @@ public final class CaptureSessionController: ObservableObject {
                         }
                     }
                     if unchangedStreak >= 2 {
-                        self.statusHint = "已到达聊天顶部 · 共捕获 \(self.messageCount) 条消息"
+                        shouldAutoFinish = true
                         return
                     }
                 } else {
@@ -241,7 +271,7 @@ public final class CaptureSessionController: ObservableObject {
             }
 
             if self.autoScrollRunID == myRunID {
-                self.statusHint = "已完成 \(self.autoScrollDepth.displayLabel) 抓取 · 共 \(self.messageCount) 条"
+                shouldAutoFinish = true
             }
         }
     }
@@ -263,6 +293,7 @@ public final class CaptureSessionController: ObservableObject {
         lockedWindowID = nil
         targetWindowFrame = nil
         statusHint = "已取消"
+        onSessionCancelled?()
     }
 
     /// Finalizes capture immediately (releasing screen capture timer) and returns the stitched chronological draft.
