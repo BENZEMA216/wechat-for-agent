@@ -19,8 +19,8 @@ EXECUTABLE_NAME="WeChatForAgent"
 CLI_NAME="wechat-ctx"
 SHARE_EXECUTABLE="WeChatForAgentShare"
 BUNDLE_ID="${WECHAT_FOR_AGENT_BUNDLE_ID:-app.rawcontext.wechat-for-agent}"
-VERSION="${WECHAT_FOR_AGENT_VERSION:-0.4.2}"
-BUILD_NUM="${WECHAT_FOR_AGENT_BUILD:-402}"
+VERSION="${WECHAT_FOR_AGENT_VERSION:-0.5.0}"
+BUILD_NUM="${WECHAT_FOR_AGENT_BUILD:-500}"
 OUT_DIR="${WECHAT_FOR_AGENT_OUT_DIR:-${REPO_ROOT}/dist}"
 RES_SRC="${REPO_ROOT}/Resources"
 SHARE_INFO_TEMPLATE="${RES_SRC}/Share-Info.plist"
@@ -30,13 +30,16 @@ LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchS
 MAKE_DMG=0
 INSTALL_LOCAL=0
 
-# Share slots — keep in sync with ShareSlotAction (Sources/WeChatShareKit/ShareInbox.swift).
+# Share slots — keep in sync with ShareSlotAction.shippedSlots (Sources/WeChatShareKit/ShareInbox.swift).
+# Single clean, untruncated entry in WeChat's 「其他应用」 menu.
 # Format: rawValue|bundleSuffix|appexName|displayName
 SHARE_SLOTS=(
-  "copy_to_codex|ShareCopyCodex|WeChatForAgentShareCopyCodex|复制到 Codex（WeChat for Agent）"
-  "collect_batch|ShareCollectBatch|WeChatForAgentShareCollectBatch|分批收集超100条（WeChat for Agent）"
-  "send_to_codex|ShareSendCodex|WeChatForAgentShareSendCodex|带场景发给 Codex（WeChat for Agent）"
-  "archive_only|ShareArchiveOnly|WeChatForAgentShareArchiveOnly|仅存进 Context（WeChat for Agent）"
+  "copy_to_codex|ShareCopyCodex|WeChatForAgentShareCopyCodex|复制给 Agent"
+)
+RETIRED_SHARE_SUFFIXES=(
+  "ShareCollectBatch"
+  "ShareSendCodex"
+  "ShareArchiveOnly"
 )
 
 log() { echo "[WeChat for Agent] $*"; }
@@ -240,8 +243,11 @@ if [[ "${INSTALL_LOCAL}" -eq 1 ]]; then
     "${LSREGISTER}" -f "${INSTALLED_APP}" || log "WARN: lsregister -f failed (non-fatal)"
   fi
 
-  # Register + enable each Share Extension (best-effort: pkd may need the host launched once).
+  # Unregister any retired v0.4 extra share slots so WeChat's Share menu stays 100% clean.
   if command -v pluginkit >/dev/null 2>&1; then
+    for retired in "${RETIRED_SHARE_SUFFIXES[@]}"; do
+      pluginkit -e ignore -i "${BUNDLE_ID}.${retired}" >/dev/null 2>&1 || true
+    done
     for i in "${!APPEX_IDS[@]}"; do
       ext_id="${APPEX_IDS[$i]}"
       appex_path="${INSTALLED_APP}/Contents/PlugIns/$(basename "${APPEX_BUNDLES[$i]}")"

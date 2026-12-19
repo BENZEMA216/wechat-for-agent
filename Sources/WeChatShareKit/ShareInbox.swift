@@ -28,6 +28,10 @@ public enum ShareSlotAction: String, Codable, CaseIterable, Identifiable, Sendab
     case sendToCodex = "send_to_codex"
     case archiveOnly = "archive_only"
 
+    /// Slots actually bundled as `.appex` Share Extensions in the app.
+    /// We ship ONE clean, untruncated entry in WeChat's 「其他应用」 menu.
+    public static let shippedSlots: [ShareSlotAction] = [.copyToCodex]
+
     /// Info.plist key read by the .appex to know which slot it is.
     public static let infoPlistKey = "RCShareAction"
 
@@ -36,19 +40,19 @@ public enum ShareSlotAction: String, Codable, CaseIterable, Identifiable, Sendab
     /// Name shown in the macOS / WeChat share menu.
     public var displayName: String {
         switch self {
-        case .copyToCodex: return "复制到 Codex（WeChat for Agent）"
-        case .collectBatch: return "分批收集超100条（WeChat for Agent）"
-        case .sendToCodex: return "带场景发给 Codex（WeChat for Agent）"
-        case .archiveOnly: return "仅存进 Context（WeChat for Agent）"
+        case .copyToCodex: return "复制给 Agent"
+        case .collectBatch: return "分批收集"
+        case .sendToCodex: return "带场景发给 Agent"
+        case .archiveOnly: return "仅存 Context"
         }
     }
 
     /// Compact label for settings / toasts.
     public var shortName: String {
         switch self {
-        case .copyToCodex: return "复制到 Codex"
+        case .copyToCodex: return "复制给 Agent"
         case .collectBatch: return "分批收集"
-        case .sendToCodex: return "带场景发给 Codex"
+        case .sendToCodex: return "带场景发给 Agent"
         case .archiveOnly: return "仅存 Context"
         }
     }
@@ -75,7 +79,8 @@ public enum ShareSlotAction: String, Codable, CaseIterable, Identifiable, Sendab
 
     public var defaultEnabled: Bool {
         switch self {
-        case .copyToCodex, .collectBatch, .sendToCodex, .archiveOnly: return true
+        case .copyToCodex: return true
+        case .collectBatch, .sendToCodex, .archiveOnly: return false
         }
     }
 

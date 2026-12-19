@@ -1,6 +1,7 @@
 import Darwin
 import XCTest
 import zlib
+@testable import WeChatCaptureEngine
 @testable import WeChatForAgentCore
 
 final class WeChatNativeForwardAndBatchTests: XCTestCase {
@@ -459,6 +460,49 @@ final class WeChatNativeForwardAndBatchTests: XCTestCase {
             selfNames: ["Alice"]
         )
         XCTAssertEqual(parsedDM.title, "Bob")
+    }
+
+    func testBackfillScopeSatisfactionAndClipboardArchiveFileAddress() throws {
+        var comps = DateComponents()
+        comps.year = 2026; comps.month = 12; comps.day = 20; comps.hour = 15; comps.minute = 0
+        let refDate = Calendar.current.date(from: comps)!
+
+        let todayOnly = (1...12).map { i in
+            ChatMessage(sender: "Alice", side: .peer, text: "今日第 \(i) 条", timeLabel: String(format: "2026-12-20 10:%02d", i))
+        }
+        XCTAssertFalse(AmbientWeChatCollector.isScopeSatisfied(scope: .last30, messages: todayOnly, referenceDate: refDate))
+        XCTAssertFalse(AmbientWeChatCollector.isScopeSatisfied(scope: .last50, messages: todayOnly, referenceDate: refDate))
+        XCTAssertFalse(AmbientWeChatCollector.isScopeSatisfied(scope: .today, messages: todayOnly, referenceDate: refDate))
+
+        let crossedMidnight = [
+            ChatMessage(sender: "Bob", side: .peer, text: "昨晚的消息", timeLabel: "2026-12-19 23:40"),
+        ] + todayOnly
+        XCTAssertTrue(AmbientWeChatCollector.isScopeSatisfied(scope: .today, messages: crossedMidnight, referenceDate: refDate))
+        XCTAssertFalse(AmbientWeChatCollector.isScopeSatisfied(scope: .last7Days, messages: crossedMidnight, referenceDate: refDate))
+
+        let crossed7Days = [
+            ChatMessage(sender: "Bob", side: .peer, text: "十天前消息", timeLabel: "2026-12-10 09:00"),
+        ] + crossedMidnight
+        XCTAssertTrue(AmbientWeChatCollector.isScopeSatisfied(scope: .last7Days, messages: crossed7Days, referenceDate: refDate))
+
+        let fiftyMsgs = (1...50).map { i in
+            ChatMessage(sender: "Alice", side: .peer, text: "消息 \(i)", timeLabel: "2026-12-20 11:00")
+        }
+        XCTAssertTrue(AmbientWeChatCollector.isScopeSatisfied(scope: .last50, messages: fiftyMsgs, referenceDate: refDate))
+        XCTAssertFalse(AmbientWeChatCollector.isScopeSatisfied(scope: .last100, messages: fiftyMsgs, referenceDate: refDate))
+
+        let home = URL(fileURLWithPath: "/Users/testuser", isDirectory: true)
+        let helper = CodexDeliveryHelper(homeDirectory: home)
+        let archiveURL = home.appendingPathComponent("RawContext/WeChat/chats/产品讨论.md")
+        let bundle = helper.formatClipboardBundle(
+            title: "产品讨论",
+            messages: [todayOnly[0]],
+            archiveFileURL: archiveURL,
+            redaction: .disabled
+        )
+        XCTAssertTrue(bundle.text.hasPrefix("[微信聊天 · 产品讨论 · 1 条]"))
+        XCTAssertTrue(bundle.text.contains("文件地址: @~/RawContext/WeChat/chats/产品讨论.md"))
+        XCTAssertTrue(CaptureBasket.isSelfExportedBundle(bundle.text))
     }
 
     private func posixPermissions(_ url: URL) throws -> Int {

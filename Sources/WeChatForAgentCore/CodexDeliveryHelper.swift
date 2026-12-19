@@ -22,12 +22,14 @@ public struct CodexDeliveryHelper: Sendable {
         title: String,
         messages: [ChatMessage],
         attachments: [URL] = [],
+        archiveFileURL: URL? = nil,
         redaction: RedactionOptions = .disabled
     ) -> (text: String, redactionStats: RedactionStats) {
         Self.formatClipboardBundle(
             title: title,
             messages: messages,
             attachments: attachments,
+            archiveFileURL: archiveFileURL,
             redaction: redaction,
             homeDirectoryPath: homeDirectoryPath
         )
@@ -56,12 +58,14 @@ public struct CodexDeliveryHelper: Sendable {
         title: String,
         messages: [ChatMessage],
         attachments: [URL] = [],
+        archiveFileURL: URL? = nil,
         redaction: RedactionOptions = .disabled
     ) -> (text: String, redactionStats: RedactionStats) {
         formatClipboardBundle(
             title: title,
             messages: messages,
             attachments: attachments,
+            archiveFileURL: archiveFileURL,
             redaction: redaction,
             homeDirectoryPath: FileManager.default.homeDirectoryForCurrentUser.path
         )
@@ -90,6 +94,7 @@ public struct CodexDeliveryHelper: Sendable {
         title: String,
         messages: [ChatMessage],
         attachments: [URL],
+        archiveFileURL: URL?,
         redaction: RedactionOptions,
         homeDirectoryPath: String
     ) -> (text: String, redactionStats: RedactionStats) {
@@ -108,6 +113,10 @@ public struct CodexDeliveryHelper: Sendable {
         var lines: [String] = [
             "[微信聊天 · \(cleanTitle) · \(nonGapCount) 条\(redactedSuffix)]",
         ]
+        if let archiveFileURL {
+            let ref = codexReference(for: archiveFileURL, homeDirectoryPath: homeDirectoryPath)
+            lines.append("文件地址: \(ref)")
+        }
 
         var lastTime: String? = nil
         for msg in processed.messages {

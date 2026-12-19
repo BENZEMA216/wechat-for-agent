@@ -1,0 +1,208 @@
+import AppKit
+import CoreGraphics
+import Foundation
+import WeChatForAgentCore
+
+/// Safety-first macOS automatic upward scroller for WeChat chat panes.
+/// Isolated to `@MainActor` so global monitors and scroll bursts share state race-free.
+/// Automatically calibrates wheel direction for macOS Natural Scrolling and halts immediately
+/// on any mouse movement, click, key press, or explicit cancel.
+@MainActor
+public final class AutoScroller {
+    public struct StepContext: Sendable {
+        public let windowFrame: CGRect
+        public let paneLeft: Double
+        public let inputFloor: Double
+
+        public init(windowFrame: CGRect, paneLeft: Double, inputFloor: Double) {
+            self.windowFrame = windowFrame
+            self.paneLeft = paneLeft
+            self.inputFloor = inputFloor
+        }
+
+        /// Quartz top-left global screen point squarely inside the chat messages canvas.
+        public var scrollPoint: CGPoint {
+            let paneCenterRatio = paneLeft + (1.0 - paneLeft) * 0.55
+            let chatTopRatio = 0.16
+            let chatBottomRatio = max(chatTopRatio + 0.15, 1.0 - inputFloor - 0.06)
+            let midYRatio = (chatTopRatio + chatBottomRatio) / 2.0
+            return CGPoint(
+                x: windowFrame.minX + windowFrame.width * paneCenterRatio,
+                y: windowFrame.minY + windowFrame.height * midYRatio
+            )
+        }
+
+        /// Scroll distance in pixels (~52% of visible message height) to guarantee ~45% overlap for stitching.
+        public var stepScrollPixels: Int32 {
+            let visibleChatRatio = max(0.25, 0.875 - inputFloor)
+            let visibleHeightPx = Double(windowFrame.height) * visibleChatRatio
+            return Int32(max(140.0, min(520.0, visibleHeightPx * 0.52)))
+        }
+    }
+
+    private static let syntheticEventTag: Int64 = 0x5243_5741 // 'RCWA'
+
+    private var eventMonitors: [Any] = []
+    private var userIntervenedFlag = false
+    private var cancelFlag = false
+    private var anchorPoint: CGPoint?
+    private var savedOriginalCursorQuartz: CGPoint?
+    private var suppressMoveMonitorUntil: TimeInterval = 0
+    public private(set) var isInvertedSign = false
+    public private(set) var hasCalibratedDirection = false
+    private var hasRetriedFlippedSign = false
+
+    public init() {}
+
+    deinit {
+        for monitor in eventMonitors {
+            NSEvent.removeMonitor(monitor)
+        }
+    }
+
+    public func resetForSession() {
+        isInvertedSign = false
+        hasCalibratedDirection = false
+        hasRetriedFlippedSign = false
+        userIntervenedFlag = false
+        cancelFlag = false
+        anchorPoint = nil
+        savedOriginalCursorQuartz = currentCursorQuartzPoint()
+        suppressMoveMonitorUntil = 0
+    }
+
+    public func cancel() {
+        cancelFlag = true
+    }
+
+    public var isCancelled: Bool { cancelFlag }
+    public var didUserIntervene: Bool { userIntervenedFlag }
+
+    /// Call with the stitcher's observed direction after a scroll step; flips wheel sign if step 1 scrolled downward.
+    public func observeStitchDirection(_ direction: TimelineStitcher.ScrollDirection) {
+        guard !hasCalibratedDirection else { return }
+        switch direction {
+        case .up, .gapUp:
+            hasCalibratedDirection = true
+        case .down, .gapDown:
+            isInvertedSign.toggle()
+            hasCalibratedDirection = true
+        case .initial, .unchanged:
+            break
+        }
+    }
+
+    /// When step 1 at the bottom of a chat produced an unchanged frame before calibration, allow one sign-flip retry.
+    public func tryFlipSignForInitialProbe() -> Bool {
+        guard !hasCalibratedDirection, !hasRetriedFlippedSign else { return false }
+        hasRetriedFlippedSign = true
+        isInvertedSign.toggle()
+        return true
+    }
+
+    public func beginMonitoringUserIntervention(at scrollPoint: CGPoint) {
+        stopMonitoringUserIntervention()
+        userIntervenedFlag = false
+        anchorPoint = scrollPoint
+        suppressMoveMonitorUntil = ProcessInfo.processInfo.systemUptime + 0.18
+
+        let globalMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown]
+        ) { [weak self] event in
+            guard let self else { return }
+            if let cg = event.cgEvent, cg.getIntegerValueField(.eventSourceUserData) == Self.syntheticEventTag {
+                return
+            }
+            if event.type == .keyDown
+                || event.type == .leftMouseDown
+                || event.type == .rightMouseDown
+                || event.type == .otherMouseDown
+            {
+                self.userIntervenedFlag = true
+                return
+            }
+            if event.type == .mouseMoved {
+                if ProcessInfo.processInfo.systemUptime < self.suppressMoveMonitorUntil {
+                    return
+                }
+                guard let anchor = self.anchorPoint else { return }
+                let quartzPoint = self.currentCursorQuartzPoint()
+                if hypot(quartzPoint.x - anchor.x, quartzPoint.y - anchor.y) > 30 {
+                    self.userIntervenedFlag = true
+                }
+            }
+        }
+        if let globalMonitor {
+            eventMonitors.append(globalMonitor)
+        }
+    }
+
+    public func stopMonitoringUserIntervention() {
+        for monitor in eventMonitors {
+            NSEvent.removeMonitor(monitor)
+        }
+        eventMonitors.removeAll()
+        anchorPoint = nil
+        suppressMoveMonitorUntil = 0
+    }
+
+    public func restoreOriginalCursorIfNeeded() {
+        guard let original = savedOriginalCursorQuartz else { return }
+        savedOriginalCursorQuartz = nil
+        guard !userIntervenedFlag else { return }
+        if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: original, mouseButton: .left) {
+            move.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
+            move.post(tap: .cghidEventTap)
+        }
+    }
+
+    /// Performs one smooth upward scroll burst inside the WeChat chat canvas (~52% viewport height).
+    public func performScrollStep(context: StepContext) async -> Bool {
+        guard CaptureBoundary.hasAccessibilityPermission(), !cancelFlag, !userIntervenedFlag else { return false }
+        let target = context.scrollPoint
+        let totalPixels = context.stepScrollPixels
+        let pulses = 6
+        let perPulseBase = max(16, totalPixels / Int32(pulses))
+        let sign: Int32 = isInvertedSign ? -1 : 1
+
+        // Update anchor & brief move suppression BEFORE posting synthetic cursor move so we never self-cancel.
+        anchorPoint = target
+        suppressMoveMonitorUntil = ProcessInfo.processInfo.systemUptime + 0.16
+
+        let current = currentCursorQuartzPoint()
+        if hypot(current.x - target.x, current.y - target.y) > 12 {
+            if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: target, mouseButton: .left) {
+                move.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
+                move.post(tap: .cghidEventTap)
+            }
+        }
+
+        if eventMonitors.isEmpty {
+            beginMonitoringUserIntervention(at: target)
+        }
+
+        for _ in 0..<pulses {
+            if userIntervenedFlag || cancelFlag { return false }
+            if let scrollEvent = CGEvent(
+                scrollWheelEvent2Source: nil,
+                units: .pixel,
+                wheelCount: 1,
+                wheel1: sign * perPulseBase,
+                wheel2: 0,
+                wheel3: 0
+            ) {
+                scrollEvent.location = target
+                scrollEvent.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
+                scrollEvent.post(tap: .cghidEventTap)
+            }
+            try? await Task.sleep(nanoseconds: 22_000_000)
+        }
+        return !userIntervenedFlag && !cancelFlag
+    }
+
+    private func currentCursorQuartzPoint() -> CGPoint {
+        let loc = NSEvent.mouseLocation
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+        return CGPoint(x: loc.x, y: primaryHeight - loc.y)
+    }
+}

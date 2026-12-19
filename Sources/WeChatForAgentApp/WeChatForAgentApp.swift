@@ -231,6 +231,7 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
         vm.onOpenBasketInCodex = { [weak self] in self?.appState.openBasketInCodexDeepLink() }
         vm.onClearBasket = { [weak self] in self?.appState.clearBasket() }
         vm.onGrabCurrentChat = { [weak self] in self?.appState.grabCurrentChatAndCopy() }
+        vm.onCancelGrab = { [weak self] in self?.appState.cancelCurrentChatGrab() }
         vm.onGrabCurrentChatAsFileRef = { [weak self] in self?.appState.grabCurrentChatAndCopy(asFileRef: true) }
         vm.onSelectScope = { [weak self] scope in
             self?.appState.setQuickCopyScope(scope)
@@ -297,6 +298,7 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
         if vm.basketAttachmentCount != s.basketAttachmentCount { vm.basketAttachmentCount = s.basketAttachmentCount }
         if vm.basketTitle != s.basketTitle { vm.basketTitle = s.basketTitle }
         if vm.isGrabbing != s.isGrabbingCurrentChat { vm.isGrabbing = s.isGrabbingCurrentChat }
+        if vm.grabProgressLabel != s.grabProgressLabel { vm.grabProgressLabel = s.grabProgressLabel }
         if vm.hasScreenRecordingPermission != s.hasScreenRecordingPermission {
             vm.hasScreenRecordingPermission = s.hasScreenRecordingPermission
         }

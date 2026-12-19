@@ -48,6 +48,7 @@ final class AppState: ObservableObject {
     @Published var pendingDraft: ChatSessionDraft? = nil
     @Published var isImportingFiles: Bool = false
     @Published var isGrabbingCurrentChat: Bool = false
+    @Published var grabProgressLabel: String = ""
     @Published var basketMessageCount: Int = 0
     @Published var basketAttachmentCount: Int = 0
     @Published var basketTitle: String = ""
@@ -393,8 +394,14 @@ final class AppState: ObservableObject {
 
     // MARK: - `⌥⇧C` Grab Current Chat (Copy-Only)
 
+    /// Stops an in-progress upward scroll backfill immediately while still copying everything captured so far.
+    func cancelCurrentChatGrab() {
+        collector.cancelActiveBackfill()
+    }
+
     /// `⌥⇧C` / dock primary action. Delivers the `⌘C` basket when it has items; otherwise grabs the
-    /// current WeChat chat (fresh OCR when permitted + unified repository history) and copies it.
+    /// current WeChat chat (with automatic upward scroll backfill when stored + visible messages do not
+    /// yet satisfy `settings.quickCopyScope`) and copies clean text WITH `@file` path.
     func grabCurrentChatAndCopy(asFileRef: Bool = false) {
         if !clipboardWatcher.basket.isEmpty {
             copyBasketToClipboard(asFileRef: asFileRef)
@@ -402,22 +409,52 @@ final class AppState: ObservableObject {
         }
         guard !isGrabbingCurrentChat else { return }
         isGrabbingCurrentChat = true
+        grabProgressLabel = "抓取中…"
         onDockStateChanged?()
 
         Task { [weak self] in
             guard let self else { return }
             defer {
                 self.isGrabbingCurrentChat = false
+                self.grabProgressLabel = ""
                 self.onDockStateChanged?()
             }
 
-            var fresh: (title: String, messages: [ChatMessage], newlyAdded: Int)? = nil
+            let snapshot = self.settings
+            let repo = self.unifiedRepository
+
+            // Pre-check already stored history if we already know the current chat title so backfill can skip scrolling when already satisfied.
+            self.collector.refreshCurrentWeChatWindowTitle()
+            let preTitle = Self.meaningfulTitle(self.collector.currentWeChatWindowTitle)
+                ?? Self.meaningfulTitle(CaptureBoundary.findWeChatChatWindow(requireFrontmost: false)?.title)
+            var preStored: [ChatMessage] = []
+            if let preTitle {
+                preStored = await Task.detached(priority: .userInitiated) {
+                    guard let found = repo.findSession(matchingTitle: preTitle, settings: snapshot) else { return [] }
+                    return repo.loadMessages(for: found, settings: snapshot, scope: .all)
+                }.value
+            }
+
+            var backfill: GrabBackfillResult? = nil
             if CaptureBoundary.hasScreenCapturePermission() {
-                fresh = await self.collector.captureCurrentWindowOnce()
+                backfill = await self.collector.captureCurrentSessionToScope(
+                    scope: snapshot.quickCopyScope,
+                    existingStoredMessages: preStored,
+                    onProgress: { [weak self] prog in
+                        guard let self else { return }
+                        if prog.stepIndex > 0 {
+                            self.grabProgressLabel = "上滚 \(prog.capturedCount)/\(prog.targetShortLabel)"
+                        } else {
+                            self.grabProgressLabel = "抓取 \(prog.capturedCount) 条…"
+                        }
+                        self.onDockStateChanged?()
+                    }
+                )
             }
 
             self.collector.refreshCurrentWeChatWindowTitle()
-            let title = Self.meaningfulTitle(fresh?.title)
+            let title = Self.meaningfulTitle(backfill?.title)
+                ?? preTitle
                 ?? Self.meaningfulTitle(self.collector.currentWeChatWindowTitle)
                 ?? Self.meaningfulTitle(CaptureBoundary.findWeChatChatWindow(requireFrontmost: false)?.title)
 
@@ -426,68 +463,99 @@ final class AppState: ObservableObject {
                 return
             }
 
-            let snapshot = self.settings
-            let repo = self.unifiedRepository
             let (summary, stored) = await Task.detached(priority: .userInitiated) { () -> (ExportedChatSummary?, [ChatMessage]) in
                 guard let found = repo.findSession(matchingTitle: title, settings: snapshot) else { return (nil, []) }
-                let msgs = repo.loadMessages(for: found, settings: snapshot, scope: snapshot.quickCopyScope)
+                let msgs = repo.loadMessages(for: found, settings: snapshot, scope: .all)
                 return (found, msgs)
             }.value
 
-            let merged = Self.mergeMessages(
+            let mergedAll = Self.mergeMessages(
                 stored: stored,
-                fresh: fresh?.messages ?? [],
+                fresh: backfill?.messages ?? [],
                 redaction: snapshot.defaultRedaction
             )
-            let finalMessages = Self.applyScope(snapshot.quickCopyScope, to: merged)
+            let finalMessages = Self.applyScope(snapshot.quickCopyScope, to: mergedAll)
             guard !finalMessages.isEmpty else {
                 self.showNoCurrentChatToast()
                 return
             }
             let displayTitle = summary?.title ?? title
-            let addedFresh = merged.count > stored.count
+            let addedFresh = mergedAll.count > stored.count
+
+            // Persist so the copied clipboard always carries a real, durable `@file` address.
+            var savedFileURL: URL? = nil
+            if let summary, summary.origin == .localArchive, !addedFresh,
+               FileManager.default.fileExists(atPath: summary.fileURL.path) {
+                savedFileURL = summary.fileURL
+            } else if !self.isExcludedTitle(displayTitle) {
+                let draft = ChatSessionDraft(
+                    title: displayTitle,
+                    isGroup: backfill?.isGroup ?? (summary?.isGroup ?? false),
+                    source: backfill != nil ? .ambientOCR : (summary?.source ?? .clipboardPaste),
+                    messages: mergedAll
+                )
+                savedFileURL = try? await self.archiveDraft(draft).summary.fileURL
+                self.refreshExportedChatsAsync()
+            } else if asFileRef {
+                let draft = ChatSessionDraft(
+                    title: displayTitle,
+                    isGroup: backfill?.isGroup ?? (summary?.isGroup ?? false),
+                    source: backfill != nil ? .ambientOCR : (summary?.source ?? .clipboardPaste),
+                    messages: finalMessages
+                )
+                savedFileURL = try? await self.archiveDraft(draft).summary.fileURL
+                self.refreshExportedChatsAsync()
+            }
 
             if asFileRef {
-                do {
-                    let fileURL: URL
-                    if let summary, summary.origin == .localArchive, !addedFresh,
-                       FileManager.default.fileExists(atPath: summary.fileURL.path) {
-                        fileURL = summary.fileURL
-                    } else {
-                        let draft = ChatSessionDraft(
-                            title: displayTitle,
-                            isGroup: summary?.isGroup ?? false,
-                            source: fresh != nil ? .ambientOCR : (summary?.source ?? .clipboardPaste),
-                            messages: finalMessages
-                        )
-                        fileURL = try await self.archiveDraft(draft).summary.fileURL
-                        self.refreshExportedChatsAsync()
-                    }
-                    let ref = CodexDeliveryHelper.codexReference(for: fileURL)
-                    self.copyToPasteboard(ref)
-                    self.playSuccessSoundIfEnabled()
-                    self.showOverlayFlash(
-                        title: "已复制当前会话 @路径「\(displayTitle)」· \(finalMessages.count) 条",
-                        subtitle: "已写入剪贴板，不切换当前窗口",
-                        isError: false
-                    )
-                } catch {
-                    self.showOverlayFlash(title: "保存当前会话失败", subtitle: error.localizedDescription, isError: true)
+                guard let fileURL = savedFileURL else {
+                    self.showOverlayFlash(title: "保存当前会话失败", subtitle: "无法写入归档文件", isError: true)
+                    return
                 }
+                let ref = CodexDeliveryHelper.codexReference(for: fileURL)
+                self.copyToPasteboard(ref)
+                self.playSuccessSoundIfEnabled()
+                self.showOverlayFlash(
+                    title: "已复制当前会话 @路径「\(displayTitle)」· \(finalMessages.count) 条",
+                    subtitle: "已写入剪贴板，不切换当前窗口",
+                    isError: false
+                )
                 return
             }
 
             let bundle = CodexDeliveryHelper.formatClipboardBundle(
                 title: displayTitle,
                 messages: finalMessages,
+                archiveFileURL: savedFileURL,
                 redaction: snapshot.defaultRedaction
             )
             self.copyToPasteboard(bundle.text)
             self.playSuccessSoundIfEnabled()
+
+            let scope = snapshot.quickCopyScope
+            let stopReason = backfill?.stopReason ?? .targetSatisfied
+            let toastTitle: String
+            let toastSubtitle: String
+            switch stopReason {
+            case .missingAccessibility:
+                toastTitle = "已复制 \(finalMessages.count) 条（仅当前屏）· 未满 \(scope.shortLabel)"
+                toastSubtitle = "点左侧橙色图标开启「辅助功能」即可自动向上补滚抓齐"
+            case .reachedTop where !AmbientWeChatCollector.isScopeSatisfied(scope: scope, messages: mergedAll):
+                toastTitle = "已复制「\(displayTitle)」全部 \(finalMessages.count) 条（已到顶部）"
+                toastSubtitle = savedFileURL != nil ? "已附带 @文件地址，直接 ⌘V 给 Agent" : "已写入剪贴板，直接 ⌘V 给 Agent"
+            case .userIntervened, .cancelled:
+                toastTitle = "已停止并复制「\(displayTitle)」· \(finalMessages.count) 条"
+                toastSubtitle = savedFileURL != nil ? "已附带 @文件地址，直接 ⌘V 给 Agent" : "已写入剪贴板，直接 ⌘V 给 Agent"
+            default:
+                let scrollNote = (backfill?.scrolledSteps ?? 0) > 0 ? "（自动上滚 \(backfill!.scrolledSteps) 屏）" : ""
+                toastTitle = "已复制当前会话「\(displayTitle)」· \(finalMessages.count) 条\(scrollNote)"
+                toastSubtitle = savedFileURL != nil ? "已附带 @文件地址，直接 ⌘V 给 Agent" : "已写入剪贴板，不切换当前窗口"
+            }
             self.showOverlayFlash(
-                title: "已复制当前会话「\(displayTitle)」· \(finalMessages.count) 条",
-                subtitle: "已写入剪贴板，不切换当前窗口",
-                isError: false
+                title: toastTitle,
+                subtitle: toastSubtitle,
+                isError: false,
+                durationSeconds: stopReason == .missingAccessibility ? 3.5 : 2.2
             )
         }
     }
@@ -1068,10 +1136,22 @@ final class AppState: ObservableObject {
     }
 
     func openAccessibilitySettings() {
-        _ = CaptureBoundary.requestAccessibilityPermission(prompt: true)
+        let granted = CaptureBoundary.requestAccessibilityPermission(prompt: true)
+        if granted {
+            hasAccessibilityPermission = true
+            onDockStateChanged?()
+            showOverlayFlash(title: "已获得「辅助功能」权限", subtitle: "点击「复制当前会话」不够条数时将自动上滚补抓", isError: false)
+            return
+        }
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
+        showOverlayFlash(
+            title: "已打开「辅助功能」权限设置",
+            subtitle: "开启 WeChat for Agent 后，即可自动向上滚屏抓齐 50 条 / 7 天",
+            isError: false,
+            durationSeconds: 3.0
+        )
     }
 
     func chooseExportDirectory() {
@@ -1361,32 +1441,43 @@ extension AppState {
         }
     }
 
-    /// `复制到 Codex`: clipboard + non-activating toast first (instant), archive in the background.
+    /// `复制给 Agent` (single clean WeChat Share entry):
+    /// archives to `~/RawContext/WeChat/chats/<slug>.md` first so the clipboard ALWAYS carries
+    /// both the `@file` address AND the clean text + `@attachments`, without stealing focus.
     private func handleShareCopyToCodex(_ parsed: ParsedNativeForward) {
         let title = parsed.title
         let messages = parsed.messages.filter { !$0.isGapMarker }
         let attachmentURLs = parsed.attachments.map(\.fileURL)
-        let bundle = CodexDeliveryHelper.formatClipboardBundle(
-            title: title,
-            messages: messages,
-            attachments: attachmentURLs,
-            redaction: settings.defaultRedaction
-        )
-        copyToPasteboard(bundle.text)
-        playSuccessSoundIfEnabled()
-
         let excluded = isExcludedTitle(title)
         let canArchive = !messages.isEmpty && !excluded
-        showOverlayFlash(
-            title: "已复制微信转发「\(title)」· \(Self.countLabel(messages.count, attachments: attachmentURLs.count))",
-            subtitle: canArchive
-                ? "已自动沉淀到 Context，直接 ⌘V 给 Codex"
-                : (excluded ? "已写入剪贴板（该会话在屏蔽名单，未归档）" : "已写入剪贴板，直接 ⌘V 给 Codex"),
-            isError: false,
-            durationSeconds: 2.0
-        )
-        if canArchive {
-            archiveDraftInBackground(Self.shareDraft(from: parsed))
+        let redaction = settings.defaultRedaction
+        let draft = Self.shareDraft(from: parsed)
+
+        Task { [weak self] in
+            guard let self else { return }
+            var savedFileURL: URL? = nil
+            if canArchive {
+                savedFileURL = try? await self.archiveDraft(draft).summary.fileURL
+                self.refreshExportedChatsAsync()
+            }
+            let bundle = CodexDeliveryHelper.formatClipboardBundle(
+                title: title,
+                messages: messages,
+                attachments: attachmentURLs,
+                archiveFileURL: savedFileURL,
+                redaction: redaction
+            )
+            self.copyToPasteboard(bundle.text)
+            self.playSuccessSoundIfEnabled()
+
+            self.showOverlayFlash(
+                title: "已复制「\(title)」· \(Self.countLabel(messages.count, attachments: attachmentURLs.count))",
+                subtitle: savedFileURL != nil
+                    ? "已带 @文件地址并存入 Context，直接 ⌘V 给 Agent"
+                    : (excluded ? "已写入剪贴板（该会话在屏蔽名单，未归档）" : "已写入剪贴板，直接 ⌘V 给 Agent"),
+                isError: false,
+                durationSeconds: 2.2
+            )
         }
     }
 
@@ -1748,7 +1839,7 @@ extension AppState {
             let (registered, statuses) = await Task.detached(priority: .userInitiated) { () -> (Int, [ShareSlotStatus]) in
                 let count = manager.registerAppExtensions(in: bundleURL)
                 var states = Self.queryShareSlotStatuses(manager: manager)
-                let defaults = Set(ShareSlotAction.allCases.filter(\.defaultEnabled).map(\.rawValue))
+                let defaults = Set(ShareSlotAction.shippedSlots.filter(\.defaultEnabled).map(\.rawValue))
                 var changed = false
                 for slot in states where defaults.contains(slot.actionRawValue) && slot.state == .disabled {
                     if manager.setEnabled(true, bundleID: slot.bundleID) { changed = true }
@@ -1769,7 +1860,7 @@ extension AppState {
     }
 
     nonisolated private static func queryShareSlotStatuses(manager: ShareExtensionManager) -> [ShareSlotStatus] {
-        let actions = ShareSlotAction.allCases
+        let actions = ShareSlotAction.shippedSlots
         let states = manager.queryStates(for: actions.map { $0.extensionBundleID() })
         return actions.map { action in
             let bundleID = action.extensionBundleID()

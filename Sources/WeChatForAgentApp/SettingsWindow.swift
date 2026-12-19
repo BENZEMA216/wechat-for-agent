@@ -117,7 +117,7 @@ struct SettingsView: View {
 
     private func shareSlotDescription(_ slot: ShareSlotStatus) -> String {
         switch ShareSlotAction(rawValue: slot.actionRawValue) {
-        case .copyToCodex: return "复制到剪贴板 + 自动沉淀 Context，不切窗，直接 ⌘V"
+        case .copyToCodex: return "微信多选合并转发后，自动解包归档并复制正文 + @文件地址 + 附件路径，不切窗"
         case .collectBatch: return "超 100 条分多批转发，浮条显示首尾锚点，合并时自动去重"
         case .sendToCodex: return "弹出场景选择（1–5 / ↵），带 Prompt 在 Codex 打开或仅复制"
         case .archiveOnly: return "静默存入 Context，不改剪贴板，之后在 Codex 用 Skill 查询"
