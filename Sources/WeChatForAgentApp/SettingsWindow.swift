@@ -660,16 +660,16 @@ struct SettingsView: View {
                 Label("屏幕录制（浏览自动收录 / ⌥⇧C 抓当前会话）", systemImage: state.hasScreenRecordingPermission ? "checkmark.circle.fill" : "circle")
                     .foregroundStyle(state.hasScreenRecordingPermission ? .green : .secondary)
                 Spacer()
-                Button("打开系统设置") { state.openScreenRecordingSettings() }
+                Button("打开系统设置") { state.openPermissionGuide(for: .screenCapture) }
             }
             HStack {
                 Label("辅助功能（自动上滚补抓 / 后台通知横幅收录）", systemImage: state.hasAccessibilityPermission ? "checkmark.circle.fill" : "circle")
                     .foregroundStyle(state.hasAccessibilityPermission ? .green : .secondary)
                 Spacer()
-                Button("打开系统设置") { state.openAccessibilitySettings() }
+                Button("打开系统设置") { state.openPermissionGuide(for: .accessibility) }
             }
             HStack(alignment: .center, spacing: 8) {
-                Text("已开启开关但仍提示？点「重启生效」；覆盖升级若无效，请先在系统设置点「-」删旧再点「+」重加或从访达拖入。")
+                Text("点击「打开系统设置」会同步弹出侧边拖入引导；覆盖升级若无效，请先在系统设置点「-」删旧再拖入图标并点「重启生效」。")
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

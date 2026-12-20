@@ -120,4 +120,34 @@ public enum CaptureBoundary {
         }
         return nil
     }
+
+    /// Returns the topmost visible macOS System Settings window rect in CoreGraphics (top-left origin)
+    /// coordinates. Inspects only PID + window bounds so it works even before Screen Recording is granted.
+    public static func findSystemSettingsWindowCGFrame() -> CGRect? {
+        let apps = NSRunningApplication.runningApplications(
+            withBundleIdentifier: SystemSettingsNavigator.systemSettingsBundleID
+        )
+        let pids = Set(apps.filter { !$0.isHidden }.map(\.processIdentifier))
+        guard !pids.isEmpty else { return nil }
+
+        guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+            as? [[String: Any]] else {
+            return nil
+        }
+
+        for item in windows {
+            guard (item[kCGWindowLayer as String] as? Int) == 0,
+                  let pid = item[kCGWindowOwnerPID as String] as? pid_t,
+                  pids.contains(pid),
+                  let boundsDict = item[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: boundsDict),
+                  rect.width >= 300, rect.height >= 300 else {
+                continue
+            }
+            let alpha = (item[kCGWindowAlpha as String] as? Double) ?? 1.0
+            guard alpha > 0.05 else { continue }
+            return rect
+        }
+        return nil
+    }
 }

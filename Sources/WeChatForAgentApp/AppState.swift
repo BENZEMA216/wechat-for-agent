@@ -29,7 +29,19 @@ final class AppState: ObservableObject {
     struct OverlayToast: Equatable {
         let title: String
         let subtitle: String
-        let isError: Bool
+        let style: ToastOverlayStyle
+
+        init(title: String, subtitle: String, style: ToastOverlayStyle) {
+            self.title = title
+            self.subtitle = subtitle
+            self.style = style
+        }
+
+        init(title: String, subtitle: String, isError: Bool) {
+            self.init(title: title, subtitle: subtitle, style: .from(isError: isError))
+        }
+
+        var isError: Bool { style == .error }
     }
 
     @Published var settings: AppSettings
@@ -98,6 +110,8 @@ final class AppState: ObservableObject {
     var onHideOverlayToast: (() -> Void)?
     var onOpenQuickPicker: (() -> Void)?
     var onOpenSettingsWindow: (() -> Void)?
+    /// Opens the floating drag-to-grant `PermissionGuidePanel` docked beside System Settings.
+    var onOpenPermissionGuide: ((SystemSettingsPrivacyPane) -> Void)?
     /// Fired whenever basket / grab / chat-count / permission state changes so the companion dock can re-sync.
     var onDockStateChanged: (() -> Void)?
     /// Wired by the app delegate to `WeChatCompanionDockController.resetOffset()`.
@@ -687,15 +701,12 @@ final class AppState: ObservableObject {
     }
 
     private func showNoCurrentChatToast() {
-        let perms = refreshPermissions()
-        let subtitle = perms.hasScreenRecording
-            ? "可在微信里多选消息按 ⌘C，或先点开一个微信聊天窗口后重试"
-            : "可在微信里多选消息按 ⌘C，或点贴窗条左侧橙色图标开启「屏幕录制」权限"
+        let spec = DockPermissionPolicy.noCurrentChatToast(for: refreshPermissions())
         showOverlayFlash(
-            title: "未获取到当前会话记录",
-            subtitle: subtitle,
-            isError: false,
-            durationSeconds: 2.8
+            title: spec.title,
+            subtitle: spec.subtitle,
+            style: spec.style,
+            durationSeconds: spec.durationSeconds
         )
     }
 
@@ -1325,20 +1336,27 @@ final class AppState: ObservableObject {
 
     // MARK: - Permissions & Utilities
 
+    /// Opens the target macOS System Settings privacy pane AND presents the floating side-by-side
+    /// drag-to-grant `PermissionGuidePanel`.
+    func openPermissionGuide(for pane: SystemSettingsPrivacyPane) {
+        onClosePopover?()
+        refreshPermissions()
+        openSystemSettingsPane(pane)
+        onOpenPermissionGuide?(pane)
+    }
+
     func openScreenRecordingSettings() {
         let granted = CaptureBoundary.requestScreenCapturePermission()
         refreshPermissions()
         if granted {
-            showOverlayFlash(title: "已获得「屏幕录制」权限", subtitle: "可直接点击「复制当前会话」自动抓屏", isError: false)
+            showOverlayFlash(
+                title: "已获得「屏幕录制」权限",
+                subtitle: "可直接点击「复制当前会话」自动抓屏",
+                style: .success
+            )
             return
         }
-        openSystemSettingsPane(.screenCapture)
-        showOverlayFlash(
-            title: "已打开「屏幕录制」权限设置",
-            subtitle: "开启 WeChat for Agent 后请点菜单「重启 App 生效」；覆盖升级若无效请先点「-」删旧再「+」重加",
-            isError: false,
-            durationSeconds: 4.0
-        )
+        openPermissionGuide(for: .screenCapture)
     }
 
     func openAccessibilitySettings() {
@@ -1346,20 +1364,18 @@ final class AppState: ObservableObject {
         let granted = CaptureBoundary.requestAccessibilityPermission(prompt: false)
         refreshPermissions()
         if granted {
-            showOverlayFlash(title: "已获得「辅助功能」权限", subtitle: "点击「复制当前会话」不够条数时将自动上滚补抓", isError: false)
+            showOverlayFlash(
+                title: "已获得「辅助功能」权限",
+                subtitle: "点击「复制当前会话」不够条数时将自动上滚补抓",
+                style: .success
+            )
             return
         }
-        openSystemSettingsPane(.accessibility)
-        showOverlayFlash(
-            title: "已打开「辅助功能」权限设置",
-            subtitle: "若系统设置停在录屏页，请点左上角返回 → 辅助功能；覆盖升级请先「-」删旧再「+」重加",
-            isError: false,
-            durationSeconds: 4.0
-        )
+        openPermissionGuide(for: .accessibility)
     }
 
     /// Reliably switches macOS System Settings between sibling Privacy panes even when System Settings is already open.
-    private func openSystemSettingsPane(_ pane: SystemSettingsPrivacyPane) {
+    func openSystemSettingsPane(_ pane: SystemSettingsPrivacyPane) {
         settingsNavigationTask?.cancel()
         settingsNavigationTask = nil
 
@@ -1464,8 +1480,18 @@ final class AppState: ObservableObject {
 
     /// Non-activating floating toast (never takes focus or switches apps).
     func showOverlayFlash(title: String, subtitle: String, isError: Bool, durationSeconds: Double = 1.7) {
+        showOverlayFlash(
+            title: title,
+            subtitle: subtitle,
+            style: .from(isError: isError),
+            durationSeconds: durationSeconds
+        )
+    }
+
+    /// Non-activating floating toast supporting `.success`, `.warning` (orange), and `.error` (red).
+    func showOverlayFlash(title: String, subtitle: String, style: ToastOverlayStyle, durationSeconds: Double = 1.7) {
         overlayTask?.cancel()
-        overlayToast = OverlayToast(title: title, subtitle: subtitle, isError: isError)
+        overlayToast = OverlayToast(title: title, subtitle: subtitle, style: style)
         onShowOverlayToast?()
         overlayTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(durationSeconds * 1_000_000_000))

@@ -1,4 +1,44 @@
+import CoreGraphics
 import Foundation
+
+/// Visual severity style for non-activating floating confirmation toasts (`ToastOverlayPanel`).
+public enum ToastOverlayStyle: Equatable, Sendable {
+    case success
+    case warning
+    case error
+
+    public var symbolName: String {
+        switch self {
+        case .success: return "checkmark.circle.fill"
+        case .warning: return "exclamationmark.triangle.fill"
+        case .error: return "exclamationmark.circle.fill"
+        }
+    }
+
+    public static func from(isError: Bool) -> ToastOverlayStyle {
+        isError ? .error : .success
+    }
+}
+
+/// Pure, view-independent payload for an overlay toast.
+public struct ToastMessageSpec: Equatable, Sendable {
+    public let title: String
+    public let subtitle: String
+    public let style: ToastOverlayStyle
+    public let durationSeconds: Double
+
+    public init(
+        title: String,
+        subtitle: String,
+        style: ToastOverlayStyle,
+        durationSeconds: Double = 1.7
+    ) {
+        self.title = title
+        self.subtitle = subtitle
+        self.style = style
+        self.durationSeconds = durationSeconds
+    }
+}
 
 /// Live snapshot of the two optional macOS TCC permissions used by WeChat for Agent.
 public struct PermissionStatus: Equatable, Sendable {
@@ -21,6 +61,7 @@ public struct PermissionStatus: Equatable, Sendable {
 
 /// Actions exposed by permission recovery menus on the companion dock.
 public enum PermissionMenuAction: Equatable, Sendable {
+    case openPermissionGuide
     case openScreenRecordingSettings
     case openAccessibilitySettings
     case relaunchApp
@@ -69,12 +110,31 @@ public enum DockPermissionPolicy {
         !hasShortChatTitle && !shouldShowWarningTriangle(for: status)
     }
 
+    /// Default privacy pane opened when launching the drag-to-grant permission guide.
+    public static func defaultGuidePane(for status: PermissionStatus) -> SystemSettingsPrivacyPane {
+        !status.hasScreenRecording ? .screenCapture : .accessibility
+    }
+
+    /// Overlay toast specification shown when `"复制当前会话"` cannot locate any readable messages.
+    /// Always uses `.warning` (orange warning triangle) rather than a green checkmark.
+    public static func noCurrentChatToast(for status: PermissionStatus) -> ToastMessageSpec {
+        let subtitle = status.hasScreenRecording
+            ? "可在微信里多选消息按 ⌘C，或先点开一个微信聊天窗口后重试"
+            : "可在微信里多选消息按 ⌘C，或点贴窗条左侧橙色图标打开权限引导"
+        return ToastMessageSpec(
+            title: "未获取到当前会话记录",
+            subtitle: subtitle,
+            style: .warning,
+            durationSeconds: 2.8
+        )
+    }
+
     public static func warningTooltip(for status: PermissionStatus) -> String {
         switch (status.hasScreenRecording, status.hasAccessibility) {
         case (false, false):
-            return "未开启「屏幕录制」权限（必选）· 点击打开权限菜单、重启生效或定位 App"
+            return "未开启「屏幕录制」权限（必选）· 点击打开权限引导（拖入图标即可授权）"
         case (false, true):
-            return "未开启「屏幕录制」权限（辅助功能已开启）· 点击授权、重启生效或定位 App"
+            return "未开启「屏幕录制」权限（辅助功能已开启）· 点击打开权限引导（拖入图标即可授权）"
         case (true, false):
             return "「屏幕录制」已开启；如需自动上滚抓齐，可在「···」菜单开启「辅助功能」"
         case (true, true):
@@ -123,7 +183,13 @@ public enum DockPermissionPolicy {
     /// Permission entries appended inside the dock's `···` ("更多") menu whenever either permission is missing.
     public static func moreMenuPermissionItems(for status: PermissionStatus) -> [PermissionMenuItem] {
         guard status.isMissingAnyPermission else { return [] }
-        var items: [PermissionMenuItem] = []
+        var items: [PermissionMenuItem] = [
+            .action(
+                title: "打开权限引导（拖入图标授权）…",
+                symbol: "hand.draw",
+                action: .openPermissionGuide
+            ),
+        ]
         if !status.hasScreenRecording {
             items.append(.action(
                 title: "开启「屏幕录制」权限（必选 · 抓当前屏）",
@@ -234,5 +300,122 @@ public struct AppRelaunchPlan: Equatable, Sendable {
             arguments: ["-c", relaunchScript, scriptArgv0, path],
             bundleURL: standardized
         )
+    }
+}
+
+/// Validates whether a bundle URL refers to an existing local `.app` bundle safe for Finder-grade
+/// drag-and-drop into macOS System Settings Privacy tables.
+public enum DraggableAppBundleValidator: Sendable {
+    /// Syntactic check: local file URL ending in `.app` with a valid non-dot stem and no NUL bytes.
+    public static func isValidAppBundleURL(_ url: URL) -> Bool {
+        AppRelaunchPlan.make(bundleURL: url) != nil
+    }
+
+    /// Full check: valid `.app` bundle URL that currently exists as a directory on disk.
+    public static func validatedBundleURL(
+        _ url: URL,
+        fileManager: FileManager = .default
+    ) -> URL? {
+        guard let plan = AppRelaunchPlan.make(bundleURL: url) else {
+            return nil
+        }
+        var isDir: ObjCBool = false
+        guard fileManager.fileExists(atPath: plan.bundleURL.path, isDirectory: &isDir),
+              isDir.boolValue else {
+            return nil
+        }
+        return plan.bundleURL
+    }
+}
+
+/// Direction the visual drag-arrow trail points inside `PermissionGuidePanel`, always aiming toward System Settings.
+public enum PermissionGuideArrowDirection: Equatable, Sendable {
+    /// Guide panel sits to the RIGHT of System Settings, so arrows point LEFT toward System Settings.
+    case left
+    /// Guide panel sits to the LEFT of System Settings, so arrows point RIGHT toward System Settings.
+    case right
+}
+
+/// Computed AppKit screen placement and directional arrow cue for `PermissionGuidePanel`.
+public struct PermissionGuidePlacement: Equatable, Sendable {
+    public let frame: CGRect
+    public let arrowDirection: PermissionGuideArrowDirection
+
+    public init(frame: CGRect, arrowDirection: PermissionGuideArrowDirection) {
+        self.frame = frame
+        self.arrowDirection = arrowDirection
+    }
+}
+
+/// Pure, `Sendable` AppKit-coordinate layout helper for docking `PermissionGuidePanel` neatly
+/// side-by-side with macOS System Settings without obscuring the Privacy table.
+public enum PermissionGuideLayout: Sendable {
+    public static let defaultGap: CGFloat = 12
+    public static let screenEdgePadding: CGFloat = 16
+    public static let minPanelWidth: CGFloat = 280
+    public static let minPanelHeight: CGFloat = 220
+
+    public static func frame(
+        systemSettingsAppKitFrame settingsFrame: CGRect?,
+        panelSize: CGSize,
+        visibleScreenFrame visible: CGRect,
+        gap: CGFloat = defaultGap,
+        edgePadding: CGFloat = screenEdgePadding
+    ) -> PermissionGuidePlacement {
+        let width = ceil(max(panelSize.width.isFinite ? panelSize.width : 340, minPanelWidth))
+        let height = ceil(max(panelSize.height.isFinite ? panelSize.height : 460, minPanelHeight))
+
+        let minX = visible.minX + edgePadding
+        let maxX = max(minX, visible.maxX - width - edgePadding)
+        let minY = visible.minY + edgePadding
+        let maxY = max(minY, visible.maxY - height - edgePadding)
+
+        guard let settings = settingsFrame,
+              settings.width.isFinite, settings.height.isFinite,
+              settings.width > 0, settings.height > 0 else {
+            // System Settings isn't open yet: park cleanly on the right edge, leaving center open.
+            let fallbackX = maxX
+            let fallbackY = min(max(visible.minY + (visible.height - height) * 0.62, minY), maxY)
+            return PermissionGuidePlacement(
+                frame: CGRect(x: fallbackX.rounded(), y: fallbackY.rounded(), width: width, height: height),
+                arrowDirection: .left
+            )
+        }
+
+        // Top-align neatly with System Settings, clamped inside the visible display.
+        let desiredY = min(max(settings.maxY - height, minY), maxY)
+
+        // 1. Prefer docking to the RIGHT of System Settings (arrows point LEFT toward System Settings).
+        let rightCandidateX = settings.maxX + gap
+        if rightCandidateX >= minX && rightCandidateX + width <= visible.maxX - edgePadding {
+            return PermissionGuidePlacement(
+                frame: CGRect(x: rightCandidateX.rounded(), y: desiredY.rounded(), width: width, height: height),
+                arrowDirection: .left
+            )
+        }
+
+        // 2. Otherwise flip cleanly to the LEFT of System Settings (arrows point RIGHT toward System Settings).
+        let leftCandidateX = settings.minX - gap - width
+        if leftCandidateX >= minX && leftCandidateX + width <= visible.maxX - edgePadding {
+            return PermissionGuidePlacement(
+                frame: CGRect(x: leftCandidateX.rounded(), y: desiredY.rounded(), width: width, height: height),
+                arrowDirection: .right
+            )
+        }
+
+        // 3. Tight screen fallback: anchor to the side with larger clearance so System Settings' center stays unobstructed.
+        let rightSpace = visible.maxX - settings.maxX
+        let leftSpace = settings.minX - visible.minX
+        if leftSpace > rightSpace {
+            return PermissionGuidePlacement(
+                frame: CGRect(x: minX.rounded(), y: desiredY.rounded(), width: width, height: height),
+                arrowDirection: .right
+            )
+        } else {
+            return PermissionGuidePlacement(
+                frame: CGRect(x: maxX.rounded(), y: desiredY.rounded(), width: width, height: height),
+                arrowDirection: .left
+            )
+        }
     }
 }

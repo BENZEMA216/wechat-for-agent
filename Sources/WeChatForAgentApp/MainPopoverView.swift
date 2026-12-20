@@ -424,7 +424,7 @@ struct MainPopoverView: View {
                         }
                         Spacer(minLength: 0)
                     }
-                    Text("已开启开关仍提示请点「重启生效」；覆盖升级若无效请先点「-」删旧再拖入")
+                    Text("点击上方按钮将打开拖入引导与系统设置；勾选开关后点「重启生效」")
                         .font(.system(size: 9.5))
                         .foregroundStyle(.tertiary)
                         .fixedSize(horizontal: false, vertical: true)

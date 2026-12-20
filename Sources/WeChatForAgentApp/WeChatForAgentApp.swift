@@ -13,6 +13,7 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
     private var quickPickerPanel: QuickPickerPanel?
     private let quickPickerModel = QuickPickerModel()
     private var toastPanel: ToastOverlayPanel?
+    private var permissionGuideController: PermissionGuideController?
     private var batchBarPanel: ShareBatchBarPanel?
     private var scenePickerPanel: ScenePickerPanel?
     private let scenePickerModel = ScenePickerModel()
@@ -63,6 +64,7 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         dockController.stop()
+        permissionGuideController?.close()
         hotKeyManager?.unregister()
         quickPickerPanel?.removeKeyMonitor()
         scenePickerPanel?.removeKeyMonitor()
@@ -126,6 +128,9 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
         }
         appState.onOpenSettingsWindow = { [weak self] in
             self?.openSettingsWindow()
+        }
+        appState.onOpenPermissionGuide = { [weak self] pane in
+            self?.openPermissionGuide(for: pane)
         }
         appState.onResetDockOffset = { [weak self] in
             self?.dockController.resetOffset()
@@ -246,6 +251,9 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
         vm.onGrabCurrentChatAsFileRef = { [weak self] in self?.appState.grabCurrentChatAndCopy(asFileRef: true, ignoreBasket: true) }
         vm.onSelectScope = { [weak self] scope in
             self?.appState.setQuickCopyScope(scope)
+        }
+        vm.onOpenPermissionGuide = { [weak self] pane in
+            self?.appState.openPermissionGuide(for: pane)
         }
         vm.onRequestScreenRecordingPermission = { [weak self] in
             self?.appState.openScreenRecordingSettings()
@@ -501,6 +509,35 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
 
     private func hideToastOverlay() {
         toastPanel?.orderOut(nil)
+    }
+
+    // MARK: - Floating Drag-to-Grant Permission Guide
+
+    private func openPermissionGuide(for pane: SystemSettingsPrivacyPane) {
+        let controller: PermissionGuideController
+        if let existing = permissionGuideController {
+            controller = existing
+        } else {
+            let created = PermissionGuideController()
+            created.onSelectPane = { [weak self] nextPane in
+                self?.appState.openSystemSettingsPane(nextPane)
+            }
+            created.onOpenSystemSettings = { [weak self] targetPane in
+                self?.appState.openSystemSettingsPane(targetPane)
+            }
+            created.onRevealInFinder = { [weak self] in
+                self?.appState.revealAppInFinder()
+            }
+            created.onRelaunchApp = { [weak self] in
+                self?.appState.relaunchApp()
+            }
+            created.onPollPermissions = { [weak self] in
+                self?.appState.refreshPermissions() ?? PermissionStatus(hasScreenRecording: false, hasAccessibility: false)
+            }
+            permissionGuideController = created
+            controller = created
+        }
+        controller.present(pane: pane, status: appState.refreshPermissions())
     }
 
     // MARK: - Optional Preview & Settings Windows

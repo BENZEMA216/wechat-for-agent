@@ -41,6 +41,8 @@ final class WeChatCompanionDockViewModel: ObservableObject {
     var onGrabCurrentChatAsFileRef: (() -> Void)?
     /// Switches the copy scope directly from the floating pill.
     var onSelectScope: ((CopyMessageScope) -> Void)?
+    /// Opens the floating drag-to-grant `PermissionGuidePanel` side-by-side with System Settings.
+    var onOpenPermissionGuide: ((SystemSettingsPrivacyPane) -> Void)?
     /// Opens macOS Screen Recording permission prompt & System Settings.
     var onRequestScreenRecordingPermission: (() -> Void)?
     /// Opens macOS Accessibility permission prompt & System Settings.
@@ -950,14 +952,13 @@ struct WeChatCompanionDockView: View {
     }
 
     private func handlePermissionWarningClick() {
-        let entries = mapPermissionMenuItems(
-            DockPermissionPolicy.warningMenuItems(for: permissionStatus)
-        )
-        DockMenu.popUp(entries)
+        model.onOpenPermissionGuide?(.screenCapture)
     }
 
     private func executePermissionAction(_ action: PermissionMenuAction) {
         switch action {
+        case .openPermissionGuide:
+            model.onOpenPermissionGuide?(DockPermissionPolicy.defaultGuidePane(for: permissionStatus))
         case .openScreenRecordingSettings:
             model.onRequestScreenRecordingPermission?()
         case .openAccessibilitySettings:
@@ -1008,7 +1009,7 @@ struct WeChatCompanionDockView: View {
         }
         parts.append("复制当前会话（\(model.selectedScope.displayLabel)）到剪贴板，不切换窗口 · ⌥⇧C")
         if !model.hasScreenRecordingPermission {
-            parts.append("点击左侧橙色告警图标可开启「屏幕录制」权限")
+            parts.append("点击左侧橙色图标可打开拖入权限引导")
         }
         return parts.joined(separator: " ")
     }

@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import WeChatCaptureEngine
 
 /// Lightweight non-activating confirmation toast pill that appears for ~1.6s after an instant copy
 /// without ever stealing focus from WeChat, Codex, or any active editor.
@@ -65,7 +66,7 @@ struct ToastOverlayView: View {
     var body: some View {
         VStack(spacing: 0) {
             if let flash = state.overlayToast {
-                ToastPill(title: flash.title, subtitle: flash.subtitle, isError: flash.isError)
+                ToastPill(title: flash.title, subtitle: flash.subtitle, style: flash.style)
                     .padding(.top, 6)
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }
@@ -82,19 +83,32 @@ struct ToastOverlayView: View {
 
 /// The visible pill (fixed 440pt wide, height grows with content). Title and subtitle each wrap to at
 /// most two lines with middle truncation so chat titles and `@path` refs stay readable.
-private struct ToastPill: View {
+struct ToastPill: View {
     let title: String
     let subtitle: String
-    let isError: Bool
+    let style: ToastOverlayStyle
 
-    private var tint: Color { isError ? .red : .green }
+    private var tint: Color {
+        switch style {
+        case .success: return .green
+        case .warning: return .orange
+        case .error: return .red
+        }
+    }
+
+    private var symbolForeground: Color {
+        switch style {
+        case .warning: return Color.black.opacity(0.85)
+        case .success, .error: return .white
+        }
+    }
 
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
-            Image(systemName: isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+            Image(systemName: style.symbolName)
                 .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(tint)
-                .symbolRenderingMode(.hierarchical)
+                .symbolRenderingMode(.palette)
+                .foregroundStyle(symbolForeground, tint)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
@@ -120,13 +134,14 @@ private struct ToastPill: View {
         .frame(width: 440)
         .frame(minHeight: 44)
         .background(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .fill(.ultraThinMaterial)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .strokeBorder(tint.opacity(0.40), lineWidth: 0.8)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(tint.opacity(0.42), lineWidth: 0.9)
         )
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .shadow(color: .black.opacity(0.18), radius: 10, x: 0, y: 4)
         .fixedSize(horizontal: false, vertical: true)
         .accessibilityElement(children: .combine)

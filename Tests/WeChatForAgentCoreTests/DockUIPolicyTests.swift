@@ -297,6 +297,11 @@ final class DockUIPolicyTests: XCTestCase {
             .action(title: "复制当前会话（今日）", symbol: "doc.on.doc", action: .grabCurrentChat)
         )
         XCTAssertTrue(missingItems.contains(.action(
+            title: "打开权限引导（拖入图标授权）…",
+            symbol: "hand.draw",
+            action: .permission(.openPermissionGuide)
+        )))
+        XCTAssertTrue(missingItems.contains(.action(
             title: "开启「屏幕录制」权限（必选 · 抓当前屏）",
             symbol: "lock.shield",
             action: .permission(.openScreenRecordingSettings)

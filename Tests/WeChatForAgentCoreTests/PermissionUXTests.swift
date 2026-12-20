@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import XCTest
 @testable import WeChatCaptureEngine
@@ -33,10 +34,17 @@ final class PermissionUXTests: XCTestCase {
         let both = DockPermissionPolicy.warningTooltip(for: PermissionStatus(hasScreenRecording: true, hasAccessibility: true))
 
         XCTAssertTrue(none.contains("屏幕录制"))
+        XCTAssertTrue(none.contains("权限引导"))
         XCTAssertTrue(axOnly.contains("辅助功能已开启"))
+        XCTAssertTrue(axOnly.contains("权限引导"))
         XCTAssertTrue(screenOnly.contains("「屏幕录制」已开启"))
         XCTAssertTrue(screenOnly.contains("辅助功能"))
         XCTAssertTrue(both.contains("均已开启"))
+
+        XCTAssertEqual(DockPermissionPolicy.defaultGuidePane(for: PermissionStatus(hasScreenRecording: false, hasAccessibility: false)), .screenCapture)
+        XCTAssertEqual(DockPermissionPolicy.defaultGuidePane(for: PermissionStatus(hasScreenRecording: false, hasAccessibility: true)), .screenCapture)
+        XCTAssertEqual(DockPermissionPolicy.defaultGuidePane(for: PermissionStatus(hasScreenRecording: true, hasAccessibility: false)), .accessibility)
+        XCTAssertEqual(DockPermissionPolicy.defaultGuidePane(for: PermissionStatus(hasScreenRecording: true, hasAccessibility: true)), .accessibility)
     }
 
     // MARK: - 2. Warning Triangle Menu Builder (All 4 States)
@@ -92,6 +100,11 @@ final class PermissionUXTests: XCTestCase {
     // MARK: - 3. Dock `···` ("更多") Menu Permission Items (All 4 States)
 
     func testMoreMenuPermissionItemsAcrossAllFourStates() {
+        let guideAction: PermissionMenuItem = .action(
+            title: "打开权限引导（拖入图标授权）…",
+            symbol: "hand.draw",
+            action: .openPermissionGuide
+        )
         let screenAction: PermissionMenuItem = .action(
             title: "开启「屏幕录制」权限（必选 · 抓当前屏）",
             symbol: "lock.shield",
@@ -115,15 +128,15 @@ final class PermissionUXTests: XCTestCase {
 
         XCTAssertEqual(
             DockPermissionPolicy.moreMenuPermissionItems(for: PermissionStatus(hasScreenRecording: false, hasAccessibility: false)),
-            [screenAction, axAction, relaunchItem, revealItem]
+            [guideAction, screenAction, axAction, relaunchItem, revealItem]
         )
         XCTAssertEqual(
             DockPermissionPolicy.moreMenuPermissionItems(for: PermissionStatus(hasScreenRecording: false, hasAccessibility: true)),
-            [screenAction, relaunchItem, revealItem]
+            [guideAction, screenAction, relaunchItem, revealItem]
         )
         XCTAssertEqual(
             DockPermissionPolicy.moreMenuPermissionItems(for: PermissionStatus(hasScreenRecording: true, hasAccessibility: false)),
-            [axAction, relaunchItem, revealItem]
+            [guideAction, axAction, relaunchItem, revealItem]
         )
         XCTAssertEqual(
             DockPermissionPolicy.moreMenuPermissionItems(for: PermissionStatus(hasScreenRecording: true, hasAccessibility: true)),
@@ -246,5 +259,202 @@ final class PermissionUXTests: XCTestCase {
         let output = String(data: data, encoding: .utf8)
         XCTAssertEqual(output, plan.arguments[3])
         XCTAssertFalse(FileManager.default.fileExists(atPath: marker), "Shell metacharacters in bundle path must never execute")
+    }
+
+    // MARK: - 6. PermissionGuideLayout Side-by-Side Docking Geometry
+
+    func testPermissionGuideLayoutDocksRightOfSystemSettingsWhenSpacePermits() {
+        let visible = CGRect(x: 0, y: 40, width: 1728, height: 1040)
+        let settings = CGRect(x: 320, y: 220, width: 715, height: 660)
+        let panelSize = CGSize(width: 340, height: 470)
+
+        let placement = PermissionGuideLayout.frame(
+            systemSettingsAppKitFrame: settings,
+            panelSize: panelSize,
+            visibleScreenFrame: visible
+        )
+
+        XCTAssertEqual(placement.arrowDirection, .left)
+        XCTAssertEqual(placement.frame.minX, settings.maxX + PermissionGuideLayout.defaultGap)
+        XCTAssertEqual(placement.frame.maxY, settings.maxY)
+        XCTAssertEqual(placement.frame.size, panelSize)
+        XCTAssertFalse(placement.frame.intersects(settings), "Side-by-side guide must not overlap System Settings")
+        XCTAssertTrue(visible.contains(placement.frame))
+    }
+
+    func testPermissionGuideLayoutFlipsLeftWhenSystemSettingsIsNearRightEdge() {
+        let visible = CGRect(x: 0, y: 40, width: 1440, height: 835)
+        // System Settings sits near the right edge (maxX = 1400 -> only 40pt right room, plenty of room on left).
+        let settings = CGRect(x: 685, y: 180, width: 715, height: 640)
+        let panelSize = CGSize(width: 340, height: 460)
+
+        let placement = PermissionGuideLayout.frame(
+            systemSettingsAppKitFrame: settings,
+            panelSize: panelSize,
+            visibleScreenFrame: visible
+        )
+
+        XCTAssertEqual(placement.arrowDirection, .right)
+        XCTAssertEqual(placement.frame.maxX, settings.minX - PermissionGuideLayout.defaultGap)
+        XCTAssertEqual(placement.frame.maxY, settings.maxY)
+        XCTAssertFalse(placement.frame.intersects(settings), "Left-docked guide must not overlap System Settings")
+        XCTAssertTrue(visible.contains(placement.frame))
+    }
+
+    func testPermissionGuideLayoutFallbackWhenSystemSettingsNotOpenAndOnTightDisplay() {
+        let visible = CGRect(x: 0, y: 36, width: 1440, height: 840)
+        let panelSize = CGSize(width: 340, height: 460)
+
+        // When System Settings is not open yet, park gracefully on the right side inside visible screen bounds.
+        let noSettings = PermissionGuideLayout.frame(
+            systemSettingsAppKitFrame: nil,
+            panelSize: panelSize,
+            visibleScreenFrame: visible
+        )
+        XCTAssertEqual(noSettings.arrowDirection, .left)
+        XCTAssertEqual(noSettings.frame.maxX, visible.maxX - PermissionGuideLayout.screenEdgePadding)
+        XCTAssertTrue(visible.contains(noSettings.frame))
+
+        // Very wide System Settings window where neither side has full 340+12+16pt room:
+        // clamps inside visible screen without covering System Settings' center.
+        let wideRightBiased = CGRect(x: 280, y: 100, width: 1130, height: 700) // left=280 > right=30
+        let tightLeftFallback = PermissionGuideLayout.frame(
+            systemSettingsAppKitFrame: wideRightBiased,
+            panelSize: panelSize,
+            visibleScreenFrame: visible
+        )
+        XCTAssertEqual(tightLeftFallback.arrowDirection, .right)
+        XCTAssertEqual(tightLeftFallback.frame.minX, visible.minX + PermissionGuideLayout.screenEdgePadding)
+        XCTAssertTrue(visible.contains(tightLeftFallback.frame))
+        XCTAssertFalse(
+            tightLeftFallback.frame.contains(CGPoint(x: wideRightBiased.midX, y: wideRightBiased.midY)),
+            "Fallback placement must never cover the center of System Settings"
+        )
+
+        let wideCentered = CGRect(x: 120, y: 100, width: 1200, height: 700) // left=120 == right=120
+        let tightRightFallback = PermissionGuideLayout.frame(
+            systemSettingsAppKitFrame: wideCentered,
+            panelSize: panelSize,
+            visibleScreenFrame: visible
+        )
+        XCTAssertEqual(tightRightFallback.arrowDirection, .left)
+        XCTAssertEqual(tightRightFallback.frame.maxX, visible.maxX - PermissionGuideLayout.screenEdgePadding)
+        XCTAssertTrue(visible.contains(tightRightFallback.frame))
+        XCTAssertFalse(
+            tightRightFallback.frame.contains(CGPoint(x: wideCentered.midX, y: wideCentered.midY)),
+            "Fallback placement must never cover the center of System Settings"
+        )
+    }
+
+    func testPermissionGuideLayoutSupportsSecondaryMultiMonitorCoordinates() {
+        let panelSize = CGSize(width: 340, height: 470)
+
+        // Secondary display positioned to the LEFT of the primary display (negative X origin).
+        let leftMonitor = CGRect(x: -1920, y: 0, width: 1920, height: 1055)
+        let settingsOnLeftMonitor = CGRect(x: -1600, y: 240, width: 715, height: 640)
+        let rightDockedOnLeftMon = PermissionGuideLayout.frame(
+            systemSettingsAppKitFrame: settingsOnLeftMonitor,
+            panelSize: panelSize,
+            visibleScreenFrame: leftMonitor
+        )
+        XCTAssertEqual(rightDockedOnLeftMon.arrowDirection, .left)
+        XCTAssertEqual(rightDockedOnLeftMon.frame.minX, settingsOnLeftMonitor.maxX + PermissionGuideLayout.defaultGap)
+        XCTAssertTrue(leftMonitor.contains(rightDockedOnLeftMon.frame))
+
+        // Near right edge of the left secondary monitor -> flips left onto the same monitor (never spills into x >= 0).
+        let settingsNearRightOfLeftMon = CGRect(x: -760, y: 240, width: 715, height: 640)
+        let leftDockedOnLeftMon = PermissionGuideLayout.frame(
+            systemSettingsAppKitFrame: settingsNearRightOfLeftMon,
+            panelSize: panelSize,
+            visibleScreenFrame: leftMonitor
+        )
+        XCTAssertEqual(leftDockedOnLeftMon.arrowDirection, .right)
+        XCTAssertEqual(leftDockedOnLeftMon.frame.maxX, settingsNearRightOfLeftMon.minX - PermissionGuideLayout.defaultGap)
+        XCTAssertTrue(leftMonitor.contains(leftDockedOnLeftMon.frame))
+
+        // Secondary display positioned to the RIGHT of the primary display (positive offset X & Y).
+        let rightMonitor = CGRect(x: 1728, y: 80, width: 2560, height: 1360)
+        let settingsOnRightMonitor = CGRect(x: 2400, y: 420, width: 720, height: 680)
+        let dockedOnRightMon = PermissionGuideLayout.frame(
+            systemSettingsAppKitFrame: settingsOnRightMonitor,
+            panelSize: panelSize,
+            visibleScreenFrame: rightMonitor
+        )
+        XCTAssertEqual(dockedOnRightMon.arrowDirection, .left)
+        XCTAssertEqual(dockedOnRightMon.frame.minX, settingsOnRightMonitor.maxX + PermissionGuideLayout.defaultGap)
+        XCTAssertEqual(dockedOnRightMon.frame.maxY, settingsOnRightMonitor.maxY)
+        XCTAssertTrue(rightMonitor.contains(dockedOnRightMon.frame))
+    }
+
+    // MARK: - 7. DraggableAppBundleValidator
+
+    func testDraggableAppBundleValidatorAcceptsExistingAppBundlesAndRejectsInvalidPaths() throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("wfa-drag-bundle-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let validBundle = tmpDir.appendingPathComponent("WeChat for Agent.app", isDirectory: true)
+        try fm.createDirectory(at: validBundle, withIntermediateDirectories: true)
+
+        let uppercaseBundle = tmpDir.appendingPathComponent("HelperTool.APP", isDirectory: true)
+        try fm.createDirectory(at: uppercaseBundle, withIntermediateDirectories: true)
+
+        // Plain file masquerading with `.app` suffix (not a directory bundle) must be rejected.
+        let fakeFileBundle = tmpDir.appendingPathComponent("FakeFile.app", isDirectory: false)
+        try Data("not a bundle".utf8).write(to: fakeFileBundle)
+
+        let plainBinary = tmpDir.appendingPathComponent("WeChatForAgent", isDirectory: false)
+        try Data("bin".utf8).write(to: plainBinary)
+
+        let missingBundle = tmpDir.appendingPathComponent("DoesNotExist.app", isDirectory: true)
+
+        // Syntactic validation
+        XCTAssertTrue(DraggableAppBundleValidator.isValidAppBundleURL(validBundle))
+        XCTAssertTrue(DraggableAppBundleValidator.isValidAppBundleURL(uppercaseBundle))
+        XCTAssertFalse(DraggableAppBundleValidator.isValidAppBundleURL(plainBinary))
+        XCTAssertFalse(DraggableAppBundleValidator.isValidAppBundleURL(URL(string: "https://example.com/App.app")!))
+        XCTAssertFalse(DraggableAppBundleValidator.isValidAppBundleURL(URL(fileURLWithPath: "/Applications/.app")))
+        XCTAssertFalse(DraggableAppBundleValidator.isValidAppBundleURL(URL(fileURLWithPath: "/Applications/..app")))
+
+        // Full filesystem-backed validation
+        XCTAssertEqual(
+            DraggableAppBundleValidator.validatedBundleURL(validBundle),
+            validBundle.standardizedFileURL
+        )
+        XCTAssertEqual(
+            DraggableAppBundleValidator.validatedBundleURL(uppercaseBundle),
+            uppercaseBundle.standardizedFileURL
+        )
+        XCTAssertNil(DraggableAppBundleValidator.validatedBundleURL(missingBundle))
+        XCTAssertNil(DraggableAppBundleValidator.validatedBundleURL(fakeFileBundle))
+        XCTAssertNil(DraggableAppBundleValidator.validatedBundleURL(plainBinary))
+        XCTAssertNil(DraggableAppBundleValidator.validatedBundleURL(URL(string: "https://example.com/App.app")!))
+    }
+
+    // MARK: - 8. ToastOverlayStyle & No-Current-Chat Warning Toast
+
+    func testToastOverlayStyleAndNoCurrentChatWarningToast() {
+        XCTAssertEqual(ToastOverlayStyle.success.symbolName, "checkmark.circle.fill")
+        XCTAssertEqual(ToastOverlayStyle.warning.symbolName, "exclamationmark.triangle.fill")
+        XCTAssertEqual(ToastOverlayStyle.error.symbolName, "exclamationmark.circle.fill")
+
+        XCTAssertEqual(ToastOverlayStyle.from(isError: false), .success)
+        XCTAssertEqual(ToastOverlayStyle.from(isError: true), .error)
+
+        let missingScreen = DockPermissionPolicy.noCurrentChatToast(
+            for: PermissionStatus(hasScreenRecording: false, hasAccessibility: false)
+        )
+        XCTAssertEqual(missingScreen.title, "未获取到当前会话记录")
+        XCTAssertEqual(missingScreen.style, .warning, "Must show an orange warning icon, NEVER a green checkmark")
+        XCTAssertEqual(missingScreen.style.symbolName, "exclamationmark.triangle.fill")
+        XCTAssertTrue(missingScreen.subtitle.contains("权限引导"))
+
+        let withScreen = DockPermissionPolicy.noCurrentChatToast(
+            for: PermissionStatus(hasScreenRecording: true, hasAccessibility: false)
+        )
+        XCTAssertEqual(withScreen.title, "未获取到当前会话记录")
+        XCTAssertEqual(withScreen.style, .warning, "Must show an orange warning icon, NEVER a green checkmark")
+        XCTAssertTrue(withScreen.subtitle.contains("微信聊天窗口"))
     }
 }

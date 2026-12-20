@@ -2,13 +2,13 @@
 
 > **用微信原生转发或贴窗胶囊，把微信聊天记录一键交给 Codex / Claude Code，之后在 Agent 里毫秒级查询这些记录。** 100% 本地原生 macOS 应用，只读，不破解微信，不联网，**无需依赖 Raw Memory 即可独立使用**。
 
-v0.5.7：全界面与按钮交互精修（**160/160 自动化测试 + Swift 6 Strict Concurrency 零警告**）：修复主面板高度塌缩与激活焦点（稳定 `392×590`，`⌥⇧C`/`⌥⇧W` 快捷键清晰无重叠、标题单行显示）；主面板权限卡片在已授权录屏时收敛为单行可选胶囊、导入按钮精简为 `导入文件 / ZIP` 零截断、底栏同时识别 Codex 与 Claude Code Skill 并统一 `在访达中显示`；设置页新增顶部可见提示横幅、隐藏不可达的场景模板区并严格隔离本窗口关闭保存监听；导出预览页统一脱敏后落盘路径预览、更新为 Agent 文案并补齐深色模式背景与保存后浮层反馈；贴窗胶囊抓取进度保持纯白高对比度，深色模式胶囊边缘零竖线伪影；速选浮窗缩短占位文案、列表收缩自动钳制选中索引并同步点选格式；手动洗剪贴板补齐密码管理器 / Vault 敏感剪贴板 fail-closed 拦截。
+v0.5.8：全新「拖入系统设置」原生悬浮权限引导助手与告警提示升级（**166/166 自动化测试 + Swift 6 Strict Concurrency 零警告**）：点击微信贴窗条橙色图标、主面板权限胶囊或设置页「打开系统设置」时，在系统设置窗口旁自动贴边弹出非抢焦悬浮引导卡片（`PermissionGuidePanel`），支持原生 Finder 级 `NSDraggingSource`（`NSURL` / `public.file-url` + 64×64 图标）按住直接把 `WeChat for Agent.app` 拖入系统设置列表完成「屏幕录制」与「辅助功能」授权；内置左右方向自适应箭头与多显示器定位、双 Tab 即时切换系统设置页面、0.5s 实时权限轮询与成功庆祝态、覆盖升级 `-` 删旧提示以及一键安全「重启 App 生效」；同时为「未获取到当前会话记录」补齐橙色告警三角样式（替换原绿色对勾）并修复胶囊深色描边伪影。
 
 ---
 
 ## 快速安装（30 秒上手 · macOS 14+ Apple Silicon）
 
-1. **下载安装包**：打开 [**Latest Release (v0.5.7)**](https://github.com/BENZEMA216/wechat-for-agent/releases/latest)，下载 `WeChat-for-Agent-v0.5.7.dmg`。
+1. **下载安装包**：打开 [**Latest Release (v0.5.8)**](https://github.com/BENZEMA216/wechat-for-agent/releases/latest)，下载 `WeChat-for-Agent-v0.5.8.dmg`。
 2. **拖入应用程序**：双击 DMG，把 `WeChat for Agent.app` 拖进 `/Applications`（建议只保留这一份，避免系统共享菜单出现重复项）。
 3. **首次打开（开源免费版未购苹果公证证书）**：在终端执行一行解除下载隔离标记，然后双击打开即可：
    ```bash
