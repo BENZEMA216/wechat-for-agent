@@ -71,7 +71,7 @@ private enum CLIError: Error, LocalizedError {
 }
 
 private enum WeChatContextCLI {
-    static let version = "0.5.6"
+    static let version = "0.5.7"
 
     static func run(arguments: [String]) -> Int32 {
         let args = Array(arguments.dropFirst())

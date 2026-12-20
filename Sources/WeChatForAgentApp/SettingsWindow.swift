@@ -1,9 +1,56 @@
+import AppKit
 import SwiftUI
+import WeChatCaptureEngine
 import WeChatForAgentCore
 import WeChatShareKit
 
+@MainActor
+private final class WeakWindowBox {
+    weak var window: NSWindow?
+}
+
+/// Captures the exact hosting `NSWindow` for `SettingsView` without introducing a retain cycle.
+private struct SettingsWindowAccessor: NSViewRepresentable {
+    let box: WeakWindowBox
+
+    func makeNSView(context: Context) -> WindowObserverNSView {
+        WindowObserverNSView(box: box)
+    }
+
+    func updateNSView(_ nsView: WindowObserverNSView, context: Context) {
+        nsView.box = box
+        nsView.syncWindow()
+    }
+
+    final class WindowObserverNSView: NSView {
+        var box: WeakWindowBox
+
+        init(box: WeakWindowBox) {
+            self.box = box
+            super.init(frame: .zero)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            syncWindow()
+        }
+
+        func syncWindow() {
+            if let window {
+                box.window = window
+            }
+        }
+    }
+}
+
 struct SettingsView: View {
     @ObservedObject var state: AppState
+    @State private var hostWindowBox = WeakWindowBox()
     @State private var watchedText: String = ""
     @State private var excludedText: String = ""
     @State private var selfNamesText: String = ""
@@ -15,23 +62,37 @@ struct SettingsView: View {
     @State private var scenePromptText: String = ""
 
     var body: some View {
-        Form {
-            shareExtensionSection
-            scenePresetSection
-            instantSendSection
-            externalSourcesSection
-            ambientAndPrivacySection
-            agentIntegrationSection
-            archiveSection
-            permissionsSection
-            advancedSection
+        VStack(spacing: 0) {
+            if let message = state.toastMessage {
+                settingsToastBanner(message, isError: state.toastIsError)
+                Divider().opacity(0.45)
+            }
+
+            Form {
+                shareExtensionSection
+                if SettingsSectionVisibility.showScenePresets(for: ShareSlotAction.shippedSlots) {
+                    scenePresetSection
+                }
+                instantSendSection
+                externalSourcesSection
+                ambientAndPrivacySection
+                agentIntegrationSection
+                archiveSection
+                permissionsSection
+                advancedSection
+            }
+            .formStyle(.grouped)
         }
-        .formStyle(.grouped)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .background(SettingsWindowAccessor(box: hostWindowBox))
         .frame(minWidth: 540, idealWidth: 560, minHeight: 520, idealHeight: 640)
         .onAppear {
             syncFieldsFromState()
             state.refreshAllState()
             state.refreshShareSlotStatusesAsync()
+        }
+        .onDisappear {
+            saveAllPendingTextFields()
         }
         .onChange(of: state.settings.watchedTitles) { _, newVal in
             let joined = newVal.joined(separator: ", ")
@@ -48,12 +109,54 @@ struct SettingsView: View {
         .onChange(of: state.settings.rawMemoryEndpoint) { _, newVal in
             if newVal != endpointText { endpointText = newVal }
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { _ in
-            saveWatchedTitles()
-            saveExcludedTitles()
-            saveSelfNames()
-            saveEndpoint()
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { note in
+            guard let expected = hostWindowBox.window,
+                  let closing = note.object as? NSWindow,
+                  closing === expected else {
+                return
+            }
+            saveAllPendingTextFields()
         }
+    }
+
+    private func settingsToastBanner(_ message: String, isError: Bool) -> some View {
+        let tint: Color = isError ? .red : .green
+        return HStack(spacing: 8) {
+            Image(systemName: isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                .foregroundStyle(tint)
+                .font(.system(size: 13))
+            Text(message)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            Button {
+                state.toastMessage = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 20, height: 20)
+            }
+            .buttonStyle(.plain)
+            .help("关闭提示")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                .strokeBorder(tint.opacity(0.28), lineWidth: 0.75)
+        )
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+    }
+
+    private func saveAllPendingTextFields() {
+        saveWatchedTitles()
+        saveExcludedTitles()
+        saveSelfNames()
+        saveEndpoint()
     }
 
     // MARK: - 0. 微信转发菜单入口（Share Extension）
@@ -81,7 +184,7 @@ struct SettingsView: View {
                 VStack(alignment: .trailing, spacing: 6) {
                     Button("重新注册入口") { state.registerShareExtensionsNow() }
                         .disabled(state.isUpdatingShareSlots)
-                    Button("刷新") { state.refreshShareSlotStatusesAsync() }
+                    Button("刷新") { state.refreshShareSlotStatusesAsync(notifyToast: true) }
                         .buttonStyle(.borderless)
                         .font(.system(size: 11))
                 }
@@ -579,7 +682,10 @@ struct SettingsView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button("刷新状态") { state.refreshAllState() }
+                Button("刷新状态") {
+                    state.refreshAllState()
+                    state.showToast("已刷新权限、Skill 与数据源状态")
+                }
             }
         }
     }

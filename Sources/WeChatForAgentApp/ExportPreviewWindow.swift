@@ -29,8 +29,7 @@ struct ExportPreviewView: View {
 
     var body: some View {
         let preview = state.renderPreview(for: editedDraft, redaction: redaction)
-        let slug = TextSanitizer.safeFileSlug(for: editedDraft.title)
-        let targetPathDisplay = "\(state.settings.displayExportPath)/chats/\(slug).md"
+        let targetPathDisplay = "\(state.settings.displayExportPath)/\(preview.targetRelativePath)"
 
         VStack(spacing: 0) {
             // Header & editable title
@@ -40,7 +39,7 @@ struct ExportPreviewView: View {
                         Text("RAW CONTEXT · 导出确认")
                             .font(.system(size: 10, weight: .bold, design: .monospaced))
                             .foregroundStyle(.secondary)
-                        Text("核对并一键交给 Codex")
+                        Text("核对并一键交给 Agent")
                             .font(.system(size: 16, weight: .semibold))
                     }
                     Spacer()
@@ -134,7 +133,7 @@ struct ExportPreviewView: View {
                     }
                 }
 
-                Button("复制 Codex 提示词") {
+                Button("复制 Agent 提示词") {
                     state.commitExport(draft: editedDraft, redaction: redaction, mergeExisting: mergeExisting, copyMode: .codexPrompt) {
                         onClose()
                     }
@@ -162,5 +161,6 @@ struct ExportPreviewView: View {
             .padding(.vertical, 12)
         }
         .frame(width: 640, height: 520)
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 }

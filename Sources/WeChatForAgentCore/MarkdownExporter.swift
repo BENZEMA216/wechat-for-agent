@@ -219,9 +219,7 @@ public final class MarkdownExporter {
         let chatsDir = rootDir.appendingPathComponent("chats", isDirectory: true)
         try fm.createDirectory(at: chatsDir, withIntermediateDirectories: true)
 
-        let effectiveTitleForPath = redaction.enabled
-            ? redactor.redactText(draft.title, options: redaction).0
-            : draft.title
+        let effectiveTitleForPath = effectiveTitleForFilename(draftTitle: draft.title, redaction: redaction)
         let (fileURL, relativePath) = resolveTargetFile(forTitle: effectiveTitleForPath, in: chatsDir)
 
         var processedDraft: ChatSessionDraft
@@ -383,6 +381,21 @@ public final class MarkdownExporter {
             mergedWithExisting: mergedWithExisting,
             redactionStats: totalRedactionStats
         )
+    }
+
+    /// Returns the effective title used to derive archive filenames (applying title redaction when enabled),
+    /// matching `export(draft:to:redaction:mergeExisting:)`.
+    public func effectiveTitleForFilename(draftTitle: String, redaction: RedactionOptions) -> String {
+        redaction.enabled
+            ? redactor.redactText(draftTitle, options: redaction).0
+            : draftTitle
+    }
+
+    /// Computes the preview relative target path (`chats/<slug>.md`) consistently with `export(...)`.
+    public func previewTargetRelativePath(forTitle title: String, redaction: RedactionOptions) -> String {
+        let effectiveTitle = effectiveTitleForFilename(draftTitle: title, redaction: redaction)
+        let slug = TextSanitizer.safeFileSlug(for: effectiveTitle)
+        return "chats/\(slug).md"
     }
 
     public func renderPreviewMarkdown(

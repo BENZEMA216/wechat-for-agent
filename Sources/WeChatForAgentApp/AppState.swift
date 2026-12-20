@@ -208,13 +208,7 @@ final class AppState: ObservableObject {
 
     func refreshClipboardDetection() {
         let pb = NSPasteboard.general
-        var allTypes = pb.types?.map(\.rawValue) ?? []
-        if let items = pb.pasteboardItems {
-            for item in items {
-                allTypes.append(contentsOf: item.types.map(\.rawValue))
-            }
-        }
-        guard !WeChatClipboardWatcher.containsSensitiveType(allTypes) else {
+        guard !WeChatClipboardWatcher.containsSensitiveContent(in: pb) else {
             clipboardHasWeChatThread = false
             clipboardPreviewSnippet = ""
             return
@@ -899,10 +893,21 @@ final class AppState: ObservableObject {
     // MARK: - Secondary Zero-Permission Import (Clipboard Clean / File Drop)
 
     func cleanClipboardInstant() {
-        guard let text = NSPasteboard.general.string(forType: .string),
-              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            showToast("剪贴板里没有文本内容", isError: true)
+        let text: String
+        switch WeChatClipboardWatcher.readSafePlainText(from: .general) {
+        case .sensitiveBlocked:
+            let title = "已跳过受保护的敏感剪贴板内容"
+            let subtitle = "检测到密码管理器或 Vault 隐藏标记，已按隐私策略拒绝读取"
+            showToast(title, isError: true)
+            showOverlayFlash(title: title, subtitle: subtitle, isError: true, durationSeconds: 2.8)
             return
+        case .empty:
+            let title = "剪贴板里没有文本内容"
+            showToast(title, isError: true)
+            showOverlayFlash(title: title, subtitle: "请先在微信中复制聊天内容再重试", isError: true, durationSeconds: 2.4)
+            return
+        case let .text(raw):
+            text = raw
         }
         do {
             let draft = try parser.parsePastedText(text, selfNames: settings.selfNames, source: .clipboardPaste)
@@ -910,6 +915,12 @@ final class AppState: ObservableObject {
             exportAndCopyDraftAsync(draft)
         } catch {
             showToast("剪贴板内容不像微信聊天记录：\(error.localizedDescription)", isError: true)
+            showOverlayFlash(
+                title: "剪贴板内容不像微信聊天记录",
+                subtitle: error.localizedDescription,
+                isError: true,
+                durationSeconds: 2.8
+            )
         }
     }
 
@@ -965,6 +976,12 @@ final class AppState: ObservableObject {
                 )
             } catch {
                 self.showToast("导入失败：\(error.localizedDescription)", isError: true)
+                self.showOverlayFlash(
+                    title: "导入微信记录失败",
+                    subtitle: error.localizedDescription,
+                    isError: true,
+                    durationSeconds: 3.0
+                )
             }
         }
     }
@@ -1019,6 +1036,12 @@ final class AppState: ObservableObject {
                 self.refreshExportedChatsAsync()
             } catch {
                 self.showToast("导出失败：\(error.localizedDescription)", isError: true)
+                self.showOverlayFlash(
+                    title: "导出失败",
+                    subtitle: error.localizedDescription,
+                    isError: true,
+                    durationSeconds: 2.8
+                )
             }
         }
     }
@@ -1036,8 +1059,13 @@ final class AppState: ObservableObject {
         onOpenReviewWindow?()
     }
 
-    func renderPreview(for draft: ChatSessionDraft, redaction: RedactionOptions) -> (markdown: String, stats: RedactionStats) {
-        exporter.renderPreviewMarkdown(draft: draft, redaction: redaction)
+    func renderPreview(
+        for draft: ChatSessionDraft,
+        redaction: RedactionOptions
+    ) -> (markdown: String, stats: RedactionStats, targetRelativePath: String) {
+        let rendered = exporter.renderPreviewMarkdown(draft: draft, redaction: redaction)
+        let targetRelativePath = exporter.previewTargetRelativePath(forTitle: draft.title, redaction: redaction)
+        return (rendered.markdown, rendered.stats, targetRelativePath)
     }
 
     func commitExport(
@@ -1063,28 +1091,40 @@ final class AppState: ObservableObject {
                     pushRawMemory: pushRaw,
                     rawMemoryEndpoint: endpoint
                 )
+                let flashTitle: String
+                let flashSubtitle: String
                 switch copyMode {
                 case .compactText:
                     let (compact, _) = self.exporter.renderCompactClipboardText(draft: draft, redaction: redaction)
                     self.copyToPasteboard(compact)
+                    flashTitle = "已保存并复制「\(result.summary.title)」· \(result.summary.messageCount) 条"
+                    flashSubtitle = "已写入剪贴板，切去 Agent 直接 ⌘V"
                     self.showToast("已复制 \(result.summary.messageCount) 条正文 — 直接 ⌘V 粘贴")
                 case .codexReference:
                     let ref = CodexDeliveryHelper.codexReference(for: result.summary.fileURL)
                     self.copyToPasteboard(ref)
-                    self.showToast("已保存并复制 \(ref) 给 Codex")
+                    flashTitle = "已保存并复制 @路径「\(result.summary.title)」"
+                    flashSubtitle = "\(ref) — 直接 ⌘V 粘贴给 Agent"
+                    self.showToast("已保存并复制 \(ref) 给 Agent")
                 case .codexPrompt:
                     self.copyToPasteboard(self.exporter.codexPromptSnippet(for: result.summary))
-                    self.showToast("已复制带引导词的 Codex 提示词")
+                    flashTitle = "已保存并复制 Agent 提示词"
+                    flashSubtitle = "「\(result.summary.title)」· 直接 ⌘V 粘贴给 Agent"
+                    self.showToast("已复制带引导词的 Agent 提示词")
                 case .fullMarkdown:
                     self.copyToPasteboard(result.markdown)
+                    flashTitle = "已保存并复制完整 Markdown"
+                    flashSubtitle = "「\(result.summary.title)」· \(result.summary.messageCount) 条，直接 ⌘V"
                     self.showToast("已保存并复制完整 Markdown")
                 }
                 self.playSuccessSoundIfEnabled()
                 self.pendingDraft = nil
                 self.refreshExportedChatsAsync()
                 onComplete()
+                self.showOverlayFlash(title: flashTitle, subtitle: flashSubtitle, isError: false, durationSeconds: 2.2)
             } catch {
                 self.showToast("导出失败：\(error.localizedDescription)", isError: true)
+                self.showOverlayFlash(title: "导出失败", subtitle: error.localizedDescription, isError: true, durationSeconds: 2.8)
             }
         }
     }
@@ -1196,7 +1236,10 @@ final class AppState: ObservableObject {
                 added += 1
             }
         }
-        guard added > 0 else { return }
+        guard added > 0 else {
+            showToast("所选目录已在外部数据源列表中")
+            return
+        }
         saveSettings(next, refreshChats: false)
         showToast("已挂载 \(added) 个外部目录（只读）")
     }
@@ -1206,6 +1249,7 @@ final class AppState: ObservableObject {
         next.externalSourceDirs.removeAll { $0 == path }
         guard next.externalSourceDirs != settings.externalSourceDirs else { return }
         saveSettings(next, refreshChats: false)
+        showToast("已移除外部目录")
     }
 
     // MARK: - Codex / Claude Code Skill & `wechat-ctx` CLI
@@ -2004,7 +2048,7 @@ extension AppState {
 
     // MARK: Share Extension Slots (`pluginkit`, always off the main actor)
 
-    func refreshShareSlotStatusesAsync() {
+    func refreshShareSlotStatusesAsync(notifyToast: Bool = false) {
         shareSlotRefreshGeneration &+= 1
         let generation = shareSlotRefreshGeneration
         let manager = shareExtensionManager
@@ -2014,6 +2058,10 @@ extension AppState {
             }.value
             guard let self, generation == self.shareSlotRefreshGeneration else { return }
             if self.shareSlotStatuses != statuses { self.shareSlotStatuses = statuses }
+            if notifyToast {
+                let enabled = statuses.filter { $0.state == .enabled }.count
+                self.showToast("已刷新微信转发入口状态 · \(enabled)/\(statuses.count) 个已启用")
+            }
         }
     }
 

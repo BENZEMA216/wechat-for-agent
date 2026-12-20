@@ -1,5 +1,7 @@
 import CoreGraphics
 import Foundation
+import WeChatForAgentCore
+import WeChatShareKit
 
 // MARK: - Copy Constants
 
@@ -420,5 +422,117 @@ public enum DockBasketMenuPolicy: Sendable {
             ),
         ])
         return items
+    }
+}
+
+// MARK: - Settings Section Visibility
+
+/// Pure visibility policy for optional sections in `SettingsView`.
+public enum SettingsSectionVisibility: Sendable {
+    /// Shows the 「场景 Prompt 模板」 section only when at least one shipped Share Extension slot
+    /// actually consumes scene presets (`.sendToCodex` or `.collectBatch`).
+    public static func showScenePresets(for shippedSlots: [ShareSlotAction]) -> Bool {
+        shippedSlots.contains(.sendToCodex) || shippedSlots.contains(.collectBatch)
+    }
+}
+
+// MARK: - QuickPicker Selection Policy
+
+/// Pure selection-index clamping and keyboard navigation helpers for `QuickPickerPanel`.
+public enum QuickPickerSelectionPolicy: Sendable {
+    /// Clamps `selectedIndex` into `0..<matchCount`, returning `0` when the match list is empty.
+    public static func clampedIndex(_ current: Int, matchCount: Int) -> Int {
+        guard matchCount > 0 else { return 0 }
+        return min(max(current, 0), matchCount - 1)
+    }
+
+    /// Advances selection one row downward (wrapping around) after clamping to `0..<matchCount`.
+    public static func moveDown(from current: Int, matchCount: Int) -> Int {
+        guard matchCount > 0 else { return 0 }
+        let safe = clampedIndex(current, matchCount: matchCount)
+        return (safe + 1) % matchCount
+    }
+
+    /// Advances selection one row upward (wrapping around) after clamping to `0..<matchCount`.
+    public static func moveUp(from current: Int, matchCount: Int) -> Int {
+        guard matchCount > 0 else { return 0 }
+        let safe = clampedIndex(current, matchCount: matchCount)
+        return (safe - 1 + matchCount) % matchCount
+    }
+}
+
+// MARK: - Agent Integration Footer Readiness
+
+/// Pure readiness evaluation for `MainPopoverView`'s Agent Skill + `wechat-ctx` CLI footer.
+public struct AgentIntegrationFooterState: Equatable, Sendable {
+    public let codexReady: Bool
+    public let claudeReady: Bool
+    public let anySkillInstalled: Bool
+    public let needsUpdate: Bool
+    public let isCLIInstalled: Bool
+    public let allReady: Bool
+
+    public init(
+        codexReady: Bool,
+        claudeReady: Bool,
+        anySkillInstalled: Bool,
+        needsUpdate: Bool,
+        isCLIInstalled: Bool,
+        allReady: Bool
+    ) {
+        self.codexReady = codexReady
+        self.claudeReady = claudeReady
+        self.anySkillInstalled = anySkillInstalled
+        self.needsUpdate = needsUpdate
+        self.isCLIInstalled = isCLIInstalled
+        self.allReady = allReady
+    }
+
+    public var headline: String {
+        if allReady { return "Agent Skill + wechat-ctx 已就绪" }
+        if needsUpdate { return "Skill 需要同步更新" }
+        return "一键接入 Codex / Claude Code"
+    }
+
+    public var subtitle: String {
+        let codex = codexReady ? "Codex ✓" : "Codex –"
+        let claude = claudeReady ? "Claude Code ✓" : "Claude Code –"
+        let cli = isCLIInstalled ? "wechat-ctx ✓" : "wechat-ctx –"
+        return "\(codex) · \(claude) · \(cli)"
+    }
+
+    public var actionButtonTitle: String {
+        if allReady { return "复制索引" }
+        return (needsUpdate || anySkillInstalled) ? "同步" : "一键安装"
+    }
+
+    public static func evaluate(
+        codexStatus: AgentSkillInstaller.InstallStatus,
+        claudeStatus: AgentSkillInstaller.InstallStatus,
+        isCLIInstalled: Bool
+    ) -> AgentIntegrationFooterState {
+        let codexReady: Bool = {
+            if case .installed = codexStatus { return true }
+            return false
+        }()
+        let claudeReady: Bool = {
+            if case .installed = claudeStatus { return true }
+            return false
+        }()
+        let needsUpdate: Bool = {
+            if case .needsUpdate = codexStatus { return true }
+            if case .needsUpdate = claudeStatus { return true }
+            return false
+        }()
+        let anySkillInstalled = codexReady || claudeReady
+        let allReady = anySkillInstalled && isCLIInstalled && !needsUpdate
+        return AgentIntegrationFooterState(
+            codexReady: codexReady,
+            claudeReady: claudeReady,
+            anySkillInstalled: anySkillInstalled,
+            needsUpdate: needsUpdate,
+            isCLIInstalled: isCLIInstalled,
+            allReady: allReady
+        )
     }
 }

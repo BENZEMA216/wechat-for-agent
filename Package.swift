@@ -34,7 +34,7 @@ let package = Package(
         ),
         .target(
             name: "WeChatCaptureEngine",
-            dependencies: ["WeChatForAgentCore"],
+            dependencies: ["WeChatForAgentCore", "WeChatShareKit"],
             path: "Sources/WeChatCaptureEngine",
             linkerSettings: [
                 .linkedFramework("AppKit"),

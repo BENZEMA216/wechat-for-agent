@@ -825,15 +825,12 @@ struct WeChatCompanionDockView: View {
             // Split primary pill: left copies current conversation (auto-scrolling up if needed); right picks scope.
             HStack(spacing: 0) {
                 Button {
+                    guard !model.isGrabbing else { return }
                     model.onGrabCurrentChat?()
                 } label: {
                     HStack(spacing: 5) {
                         if model.isGrabbing {
-                            ProgressView()
-                                .controlSize(.small)
-                                .scaleEffect(0.6)
-                                .frame(width: 12, height: 12)
-                                .tint(.white)
+                            DockGrabbingSpinner()
                             Text(model.grabProgressLabel.isEmpty ? "抓取中…" : model.grabProgressLabel)
                                 .monospacedDigit()
                                 .lineLimit(1)
@@ -855,7 +852,7 @@ struct WeChatCompanionDockView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(model.isGrabbing)
+                .allowsHitTesting(!model.isGrabbing)
                 .help(grabHelp)
 
                 Rectangle()
@@ -1030,6 +1027,28 @@ private enum DragState {
 
 // MARK: - Pieces
 
+private struct DockGrabbingSpinner: View {
+    @State private var spinning = false
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .stroke(Color.white.opacity(0.30), lineWidth: 1.6)
+            Circle()
+                .trim(from: 0.08, to: 0.78)
+                .stroke(Color.white, style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
+                .rotationEffect(.degrees(spinning ? 360 : 0))
+        }
+        .frame(width: 11, height: 11)
+        .onAppear {
+            withAnimation(.linear(duration: 0.85).repeatForever(autoreverses: false)) {
+                spinning = true
+            }
+        }
+        .onDisappear { spinning = false }
+    }
+}
+
 private struct PulsingDot: View {
     let color: Color
     @State private var pulse = false
@@ -1072,6 +1091,7 @@ private struct DockPrimaryButtonStyle: ButtonStyle {
                     .fill(tint.opacity(isEnabled ? (configuration.isPressed ? 0.80 : 1.0) : 0.70))
             )
             .overlay(Capsule(style: .continuous).strokeBorder(.white.opacity(0.20), lineWidth: 0.5))
+            .clipShape(Capsule(style: .continuous))
             .contentShape(Capsule(style: .continuous))
             .fixedSize(horizontal: true, vertical: false)
             .scaleEffect(configuration.isPressed ? 0.97 : 1)

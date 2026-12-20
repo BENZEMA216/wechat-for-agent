@@ -44,7 +44,7 @@ struct MainPopoverView: View {
                 }
                 .padding(14)
             }
-            .frame(maxHeight: 500)
+            .frame(minHeight: 380, idealHeight: 460, maxHeight: 500)
 
             Divider().opacity(0.5)
             agentIntegrationFooter
@@ -80,7 +80,7 @@ struct MainPopoverView: View {
     // MARK: - Header
 
     private var headerBar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             ZStack {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(
@@ -101,11 +101,15 @@ struct MainPopoverView: View {
                     .font(.system(size: 9, weight: .bold, design: .monospaced))
                     .tracking(1.1)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 Text("WeChat for Agent")
                     .font(.system(size: 13.5, weight: .semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
 
-            Spacer()
+            Spacer(minLength: 2)
 
             Button {
                 state.grabCurrentChatAndCopy()
@@ -159,16 +163,19 @@ struct MainPopoverView: View {
     }
 
     private func headerChip(symbol: String, text: String) -> some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 3) {
             Image(systemName: symbol)
                 .font(.system(size: 10.5))
             Text(text)
-                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                .font(.system(size: 10.5, weight: .semibold))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
         }
-        .padding(.horizontal, 7)
+        .padding(.horizontal, 6)
         .padding(.vertical, 4)
         .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
         .foregroundStyle(.secondary)
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     // MARK: - Capture Basket Banner
@@ -385,13 +392,21 @@ struct MainPopoverView: View {
                 .controlSize(.small)
             }
 
-            if !state.hasScreenRecordingPermission || !state.hasAccessibilityPermission {
+            switch popoverPermissionBannerMode {
+            case .hidden:
+                EmptyView()
+            case .compactOptionalAccessibility:
+                HStack(spacing: 6) {
+                    permissionPill("辅助功能 · 自动上滚（可选）", symbol: "arrow.up.and.down.text.horizontal", tint: .secondary) {
+                        state.openAccessibilitySettings()
+                    }
+                    Spacer(minLength: 0)
+                }
+            case .fullRecoveryCard:
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
-                        if !state.hasScreenRecordingPermission {
-                            permissionPill("录屏 · 抓当前屏", symbol: "lock.shield", tint: .orange) {
-                                state.openScreenRecordingSettings()
-                            }
+                        permissionPill("录屏 · 抓当前屏", symbol: "lock.shield", tint: .orange) {
+                            state.openScreenRecordingSettings()
                         }
                         if !state.hasAccessibilityPermission {
                             permissionPill("辅助功能 · 自动上滚", symbol: "arrow.up.and.down.text.horizontal", tint: .secondary) {
@@ -442,6 +457,15 @@ struct MainPopoverView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8)
+        )
+    }
+
+    private var popoverPermissionBannerMode: PopoverPermissionBannerMode {
+        DockPermissionPolicy.popoverBannerMode(
+            for: PermissionStatus(
+                hasScreenRecording: state.hasScreenRecordingPermission,
+                hasAccessibility: state.hasAccessibilityPermission
+            )
         )
     }
 
@@ -677,7 +701,7 @@ struct MainPopoverView: View {
                 if chat.origin == .localArchive {
                     Divider()
                     Button("预览 / 编辑脱敏…") { state.openPreviewForExistingChat(chat) }
-                    Button("在 Finder 中显示") { state.revealFileInFinder(chat.fileURL) }
+                    Button("在访达中显示") { state.revealFileInFinder(chat.fileURL) }
                     Divider()
                     Button("屏蔽此会话（不再收录）") { state.excludeChat(chat, alsoDeleteFile: true) }
                     Button("仅删除记录", role: .destructive) { state.deleteChat(chat) }
@@ -743,7 +767,7 @@ struct MainPopoverView: View {
                 Button {
                     state.openFilePickerAndImport()
                 } label: {
-                    Label("导入 WeFlow / ChatLab / TXT / HTML / CSV / ZIP", systemImage: "tray.and.arrow.down")
+                    Label("导入文件 / ZIP", systemImage: "tray.and.arrow.down")
                         .font(.system(size: 10.5, weight: .medium))
                         .lineLimit(1)
                         .foregroundStyle(.secondary)
@@ -752,7 +776,7 @@ struct MainPopoverView: View {
                         .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 7.5))
                 }
                 .buttonStyle(.plain)
-                .help("也可以直接把导出文件拖进这个面板")
+                .help("导入 WeFlow / ChatLab / TXT / HTML / CSV / ZIP（也可以直接把导出文件拖进这个面板）")
             }
         }
     }
@@ -760,19 +784,20 @@ struct MainPopoverView: View {
     // MARK: - Codex & Claude Code Skill + `wechat-ctx` Footer
 
     private var agentIntegrationFooter: some View {
-        HStack(spacing: 10) {
-            let codexReady = isInstalled(state.codexSkillStatus)
-            let needsUpdate = isNeedsUpdate(state.codexSkillStatus) || isNeedsUpdate(state.claudeSkillStatus)
-            let allReady = codexReady && state.isCLIInstalled && !needsUpdate
-
+        let footer = AgentIntegrationFooterState.evaluate(
+            codexStatus: state.codexSkillStatus,
+            claudeStatus: state.claudeSkillStatus,
+            isCLIInstalled: state.isCLIInstalled
+        )
+        return HStack(spacing: 10) {
             Circle()
-                .fill(allReady ? Color.green : (needsUpdate ? Color.orange : Color.secondary.opacity(0.45)))
+                .fill(footer.allReady ? Color.green : (footer.needsUpdate ? Color.orange : Color.secondary.opacity(0.45)))
                 .frame(width: 7.5, height: 7.5)
 
             VStack(alignment: .leading, spacing: 1) {
-                Text(allReady ? "Codex Skill + wechat-ctx 已就绪" : (needsUpdate ? "Skill 需要同步更新" : "一键接入 Codex / Claude Code"))
+                Text(footer.headline)
                     .font(.system(size: 11, weight: .semibold))
-                Text(footerSubtitle(codexReady: codexReady))
+                Text(footer.subtitle)
                     .font(.system(size: 9.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -780,18 +805,18 @@ struct MainPopoverView: View {
 
             Spacer()
 
-            if allReady {
-                Button("复制索引") { state.copyCodexIndexReference() }
+            if footer.allReady {
+                Button(footer.actionButtonTitle) { state.copyCodexIndexReference() }
                     .font(.system(size: 10.5, weight: .medium))
                     .buttonStyle(.bordered)
                     .controlSize(.small)
             } else {
-                Button(needsUpdate || codexReady ? "同步" : "一键安装") {
+                Button(footer.actionButtonTitle) {
                     state.installSkillAndCLI(for: [.codex, .claudeCode])
                 }
                 .font(.system(size: 10.5, weight: .semibold))
                 .buttonStyle(.borderedProminent)
-                .tint(needsUpdate ? .orange : Palette.green)
+                .tint(footer.needsUpdate ? .orange : Palette.green)
                 .controlSize(.small)
                 .help("安装 / 更新 Codex + Claude Code Skill，并把 wechat-ctx 链接到 ~/.local/bin")
             }
@@ -799,23 +824,6 @@ struct MainPopoverView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
         .background(Color(nsColor: .underPageBackgroundColor).opacity(0.5))
-    }
-
-    private func footerSubtitle(codexReady: Bool) -> String {
-        let codex = codexReady ? "Codex ✓" : "Codex –"
-        let claude = isInstalled(state.claudeSkillStatus) ? "Claude Code ✓" : "Claude Code –"
-        let cli = state.isCLIInstalled ? "wechat-ctx ✓" : "wechat-ctx –"
-        return "\(codex) · \(claude) · \(cli)"
-    }
-
-    private func isInstalled(_ status: AgentSkillInstaller.InstallStatus) -> Bool {
-        if case .installed = status { return true }
-        return false
-    }
-
-    private func isNeedsUpdate(_ status: AgentSkillInstaller.InstallStatus) -> Bool {
-        if case .needsUpdate = status { return true }
-        return false
     }
 
     // MARK: - Helpers

@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import WeChatCaptureEngine
 import WeChatForAgentCore
 
 @MainActor
@@ -17,6 +18,15 @@ final class QuickPickerModel: ObservableObject {
                 || ($0.latestPreview?.lowercased().contains(q) ?? false)
                 || SourceOriginBadge.label(for: $0.origin).lowercased().contains(q)
         }
+    }
+
+    @discardableResult
+    func clampSelectedIndex(matchCount: Int) -> Int {
+        let clamped = QuickPickerSelectionPolicy.clampedIndex(selectedIndex, matchCount: matchCount)
+        if selectedIndex != clamped {
+            selectedIndex = clamped
+        }
+        return clamped
     }
 
     func reset() {
@@ -207,9 +217,10 @@ struct QuickPickerView: View {
                     .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(.secondary)
 
-                TextField("搜索微信会话（本机 / Raw Memory / 外部目录）…", text: $model.query)
+                TextField("搜索微信会话…", text: $model.query)
                     .textFieldStyle(.plain)
                     .font(.system(size: 14.5))
+                    .frame(minWidth: 120)
                     .focused($searchFocused)
                     .onChange(of: model.query) { _, _ in
                         model.selectedIndex = 0
@@ -234,6 +245,7 @@ struct QuickPickerView: View {
                         .buttonStyle(.plain)
                     }
                 }
+                .fixedSize(horizontal: true, vertical: false)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 13)
@@ -265,7 +277,8 @@ struct QuickPickerView: View {
                                 pickerRow(chat, isSelected: idx == model.selectedIndex)
                                     .id(chat.id)
                                     .onTapGesture {
-                                        onPickAndCopy(chat, state.settings.quickCopyScope, false)
+                                        let asFileRef = state.settings.clipboardOutputMode == .codexFileRef
+                                        onPickAndCopy(chat, state.settings.quickCopyScope, asFileRef)
                                     }
                             }
                         }
@@ -316,7 +329,11 @@ struct QuickPickerView: View {
                 .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.9)
         )
         .onAppear {
+            model.clampSelectedIndex(matchCount: matches.count)
             focusSearchFieldSoon()
+        }
+        .onChange(of: matches.count) { _, newCount in
+            model.clampSelectedIndex(matchCount: newCount)
         }
         .onChange(of: model.focusTrigger) { _, _ in
             focusSearchFieldSoon()

@@ -185,8 +185,38 @@ public final class WeChatClipboardWatcher: ObservableObject {
 
     // MARK: - Privacy Guard Helper
 
+    public enum SafeClipboardTextResult: Equatable, Sendable {
+        case text(String)
+        case empty
+        case sensitiveBlocked
+    }
+
     public static func containsSensitiveType(_ rawTypes: [String]) -> Bool {
         rawTypes.contains { sensitivePasteboardTypes.contains($0) }
+    }
+
+    /// Inspects pasteboard type metadata (top-level and per-item) without reading payload values,
+    /// returning `true` if any concealed, transient, password-manager, or Vault blind-copy marker is present.
+    public static func containsSensitiveContent(in pasteboard: NSPasteboard) -> Bool {
+        var allTypeStrings: [String] = pasteboard.types?.map(\.rawValue) ?? []
+        if let items = pasteboard.pasteboardItems {
+            for item in items {
+                allTypeStrings.append(contentsOf: item.types.map(\.rawValue))
+            }
+        }
+        return containsSensitiveType(allTypeStrings)
+    }
+
+    /// Fails closed on sensitive pasteboards BEFORE reading `.string`.
+    public static func readSafePlainText(from pasteboard: NSPasteboard) -> SafeClipboardTextResult {
+        if containsSensitiveContent(in: pasteboard) {
+            return .sensitiveBlocked
+        }
+        guard let text = pasteboard.string(forType: .string),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return .empty
+        }
+        return .text(text)
     }
 
     // MARK: - Workspace Lifecycle (Zero CPU Outside WeChat)
@@ -318,13 +348,7 @@ public final class WeChatClipboardWatcher: ObservableObject {
         }
 
         // Skip concealed / transient / auto-generated / Vault blind-copy pasteboards immediately.
-        var allTypeStrings: [String] = pasteboard.types?.map(\.rawValue) ?? []
-        if let items = pasteboard.pasteboardItems {
-            for item in items {
-                allTypeStrings.append(contentsOf: item.types.map(\.rawValue))
-            }
-        }
-        guard !Self.containsSensitiveType(allTypeStrings) else {
+        guard !Self.containsSensitiveContent(in: pasteboard) else {
             return false
         }
 

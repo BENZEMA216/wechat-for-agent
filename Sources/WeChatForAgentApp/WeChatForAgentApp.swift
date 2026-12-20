@@ -92,7 +92,7 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
         let pop = NSPopover()
         pop.behavior = .transient
         pop.animates = true
-        pop.contentViewController = NSHostingController(
+        let hostingController = NSHostingController(
             rootView: MainPopoverView(
                 state: appState,
                 collector: appState.collector,
@@ -101,6 +101,10 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
                 onQuit: { NSApp.terminate(nil) }
             )
         )
+        let popoverSize = NSSize(width: 392, height: 590)
+        hostingController.preferredContentSize = popoverSize
+        pop.contentViewController = hostingController
+        pop.contentSize = popoverSize
         popover = pop
     }
 
@@ -345,6 +349,7 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
     private func openPopover() {
         guard let button = statusItem.button else { return }
         appState.refreshAllState()
+        NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
     }
@@ -407,16 +412,17 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
 
     private func handleQuickPickerKeyAction(_ action: QuickPickerPanel.KeyAction) {
         let matches = quickPickerModel.filteredChats(from: appState.exportedChats)
+        let clamped = quickPickerModel.clampSelectedIndex(matchCount: matches.count)
         switch action {
         case .dismiss:
             closeQuickPicker(restoreFocus: true)
         case .moveDown:
             if !matches.isEmpty {
-                quickPickerModel.selectedIndex = (quickPickerModel.selectedIndex + 1) % matches.count
+                quickPickerModel.selectedIndex = QuickPickerSelectionPolicy.moveDown(from: clamped, matchCount: matches.count)
             }
         case .moveUp:
             if !matches.isEmpty {
-                quickPickerModel.selectedIndex = (quickPickerModel.selectedIndex - 1 + matches.count) % matches.count
+                quickPickerModel.selectedIndex = QuickPickerSelectionPolicy.moveUp(from: clamped, matchCount: matches.count)
             }
         case .cycleScope:
             let all = CopyMessageScope.allCases
@@ -426,9 +432,9 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
                 appState.saveSettings(next, refreshChats: false)
             }
         case .confirm(let asFileRef):
-            if matches.indices.contains(quickPickerModel.selectedIndex) {
+            if matches.indices.contains(clamped) {
                 completeQuickPickerSelection(
-                    chat: matches[quickPickerModel.selectedIndex],
+                    chat: matches[clamped],
                     scope: appState.settings.quickCopyScope,
                     asFileRef: asFileRef
                 )

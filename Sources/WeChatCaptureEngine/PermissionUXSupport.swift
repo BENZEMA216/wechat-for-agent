@@ -34,12 +34,34 @@ public enum PermissionMenuItem: Equatable, Sendable {
     case separator
 }
 
+/// Compactness mode for the permission prompt area inside `MainPopoverView`.
+public enum PopoverPermissionBannerMode: Equatable, Sendable {
+    /// Both Screen Recording and Accessibility are granted; render nothing.
+    case hidden
+    /// Screen Recording is granted and only optional Accessibility is missing; render one compact optional pill.
+    case compactOptionalAccessibility
+    /// Screen Recording is missing; render the full recovery card (Screen Recording + optional Accessibility + relaunch/Finder).
+    case fullRecoveryCard
+}
+
 /// Pure UI policy for the companion dock's permission warning indicator and menus.
 public enum DockPermissionPolicy {
     /// Shows the orange warning triangle ONLY when required Screen Recording permission is missing.
     /// Once Screen Recording is granted, missing optional Accessibility no longer triggers alarming dock chrome.
     public static func shouldShowWarningTriangle(for status: PermissionStatus) -> Bool {
         !status.hasScreenRecording
+    }
+
+    /// Determines whether `MainPopoverView` renders the full recovery card, a single compact optional pill,
+    /// or nothing at all.
+    public static func popoverBannerMode(for status: PermissionStatus) -> PopoverPermissionBannerMode {
+        if !status.hasScreenRecording {
+            return .fullRecoveryCard
+        }
+        if !status.hasAccessibility {
+            return .compactOptionalAccessibility
+        }
+        return .hidden
     }
 
     /// Shows the neutral chat-bubble icon when there is no short chat title and no warning triangle.
