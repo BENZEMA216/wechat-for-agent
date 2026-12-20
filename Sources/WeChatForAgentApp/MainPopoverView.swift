@@ -136,7 +136,7 @@ struct MainPopoverView: View {
                 Button("打开归档目录 (\(state.settings.displayExportPath))") {
                     state.openExportDirectoryInFinder()
                 }
-                Button("复制总索引 @INDEX.md 给 Codex") {
+                Button("复制总索引 @INDEX.md 给 Agent") {
                     state.copyCodexIndexReference()
                 }
                 Divider()
@@ -195,14 +195,14 @@ struct MainPopoverView: View {
                 Button {
                     state.copyBasketToClipboard()
                 } label: {
-                    Label("复制给 Codex", systemImage: "doc.on.clipboard")
+                    Label(DockCopyStrings.copyToAgentButtonTitle, systemImage: "doc.on.clipboard")
                         .font(.system(size: 11, weight: .semibold))
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(Palette.green)
                 .controlSize(.small)
-                .help("复制到剪贴板（不切窗口），切去 Codex 直接 ⌘V")
+                .help("复制到剪贴板（不切窗口），切去 Agent 直接 ⌘V")
 
                 Button {
                     state.copyBasketToClipboard(asFileRef: true)
@@ -239,11 +239,13 @@ struct MainPopoverView: View {
     }
 
     private var basketHeadline: String {
-        var parts: [String] = []
-        if state.basketMessageCount > 0 { parts.append("\(state.basketMessageCount) 条") }
-        if state.basketAttachmentCount > 0 { parts.append("\(state.basketAttachmentCount) 个附件") }
-        let title = state.basketTitle.isEmpty ? "微信剪贴板摘录" : state.basketTitle
-        return "已收入「\(title)」· \(parts.joined(separator: " + "))"
+        DockBasketCopy.popoverHeadline(
+            title: state.basketTitle,
+            messageCount: state.basketMessageCount,
+            totalAttachments: state.basketAttachmentCount,
+            imageCount: state.basketImageCount,
+            fileCount: state.basketFileCount
+        )
     }
 
     // MARK: - Multi-Batch (>100 条) Banner
@@ -660,7 +662,7 @@ struct MainPopoverView: View {
                     .foregroundStyle(Palette.greenDeep)
             }
             .buttonStyle(.plain)
-            .help(chat.origin == .localArchive ? "复制 @文件路径 给 Codex" : "生成本地 Markdown 并复制 @路径")
+            .help(chat.origin == .localArchive ? "复制 @文件路径 给 Agent" : "生成本地 Markdown 并复制 @路径")
 
             Menu {
                 Button("复制正文（\(state.settings.quickCopyScope.displayLabel)）") {

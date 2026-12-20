@@ -38,6 +38,8 @@ public final class WeChatClipboardWatcher: ObservableObject {
     @Published public private(set) var isWeChatFrontmost: Bool = false
     @Published public private(set) var basketMessageCount: Int = 0
     @Published public private(set) var basketAttachmentCount: Int = 0
+    @Published public private(set) var basketImageCount: Int = 0
+    @Published public private(set) var basketFileCount: Int = 0
     @Published public private(set) var basketTitle: String = ""
     @Published public private(set) var lastCapturedPreview: String = ""
     @Published public private(set) var lastCapturedAt: Date? = nil
@@ -801,8 +803,11 @@ public final class WeChatClipboardWatcher: ObservableObject {
 
     private func syncPublishedState(notify: Bool) {
         let entries = basket.entries
+        let attachments = basket.allAttachments
         basketMessageCount = basket.totalMessageCount
-        basketAttachmentCount = basket.totalAttachmentCount
+        basketAttachmentCount = attachments.count
+        basketImageCount = attachments.filter(\.isImage).count
+        basketFileCount = attachments.filter { !$0.isImage }.count
         basketTitle = entries.isEmpty ? "" : basket.inferredChatTitle
         lastCapturedAt = basket.lastUpdatedAt
 

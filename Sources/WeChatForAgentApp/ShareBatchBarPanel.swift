@@ -291,14 +291,14 @@ struct ShareBatchBarView: View {
             Button {
                 state.deliverCollectedBatches(mode: .copyText)
             } label: {
-                Label("合并并复制给 Codex", systemImage: "doc.on.clipboard")
+                Label("合并并复制给 Agent", systemImage: "doc.on.clipboard")
                     .font(.system(size: 11.5, weight: .semibold))
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
             .tint(Self.green)
             .controlSize(.small)
-            .help("自动去重合并全部批次 → 写入剪贴板（不切窗口），切去 Codex 直接 ⌘V")
+            .help("自动去重合并全部批次 → 写入剪贴板（不切窗口），切去 Agent 直接 ⌘V")
 
             Button("复制 @路径") {
                 state.deliverCollectedBatches(mode: .copyFileRef)

@@ -52,6 +52,8 @@ final class AppState: ObservableObject {
     @Published var grabProgressLabel: String = ""
     @Published var basketMessageCount: Int = 0
     @Published var basketAttachmentCount: Int = 0
+    @Published var basketImageCount: Int = 0
+    @Published var basketFileCount: Int = 0
     @Published var basketTitle: String = ""
     @Published var basketPreview: String = ""
 
@@ -144,7 +146,9 @@ final class AppState: ObservableObject {
         }
     }
 
-    var hasBasketItems: Bool { basketMessageCount > 0 || basketAttachmentCount > 0 }
+    var hasBasketItems: Bool {
+        basketMessageCount > 0 || basketAttachmentCount > 0 || basketImageCount > 0 || basketFileCount > 0
+    }
 
     // MARK: - State Refresh
 
@@ -311,6 +315,8 @@ final class AppState: ObservableObject {
         let w = clipboardWatcher
         if basketMessageCount != w.basketMessageCount { basketMessageCount = w.basketMessageCount }
         if basketAttachmentCount != w.basketAttachmentCount { basketAttachmentCount = w.basketAttachmentCount }
+        if basketImageCount != w.basketImageCount { basketImageCount = w.basketImageCount }
+        if basketFileCount != w.basketFileCount { basketFileCount = w.basketFileCount }
         if basketTitle != w.basketTitle { basketTitle = w.basketTitle }
         if basketPreview != w.lastCapturedPreview { basketPreview = w.lastCapturedPreview }
         onDockStateChanged?()
@@ -346,6 +352,8 @@ final class AppState: ObservableObject {
         let basket = clipboardWatcher.basket
         let title = basket.inferredChatTitle
         let count = snapshot.messageCount
+        let imageCount = basket.totalImageAttachmentCount
+        let fileCount = basket.totalFileAttachmentCount
         let entryIDs = basket.entries.map(\.id)
         let draft = basket.toDraft()
         let excluded = isExcludedTitle(title)
@@ -356,8 +364,14 @@ final class AppState: ObservableObject {
             copyToPasteboard(snapshot.text)
             playSuccessSoundIfEnabled()
             showOverlayFlash(
-                title: basketToastTitle(title: title, count: count, attachments: snapshot.attachmentCount),
-                subtitle: "已写入剪贴板，切去 Codex 直接 ⌘V",
+                title: basketToastTitle(
+                    title: title,
+                    count: count,
+                    attachments: snapshot.attachmentCount,
+                    images: imageCount,
+                    files: fileCount
+                ),
+                subtitle: "已写入剪贴板，切去 Agent 直接 ⌘V",
                 isError: false
             )
             clearDeliveredBasketEntries(entryIDs)
@@ -372,7 +386,13 @@ final class AppState: ObservableObject {
             copyToPasteboard(snapshot.text)
             playSuccessSoundIfEnabled()
             showOverlayFlash(
-                title: basketToastTitle(title: title, count: count, attachments: snapshot.attachmentCount),
+                title: basketToastTitle(
+                    title: title,
+                    count: count,
+                    attachments: snapshot.attachmentCount,
+                    images: imageCount,
+                    files: fileCount
+                ),
                 subtitle: "仅含附件，已复制附件路径清单，直接 ⌘V",
                 isError: false
             )
@@ -403,7 +423,7 @@ final class AppState: ObservableObject {
                 self.playSuccessSoundIfEnabled()
                 self.showOverlayFlash(
                     title: "已复制 @路径「\(title)」· \(count) 条",
-                    subtitle: excluded ? "该会话在屏蔽名单，仅临时导出未归档，直接 ⌘V" : "已写入剪贴板，切去 Codex 直接 ⌘V",
+                    subtitle: excluded ? "该会话在屏蔽名单，仅临时导出未归档，直接 ⌘V" : "已写入剪贴板，切去 Agent 直接 ⌘V",
                     isError: false
                 )
                 self.clearDeliveredBasketEntries(entryIDs)
@@ -456,11 +476,12 @@ final class AppState: ObservableObject {
         collector.cancelActiveBackfill()
     }
 
-    /// `⌥⇧C` / dock primary action. Delivers the `⌘C` basket when it has items; otherwise grabs the
-    /// current WeChat chat (with automatic upward scroll backfill when stored + visible messages do not
-    /// yet satisfy `settings.quickCopyScope`) and copies clean text WITH `@file` path.
-    func grabCurrentChatAndCopy(asFileRef: Bool = false) {
-        if !clipboardWatcher.basket.isEmpty {
+    /// `⌥⇧C` / dock primary action. Delivers the `⌘C` basket when it has items (unless `ignoreBasket`
+    /// is explicitly requested, such as clicking「复制当前会话」inside the basket overflow menu);
+    /// otherwise grabs the current WeChat chat (with automatic upward scroll backfill when stored +
+    /// visible messages do not yet satisfy `settings.quickCopyScope`) and copies clean text WITH `@file` path.
+    func grabCurrentChatAndCopy(asFileRef: Bool = false, ignoreBasket: Bool = false) {
+        if !ignoreBasket && !clipboardWatcher.basket.isEmpty {
             copyBasketToClipboard(asFileRef: asFileRef)
             return
         }
@@ -1448,12 +1469,14 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func basketToastTitle(title: String, count: Int, attachments: Int) -> String {
-        if count == 0, attachments > 0 {
-            return "已复制「\(title)」· \(attachments) 个附件"
-        }
-        let attachmentNote = attachments > 0 ? " + \(attachments) 个附件" : ""
-        return "已复制「\(title)」· \(count) 条\(attachmentNote)"
+    private func basketToastTitle(title: String, count: Int, attachments: Int, images: Int, files: Int) -> String {
+        DockBasketCopy.basketToastTitle(
+            title: title,
+            messageCount: count,
+            totalAttachments: attachments,
+            imageCount: images,
+            fileCount: files
+        )
     }
 
     // MARK: - Pure Helpers (nonisolated)

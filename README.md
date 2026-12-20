@@ -2,13 +2,13 @@
 
 > **用微信原生转发或贴窗胶囊，把微信聊天记录一键交给 Codex / Claude Code，之后在 Agent 里毫秒级查询这些记录。** 100% 本地原生 macOS 应用，只读，不破解微信，不联网，**无需依赖 Raw Memory 即可独立使用**。
 
-v0.5.5：权限体验与系统设置导航全面升级（**144/144 自动化测试 + Swift 6 Strict Concurrency 零警告**）：授予「屏幕录制」后立即消除贴窗条橙色误告警三角（可选「辅助功能」改由 `···` 菜单 / 主面板 / 设置页引导），AppState 与贴窗条实时权限单一事实源同步零冲突；修复 macOS 13–26 系统设置已打开时切换 `录屏` / `辅助功能` 卡死在同一页的问题（先回主安全页再跳目标子页 + 取消 AX 弹窗抢占）；新增一键「重启 App 生效」与「在访达中显示 App」及覆盖升级 `-`/`+` 重加指引。
+v0.5.6：贴窗胶囊视觉与交互精修（**154/154 自动化测试 + Swift 6 Strict Concurrency 零警告**）：彻底修复主按钮及状态文案截断（`复制给 C...`）与不同状态切换时的胶囊自然宽度重算；新增纯 Swift `DockBasketCopy` 区分图片与文件附件并统一中数字间距（彻底消除 `已捕 0条 +图1` 及折叠态 tooltip `0 条`）；统一主按钮为 `复制给 Agent`；右上角边距提升至 `104pt` 并垂直居中于微信 4.2.1 顶栏，避开原生 `👤` / `···` 图标与窄窗红绿灯；发送篮态尾部 `×` 替换为 `trash`（清空已捕内容）并保持最右固定为 `>` 折叠按钮；在发送篮 `···` 菜单顶部常驻 `复制当前会话`，避免误捕 1 张图卡住整段抓取。
 
 ---
 
 ## 快速安装（30 秒上手 · macOS 14+ Apple Silicon）
 
-1. **下载安装包**：打开 [**Latest Release (v0.5.5)**](https://github.com/BENZEMA216/wechat-for-agent/releases/latest)，下载 `WeChat-for-Agent-v0.5.5.dmg`。
+1. **下载安装包**：打开 [**Latest Release (v0.5.6)**](https://github.com/BENZEMA216/wechat-for-agent/releases/latest)，下载 `WeChat-for-Agent-v0.5.6.dmg`。
 2. **拖入应用程序**：双击 DMG，把 `WeChat for Agent.app` 拖进 `/Applications`（建议只保留这一份，避免系统共享菜单出现重复项）。
 3. **首次打开（开源免费版未购苹果公证证书）**：在终端执行一行解除下载隔离标记，然后双击打开即可：
    ```bash

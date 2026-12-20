@@ -237,9 +237,9 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
         vm.onCopyBasketAsFileRef = { [weak self] in self?.appState.copyBasketToClipboard(asFileRef: true) }
         vm.onOpenBasketInCodex = { [weak self] in self?.appState.openBasketInCodexDeepLink() }
         vm.onClearBasket = { [weak self] in self?.appState.clearBasket() }
-        vm.onGrabCurrentChat = { [weak self] in self?.appState.grabCurrentChatAndCopy() }
+        vm.onGrabCurrentChat = { [weak self] in self?.appState.grabCurrentChatAndCopy(ignoreBasket: true) }
         vm.onCancelGrab = { [weak self] in self?.appState.cancelCurrentChatGrab() }
-        vm.onGrabCurrentChatAsFileRef = { [weak self] in self?.appState.grabCurrentChatAndCopy(asFileRef: true) }
+        vm.onGrabCurrentChatAsFileRef = { [weak self] in self?.appState.grabCurrentChatAndCopy(asFileRef: true, ignoreBasket: true) }
         vm.onSelectScope = { [weak self] scope in
             self?.appState.setQuickCopyScope(scope)
         }
@@ -311,6 +311,8 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
         let perms = s.refreshPermissions(notifyDock: false)
         if vm.basketMessageCount != s.basketMessageCount { vm.basketMessageCount = s.basketMessageCount }
         if vm.basketAttachmentCount != s.basketAttachmentCount { vm.basketAttachmentCount = s.basketAttachmentCount }
+        if vm.basketImageCount != s.basketImageCount { vm.basketImageCount = s.basketImageCount }
+        if vm.basketFileCount != s.basketFileCount { vm.basketFileCount = s.basketFileCount }
         if vm.basketTitle != s.basketTitle { vm.basketTitle = s.basketTitle }
         if vm.isGrabbing != s.isGrabbingCurrentChat { vm.isGrabbing = s.isGrabbingCurrentChat }
         if vm.grabProgressLabel != s.grabProgressLabel { vm.grabProgressLabel = s.grabProgressLabel }

@@ -128,6 +128,14 @@ public final class CaptureBasket: @unchecked Sendable {
         lock.withLock { unlockedAllAttachments().count }
     }
 
+    public var totalImageAttachmentCount: Int {
+        lock.withLock { unlockedAllAttachments().filter(\.isImage).count }
+    }
+
+    public var totalFileAttachmentCount: Int {
+        lock.withLock { unlockedAllAttachments().filter { !$0.isImage }.count }
+    }
+
     public var isEmpty: Bool {
         lock.withLock { _entries.isEmpty }
     }

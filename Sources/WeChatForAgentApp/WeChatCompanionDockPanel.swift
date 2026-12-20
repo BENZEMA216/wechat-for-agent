@@ -19,6 +19,8 @@ final class WeChatCompanionDockViewModel: ObservableObject {
     @Published var grabProgressLabel: String = ""
     @Published var basketMessageCount: Int = 0
     @Published var basketAttachmentCount: Int = 0
+    @Published var basketImageCount: Int = 0
+    @Published var basketFileCount: Int = 0
     @Published var basketTitle: String = ""
     @Published var currentChatTitle: String = ""
     @Published var selectedScope: CopyMessageScope = .last30
@@ -58,7 +60,9 @@ final class WeChatCompanionDockViewModel: ObservableObject {
     var onDragEnded: (() -> Void)?
     var onResetOffset: (() -> Void)?
 
-    var hasBasketItems: Bool { basketMessageCount > 0 || basketAttachmentCount > 0 }
+    var hasBasketItems: Bool {
+        basketMessageCount > 0 || basketAttachmentCount > 0 || basketImageCount > 0 || basketFileCount > 0
+    }
 
     init() {}
 }
@@ -98,16 +102,47 @@ final class WeChatCompanionDockPanel: NSPanel {
 }
 
 /// Hosting view that accepts the first click (no "click once to focus" in a non-key panel)
-/// and reports intrinsic size changes so the controller can resize the panel to hug the pill.
+/// and reports unconstrained intrinsic size changes so the controller can resize the panel
+/// cleanly on the same layout pass without clamping to a prior narrow frame.
 private final class DockHostingView<Content: View>: NSHostingView<Content> {
     var onIntrinsicSizeChange: (() -> Void)?
+    private var lastMeasuredSize: NSSize = .zero
+    private var isMeasuring = false
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override var mouseDownCanMoveWindow: Bool { false }
 
     override func invalidateIntrinsicContentSize() {
         super.invalidateIntrinsicContentSize()
-        onIntrinsicSizeChange?()
+        if !isMeasuring {
+            onIntrinsicSizeChange?()
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        guard !isMeasuring else { return }
+        let measured = currentNaturalSize()
+        if measured != lastMeasuredSize {
+            lastMeasuredSize = measured
+            onIntrinsicSizeChange?()
+        }
+    }
+
+    func measureUnconstrainedSize() -> NSSize {
+        isMeasuring = true
+        defer { isMeasuring = false }
+        layoutSubtreeIfNeeded()
+        let measured = currentNaturalSize()
+        lastMeasuredSize = measured
+        return measured
+    }
+
+    private func currentNaturalSize() -> NSSize {
+        DockLayoutGeometry.normalizedPillSize(
+            intrinsicSize: intrinsicContentSize,
+            fittingSize: fittingSize
+        )
     }
 }
 
@@ -130,9 +165,9 @@ final class WeChatCompanionDockController {
     private static let offsetYKey = "WeChatCompanionDock.offsetY"
     private static let collapsedKey = "WeChatCompanionDock.collapsed"
     private static let trackingInterval: TimeInterval = 0.35
-    /// Gap kept from WeChat's right edge so the pill sits left of the chat header's "···" button.
-    private static let rightInset: CGFloat = 64
-    private static let topInset: CGFloat = 14
+    /// Clearance from WeChat's right edge so the pill sits cleanly left of WeChat 4.2.1's `👤` / `···` icons.
+    private static let rightInset: CGFloat = DockLayoutGeometry.defaultRightInset
+    private static let topInset: CGFloat = DockLayoutGeometry.defaultTopInset
 
     private final class DockTeardown: @unchecked Sendable {
         var trackingTimer: Timer?
@@ -388,9 +423,10 @@ final class WeChatCompanionDockController {
         }
         refreshTitle(windowTitle: win.title)
 
-        if win.frame != lastWeChatFrame || !panel.isVisible {
+        let desiredSize = pillSize()
+        if win.frame != lastWeChatFrame || !panel.isVisible || panel.frame.size != desiredSize {
             lastWeChatFrame = win.frame
-            applyLayout(weChatFrame: win.frame)
+            applyLayout(weChatFrame: win.frame, premeasuredSize: desiredSize)
         }
         if !panel.isVisible {
             panel.orderFrontRegardless()
@@ -421,26 +457,18 @@ final class WeChatCompanionDockController {
     }
 
     private func pillSize() -> NSSize {
-        hostingView.layoutSubtreeIfNeeded()
-        var size = hostingView.intrinsicContentSize
-        if size.width <= 0 || size.width == NSView.noIntrinsicMetric
-            || size.height <= 0 || size.height == NSView.noIntrinsicMetric {
-            size = hostingView.fittingSize
-        }
-        return NSSize(width: ceil(max(size.width, 36)), height: ceil(max(size.height, 36)))
+        hostingView.measureUnconstrainedSize()
     }
 
     /// Converts WeChat's CoreGraphics (top-left origin) window rect into AppKit (bottom-left origin)
-    /// screen coordinates and docks the pill at its top-right, clamped inside the screen's visible frame
-    /// and kept clear of WeChat's traffic-light buttons.
-    private func applyLayout(weChatFrame cgRect: CGRect) {
+    /// screen coordinates and docks the pill at its top-right, clear of WeChat 4.2.1's header icons
+    /// and top-left traffic lights and clamped inside the screen's visible frame.
+    private func applyLayout(weChatFrame cgRect: CGRect, premeasuredSize: NSSize? = nil) {
         guard let primary = NSScreen.screens.first else { return }
         let primaryHeight = primary.frame.height
-        let win = NSRect(
-            x: cgRect.minX,
-            y: primaryHeight - cgRect.maxY,
-            width: cgRect.width,
-            height: cgRect.height
+        let win = DockLayoutGeometry.appKitWindowRect(
+            fromCoreGraphics: cgRect,
+            primaryScreenHeight: primaryHeight
         )
         let center = NSPoint(x: win.midX, y: win.midY)
         let screen = NSScreen.screens.first(where: { $0.frame.contains(center) })
@@ -448,23 +476,20 @@ final class WeChatCompanionDockController {
             ?? primary
         let visible = screen.visibleFrame
 
-        let size = pillSize()
-        var x = win.maxX - Self.rightInset - size.width + offset.dx
-        var y = win.maxY - Self.topInset - size.height + offset.dy
-
-        // Keep clear of the traffic lights (top-left ~84×34pt of WeChat's window).
-        let trafficLights = NSRect(x: win.minX, y: win.maxY - 34, width: 84, height: 34)
-        if NSRect(x: x, y: y, width: size.width, height: size.height).intersects(trafficLights) {
-            x = trafficLights.maxX + 6
-        }
-
-        // Never clip off-screen.
-        x = min(max(x, visible.minX + 4), visible.maxX - size.width - 4)
-        y = min(max(y, visible.minY + 4), visible.maxY - size.height - 4)
-
-        let target = NSRect(x: x.rounded(), y: y.rounded(), width: size.width, height: size.height)
-        if panel.frame != target {
+        let size = premeasuredSize ?? pillSize()
+        let target = DockLayoutGeometry.frame(
+            weChatAppKitFrame: win,
+            pillSize: size,
+            visibleScreenFrame: visible,
+            offset: offset,
+            rightInset: Self.rightInset,
+            topInset: Self.topInset
+        )
+        let targetContentRect = NSRect(origin: .zero, size: target.size)
+        if panel.frame != target || hostingView.frame != targetContentRect {
             panel.setFrame(target, display: true, animate: false)
+            hostingView.frame = targetContentRect
+            hostingView.layoutSubtreeIfNeeded()
             panel.invalidateShadow()
         }
     }
@@ -556,70 +581,86 @@ private enum DockMenu {
 
 struct WeChatCompanionDockView: View {
     @ObservedObject var model: WeChatCompanionDockViewModel
+    @Environment(\.colorScheme) private var colorScheme
 
-    private static let pillHeight: CGFloat = 36
-    private static let accent = Color(red: 0.11, green: 0.70, blue: 0.36)
+    private static let pillHeight: CGFloat = DockLayoutGeometry.pillHeight
+    private static let accent = Color(red: 0.09, green: 0.67, blue: 0.37)
+
+    private var hairlineBorderColor: Color {
+        colorScheme == .dark ? Color.white.opacity(0.16) : Color.black.opacity(0.11)
+    }
 
     var body: some View {
         Group {
             if model.isCollapsed {
-                collapsedButton
+                collapsedOrb
             } else {
                 expandedPill
             }
         }
         .fixedSize()
-        .animation(.spring(response: 0.26, dampingFraction: 0.88), value: model.isCollapsed)
-        .animation(.easeOut(duration: 0.16), value: model.hasBasketItems)
-        .animation(.easeOut(duration: 0.16), value: model.isGrabbing)
     }
 
     // MARK: Collapsed
 
-    private var collapsedButton: some View {
+    private var collapsedOrb: some View {
         Button {
             model.isCollapsed = false
         } label: {
             ZStack(alignment: .topTrailing) {
                 Image(systemName: "text.bubble")
                     .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(.primary.opacity(0.8))
+                    .foregroundStyle(.primary.opacity(0.84))
                     .frame(width: Self.pillHeight, height: Self.pillHeight)
                 if model.hasBasketItems {
                     Circle()
                         .fill(Self.accent)
                         .frame(width: 8, height: 8)
-                        .overlay(Circle().strokeBorder(.white.opacity(0.85), lineWidth: 1))
+                        .overlay(Circle().strokeBorder(.white.opacity(0.88), lineWidth: 1))
                         .offset(x: -7, y: 7)
                 }
             }
             .frame(width: Self.pillHeight, height: Self.pillHeight)
             .background(Circle().fill(.ultraThinMaterial))
-            .overlay(Circle().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
+            .overlay(Circle().strokeBorder(hairlineBorderColor, lineWidth: 0.75))
             .contentShape(Circle())
+            .fixedSize()
         }
         .buttonStyle(.plain)
+        .fixedSize()
         .simultaneousGesture(dragGesture)
-        .help(model.hasBasketItems ? "已捕 \(model.basketMessageCount) 条 · 点击展开" : "展开贴窗条")
+        .help(collapsedTooltip)
         .accessibilityLabel("展开 WeChat for Agent 贴窗条")
+    }
+
+    private var collapsedTooltip: String {
+        DockBasketCopy.collapsedTooltip(
+            messageCount: model.basketMessageCount,
+            totalAttachments: model.basketAttachmentCount,
+            imageCount: model.basketImageCount,
+            fileCount: model.basketFileCount
+        )
     }
 
     // MARK: Expanded
 
     private var expandedPill: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 7) {
             dragHandle
-            if model.hasBasketItems {
+            if model.isGrabbing {
+                emptyContent
+            } else if model.hasBasketItems {
                 basketContent
             } else {
                 emptyContent
             }
         }
-        .padding(.leading, 4)
-        .padding(.trailing, 5)
+        .padding(.leading, 6)
+        .padding(.trailing, 6)
         .frame(height: Self.pillHeight)
+        .fixedSize(horizontal: true, vertical: false)
         .background(Capsule(style: .continuous).fill(.ultraThinMaterial))
-        .overlay(Capsule(style: .continuous).strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
+        .overlay(Capsule(style: .continuous).strokeBorder(hairlineBorderColor, lineWidth: 0.75))
         .clipShape(Capsule(style: .continuous))
     }
 
@@ -627,8 +668,8 @@ struct WeChatCompanionDockView: View {
         Image(systemName: "line.3.horizontal")
             .font(.system(size: 9, weight: .semibold))
             .rotationEffect(.degrees(90))
-            .foregroundStyle(.secondary.opacity(0.7))
-            .frame(width: 14, height: Self.pillHeight)
+            .foregroundStyle(.secondary.opacity(0.65))
+            .frame(width: 12, height: Self.pillHeight)
             .contentShape(Rectangle())
             .gesture(dragGesture)
             .simultaneousGesture(TapGesture(count: 2).onEnded { model.onResetOffset?() })
@@ -656,7 +697,7 @@ struct WeChatCompanionDockView: View {
     // MARK: Basket State
 
     private var basketContent: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 7) {
             HStack(spacing: 5) {
                 PulsingDot(color: Self.accent)
                 Text(basketLabel)
@@ -664,42 +705,87 @@ struct WeChatCompanionDockView: View {
                     .monospacedDigit()
                     .foregroundStyle(.primary)
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
+            .fixedSize(horizontal: true, vertical: false)
             .help(model.basketTitle.isEmpty ? basketLabel : "\(model.basketTitle) · \(basketLabel)")
 
             Button {
                 model.onCopyBasket?()
             } label: {
-                Label("复制给 Codex", systemImage: "doc.on.doc")
-                    .labelStyle(.titleAndIcon)
+                HStack(spacing: 5) {
+                    Image(systemName: "doc.on.doc")
+                    Text(DockCopyStrings.copyToAgentButtonTitle)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .fixedSize(horizontal: true, vertical: false)
             }
             .buttonStyle(DockPrimaryButtonStyle(tint: Self.accent))
             .help("复制篮子内容到剪贴板（不切换窗口）")
 
-            DockIconButton(symbol: "ellipsis", help: "更多") {
-                DockMenu.popUp([
-                    .action("复制 @文件路径", "at", { model.onCopyBasketAsFileRef?() }),
-                    .action("在 Codex 中打开 (codex://)", "arrow.up.forward.app", { model.onOpenBasketInCodex?() }),
-                    .action("打开速选 (⌥⇧W)", "magnifyingglass", { model.onOpenQuickPicker?() }),
-                    .separator,
-                    .action("清空篮子", "trash", { model.onClearBasket?() }),
-                    .action("折叠胶囊", "chevron.right.circle", { model.isCollapsed = true }),
-                    .action("关闭贴窗条", "xmark.circle", { disableDock() }),
-                ])
-            }
+            HStack(spacing: 2) {
+                DockIconButton(symbol: "trash", help: DockCopyStrings.clearBasketHelp, destructive: true) {
+                    model.onClearBasket?()
+                }
 
-            DockIconButton(symbol: "xmark", help: "清空篮子") {
-                model.onClearBasket?()
+                DockIconButton(symbol: "ellipsis", help: DockCopyStrings.moreMenuHelp) {
+                    popBasketMoreMenu()
+                }
+
+                DockIconButton(symbol: "chevron.right", help: DockCopyStrings.collapseDockHelp) {
+                    model.isCollapsed = true
+                }
             }
+            .fixedSize(horizontal: true, vertical: false)
         }
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     private var basketLabel: String {
-        var text = "已捕 \(model.basketMessageCount)条"
-        if model.basketAttachmentCount > 0 {
-            text += " +图\(model.basketAttachmentCount)"
+        DockBasketCopy.pillLabel(
+            messageCount: model.basketMessageCount,
+            totalAttachments: model.basketAttachmentCount,
+            imageCount: model.basketImageCount,
+            fileCount: model.basketFileCount
+        )
+    }
+
+    private func popBasketMoreMenu() {
+        let items = DockBasketMenuPolicy.moreMenuItems(
+            scopeShortLabel: model.selectedScope.shortLabel,
+            permissionStatus: permissionStatus
+        )
+        let entries: [DockMenu.Entry] = items.map { item in
+            switch item {
+            case .separator:
+                return .separator
+            case let .info(title, symbol):
+                return .info(title, symbol)
+            case let .action(title, symbol, action):
+                return .action(title, symbol) {
+                    switch action {
+                    case .grabCurrentChat:
+                        model.onGrabCurrentChat?()
+                    case .copyBasketAsFileRef:
+                        model.onCopyBasketAsFileRef?()
+                    case .openQuickPicker:
+                        model.onOpenQuickPicker?()
+                    case .openBasketInCodex:
+                        model.onOpenBasketInCodex?()
+                    case let .permission(permissionAction):
+                        executePermissionAction(permissionAction)
+                    case .clearBasket:
+                        model.onClearBasket?()
+                    case .collapseDock:
+                        model.isCollapsed = true
+                    case .disableDock:
+                        disableDock()
+                    }
+                }
+            }
         }
-        return text
+        DockMenu.popUp(entries)
     }
 
     // MARK: Empty State
@@ -712,7 +798,7 @@ struct WeChatCompanionDockView: View {
     }
 
     private var emptyContent: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 7) {
             if DockPermissionPolicy.shouldShowWarningTriangle(for: permissionStatus) {
                 DockWarningPermissionButton(help: permissionWarningHelp) {
                     handlePermissionWarningClick()
@@ -724,6 +810,7 @@ struct WeChatCompanionDockView: View {
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .help(model.currentChatTitle)
             } else if DockPermissionPolicy.shouldShowIdleChatIcon(
                 for: permissionStatus,
@@ -749,16 +836,21 @@ struct WeChatCompanionDockView: View {
                                 .tint(.white)
                             Text(model.grabProgressLabel.isEmpty ? "抓取中…" : model.grabProgressLabel)
                                 .monospacedDigit()
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         } else {
                             Image(systemName: "doc.on.doc")
-                            Text("复制当前会话")
+                            Text(DockCopyStrings.grabCurrentChatButtonTitle)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                     }
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
-                    .padding(.leading, 10)
-                    .padding(.trailing, 8)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.leading, 11)
+                    .padding(.trailing, 9)
                     .frame(height: 26)
                     .contentShape(Rectangle())
                 }
@@ -777,6 +869,8 @@ struct WeChatCompanionDockView: View {
                         Text("停")
                             .font(.system(size: 11, weight: .bold))
                             .foregroundStyle(.white)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 9)
                             .frame(height: 26)
                             .contentShape(Rectangle())
@@ -789,6 +883,8 @@ struct WeChatCompanionDockView: View {
                     } label: {
                         HStack(spacing: 3) {
                             Text(model.scopeShortLabel)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                             Image(systemName: "chevron.down")
                                 .font(.system(size: 8.5, weight: .bold))
                                 .opacity(0.9)
@@ -796,8 +892,9 @@ struct WeChatCompanionDockView: View {
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.96))
                         .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .padding(.leading, 7)
-                        .padding(.trailing, 9)
+                        .padding(.trailing, 10)
                         .frame(height: 26)
                         .contentShape(Rectangle())
                     }
@@ -805,41 +902,50 @@ struct WeChatCompanionDockView: View {
                     .help("选择复制范围（30 条 / 50 条 / 100 条 / 今日 / 近 7 天 / 全部）")
                 }
             }
+            .fixedSize(horizontal: true, vertical: false)
             .background(
                 Capsule(style: .continuous)
                     .fill(Self.accent.opacity(model.isGrabbing ? 0.88 : 1.0))
             )
-            .overlay(Capsule(style: .continuous).strokeBorder(.white.opacity(0.18), lineWidth: 0.5))
+            .overlay(Capsule(style: .continuous).strokeBorder(.white.opacity(0.20), lineWidth: 0.5))
             .clipShape(Capsule(style: .continuous))
 
-            DockIconButton(symbol: "magnifyingglass", help: "速选会话 (⌥⇧W)") {
-                model.onOpenQuickPicker?()
-            }
-
-            DockIconButton(symbol: "ellipsis", help: "更多") {
-                var items: [DockMenu.Entry] = [
-                    .action("复制当前会话 @路径", "at", { model.onGrabCurrentChatAsFileRef?() }),
-                    .action("打开主面板", "menubar.rectangle", { model.onOpenMainPopover?() }),
-                ]
-                let permissionEntries = mapPermissionMenuItems(
-                    DockPermissionPolicy.moreMenuPermissionItems(for: permissionStatus)
-                )
-                if !permissionEntries.isEmpty {
-                    items.append(.separator)
-                    items.append(contentsOf: permissionEntries)
+            HStack(spacing: 2) {
+                DockIconButton(symbol: "magnifyingglass", help: "速选会话 (⌥⇧W)") {
+                    model.onOpenQuickPicker?()
                 }
-                items.append(contentsOf: [
-                    .separator,
-                    .action("折叠胶囊", "chevron.right.circle", { model.isCollapsed = true }),
-                    .action("关闭贴窗条", "xmark.circle", { disableDock() }),
-                ])
-                DockMenu.popUp(items)
-            }
 
-            DockIconButton(symbol: "chevron.right", help: "折叠") {
-                model.isCollapsed = true
+                DockIconButton(symbol: "ellipsis", help: DockCopyStrings.moreMenuHelp) {
+                    popEmptyMoreMenu()
+                }
+
+                DockIconButton(symbol: "chevron.right", help: DockCopyStrings.collapseDockHelp) {
+                    model.isCollapsed = true
+                }
             }
+            .fixedSize(horizontal: true, vertical: false)
         }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func popEmptyMoreMenu() {
+        var items: [DockMenu.Entry] = [
+            .action("复制当前会话 @路径", "at", { model.onGrabCurrentChatAsFileRef?() }),
+            .action("打开主面板", "menubar.rectangle", { model.onOpenMainPopover?() }),
+        ]
+        let permissionEntries = mapPermissionMenuItems(
+            DockPermissionPolicy.moreMenuPermissionItems(for: permissionStatus)
+        )
+        if !permissionEntries.isEmpty {
+            items.append(.separator)
+            items.append(contentsOf: permissionEntries)
+        }
+        items.append(contentsOf: [
+            .separator,
+            .action("折叠胶囊", "chevron.right.circle", { model.isCollapsed = true }),
+            .action("关闭贴窗条", "xmark.circle", { disableDock() }),
+        ])
+        DockMenu.popUp(items)
     }
 
     private var permissionWarningHelp: String {
@@ -853,6 +959,19 @@ struct WeChatCompanionDockView: View {
         DockMenu.popUp(entries)
     }
 
+    private func executePermissionAction(_ action: PermissionMenuAction) {
+        switch action {
+        case .openScreenRecordingSettings:
+            model.onRequestScreenRecordingPermission?()
+        case .openAccessibilitySettings:
+            model.onRequestAccessibilityPermission?()
+        case .relaunchApp:
+            model.onRelaunchApp?()
+        case .revealAppInFinder:
+            model.onRevealAppInFinder?()
+        }
+    }
+
     private func mapPermissionMenuItems(_ items: [PermissionMenuItem]) -> [DockMenu.Entry] {
         items.map { item in
             switch item {
@@ -862,16 +981,7 @@ struct WeChatCompanionDockView: View {
                 return .info(title, symbol)
             case let .action(title, symbol, action):
                 return .action(title, symbol) {
-                    switch action {
-                    case .openScreenRecordingSettings:
-                        model.onRequestScreenRecordingPermission?()
-                    case .openAccessibilitySettings:
-                        model.onRequestAccessibilityPermission?()
-                    case .relaunchApp:
-                        model.onRelaunchApp?()
-                    case .revealAppInFinder:
-                        model.onRevealAppInFinder?()
-                    }
+                    executePermissionAction(action)
                 }
             }
         }
@@ -954,14 +1064,16 @@ private struct DockPrimaryButtonStyle: ButtonStyle {
             .font(.system(size: 11.5, weight: .semibold))
             .foregroundStyle(.white)
             .lineLimit(1)
-            .padding(.horizontal, 11)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 12)
             .frame(height: 26)
             .background(
                 Capsule(style: .continuous)
-                    .fill(tint.opacity(isEnabled ? (configuration.isPressed ? 0.78 : 1.0) : 0.7))
+                    .fill(tint.opacity(isEnabled ? (configuration.isPressed ? 0.80 : 1.0) : 0.70))
             )
-            .overlay(Capsule(style: .continuous).strokeBorder(.white.opacity(0.18), lineWidth: 0.5))
+            .overlay(Capsule(style: .continuous).strokeBorder(.white.opacity(0.20), lineWidth: 0.5))
             .contentShape(Capsule(style: .continuous))
+            .fixedSize(horizontal: true, vertical: false)
             .scaleEffect(configuration.isPressed ? 0.97 : 1)
     }
 }
@@ -969,6 +1081,7 @@ private struct DockPrimaryButtonStyle: ButtonStyle {
 private struct DockIconButton: View {
     let symbol: String
     let help: String
+    var destructive: Bool = false
     let action: () -> Void
     @State private var hovering = false
 
@@ -976,15 +1089,27 @@ private struct DockIconButton: View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(foregroundColor)
                 .frame(width: 24, height: 24)
-                .background(Circle().fill(Color.primary.opacity(hovering ? 0.10 : 0)))
+                .background(Circle().fill(hoverBackground))
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
         .help(help)
         .accessibilityLabel(help)
+    }
+
+    private var foregroundColor: Color {
+        if destructive && hovering {
+            return .red
+        }
+        return hovering ? .primary : .secondary
+    }
+
+    private var hoverBackground: Color {
+        guard hovering else { return .clear }
+        return destructive ? Color.red.opacity(0.14) : Color.primary.opacity(0.10)
     }
 }
 
