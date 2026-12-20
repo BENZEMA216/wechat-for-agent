@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Darwin
 import Foundation
 import WeChatCaptureEngine
 import WeChatForAgentCore
@@ -181,7 +182,19 @@ final class AppState: ObservableObject {
     }
 
     func refreshClipboardDetection() {
-        guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else {
+        let pb = NSPasteboard.general
+        var allTypes = pb.types?.map(\.rawValue) ?? []
+        if let items = pb.pasteboardItems {
+            for item in items {
+                allTypes.append(contentsOf: item.types.map(\.rawValue))
+            }
+        }
+        guard !WeChatClipboardWatcher.containsSensitiveType(allTypes) else {
+            clipboardHasWeChatThread = false
+            clipboardPreviewSnippet = ""
+            return
+        }
+        guard let text = pb.string(forType: .string), !text.isEmpty else {
             clipboardHasWeChatThread = false
             clipboardPreviewSnippet = ""
             return
@@ -314,7 +327,8 @@ final class AppState: ObservableObject {
         let count = snapshot.messageCount
         let entryIDs = basket.entries.map(\.id)
         let draft = basket.toDraft()
-        let shouldArchive = asFileRef || (settings.clipboardAutoArchiveEnabled && !isExcludedTitle(title))
+        let excluded = isExcludedTitle(title)
+        let shouldArchive = !excluded && (asFileRef || settings.clipboardAutoArchiveEnabled)
 
         if !asFileRef {
             // Instant path: clipboard + toast first, archive in the background.
@@ -348,24 +362,37 @@ final class AppState: ObservableObject {
         Task { [weak self] in
             guard let self else { return }
             do {
-                let result = try await self.archiveDraft(draft)
-                let ref = CodexDeliveryHelper.codexReference(for: result.summary.fileURL)
+                let targetURL: URL
+                if excluded {
+                    guard let ephemeralURL = Self.materializeEphemeralExport(
+                        draft: draft,
+                        exportRoot: self.settings.exportDirectoryURL,
+                        redaction: redaction
+                    ) else {
+                        self.showOverlayFlash(title: "保存发送篮失败", subtitle: "无法写入临时导出文件", isError: true)
+                        return
+                    }
+                    targetURL = ephemeralURL
+                } else {
+                    targetURL = try await self.archiveDraft(draft).summary.fileURL
+                    self.refreshExportedChatsAsync()
+                }
+                let ref = CodexDeliveryHelper.codexReference(for: targetURL)
                 self.copyToPasteboard(ref)
                 self.playSuccessSoundIfEnabled()
                 self.showOverlayFlash(
                     title: "已复制 @路径「\(title)」· \(count) 条",
-                    subtitle: "已写入剪贴板，切去 Codex 直接 ⌘V",
+                    subtitle: excluded ? "该会话在屏蔽名单，仅临时导出未归档，直接 ⌘V" : "已写入剪贴板，切去 Codex 直接 ⌘V",
                     isError: false
                 )
                 self.clearDeliveredBasketEntries(entryIDs)
-                self.refreshExportedChatsAsync()
             } catch {
                 self.showOverlayFlash(title: "保存发送篮失败", subtitle: error.localizedDescription, isError: true)
             }
         }
     }
 
-    /// Explicit, menu-only action: archives the basket, copies the bundle as a fallback, then opens `codex://`.
+    /// Explicit, menu-only action: archives the basket (unless excluded), copies the bundle as a fallback, then opens `codex://`.
     func openBasketInCodexDeepLink() {
         let redaction = settings.defaultRedaction
         guard let snapshot = clipboardWatcher.exportBasketSnapshot(redaction: redaction),
@@ -378,17 +405,26 @@ final class AppState: ObservableObject {
         let entryIDs = basket.entries.map(\.id)
         let draft = basket.toDraft()
         let bundleText = snapshot.text
+        let excluded = isExcludedTitle(title)
         copyToPasteboard(bundleText)
 
         Task { [weak self] in
             guard let self else { return }
             var savedURL: URL? = nil
             if let draft {
-                savedURL = try? await self.archiveDraft(draft).summary.fileURL
+                if excluded {
+                    savedURL = Self.materializeEphemeralExport(
+                        draft: draft,
+                        exportRoot: self.settings.exportDirectoryURL,
+                        redaction: redaction
+                    )
+                } else {
+                    savedURL = try? await self.archiveDraft(draft).summary.fileURL
+                    self.refreshExportedChatsAsync()
+                }
             }
             self.clearDeliveredBasketEntries(entryIDs)
             self.openCodexDeepLink(fileURL: savedURL, bundleText: bundleText, title: title)
-            self.refreshExportedChatsAsync()
         }
     }
 
@@ -528,14 +564,18 @@ final class AppState: ObservableObject {
                 savedFileURL = try? await self.archiveDraft(draft).summary.fileURL
                 self.refreshExportedChatsAsync()
             } else if asFileRef {
+                // Excluded chat: materialize under ephemeral `exports/` instead of resurrecting in `chats/`.
                 let draft = ChatSessionDraft(
                     title: displayTitle,
                     isGroup: backfill?.isGroup ?? (summary?.isGroup ?? false),
                     source: backfill != nil ? .ambientOCR : (summary?.source ?? .clipboardPaste),
                     messages: finalMessages
                 )
-                savedFileURL = try? await self.archiveDraft(draft).summary.fileURL
-                self.refreshExportedChatsAsync()
+                savedFileURL = Self.materializeEphemeralExport(
+                    draft: draft,
+                    exportRoot: snapshot.exportDirectoryURL,
+                    redaction: snapshot.defaultRedaction
+                )
             }
 
             if asFileRef {
@@ -630,7 +670,11 @@ final class AppState: ObservableObject {
         let useFileRef = forceFileRef || (settings.clipboardOutputMode == .codexFileRef && scope == nil)
 
         if useFileRef {
-            if summary.origin == .localArchive, FileManager.default.fileExists(atPath: summary.fileURL.path) {
+            // Fail closed on redaction: never hand Agent an unredacted on-disk archive when redaction is enabled.
+            let safeToLinkLocalFile = summary.origin == .localArchive
+                && FileManager.default.fileExists(atPath: summary.fileURL.path)
+                && (!settings.defaultRedaction.enabled || summary.redacted)
+            if safeToLinkLocalFile {
                 let ref = CodexDeliveryHelper.codexReference(for: summary.fileURL)
                 copyToPasteboard(ref)
                 playSuccessSoundIfEnabled()
@@ -797,8 +841,13 @@ final class AppState: ObservableObject {
 
     private func isExcludedTitle(_ title: String) -> Bool {
         let norm = TextSanitizer.normalizeTitle(title).lowercased()
+        let slug = TextSanitizer.safeFileSlug(for: title).lowercased()
         guard !norm.isEmpty else { return false }
-        return settings.excludedTitles.contains { TextSanitizer.normalizeTitle($0).lowercased() == norm }
+        return settings.excludedTitles.contains { entry in
+            let entryNorm = TextSanitizer.normalizeTitle(entry).lowercased()
+            let entrySlug = TextSanitizer.safeFileSlug(for: entry).lowercased()
+            return (!entryNorm.isEmpty && entryNorm == norm) || (!entrySlug.isEmpty && entrySlug == slug)
+        }
     }
 
     // MARK: - Secondary Zero-Permission Import (Clipboard Clean / File Drop)
@@ -1015,7 +1064,10 @@ final class AppState: ObservableObject {
     }
 
     func copyCodexPrompt(for summary: ExportedChatSummary) {
-        guard summary.origin == .localArchive else {
+        let safeToLinkLocalFile = summary.origin == .localArchive
+            && FileManager.default.fileExists(atPath: summary.fileURL.path)
+            && (!settings.defaultRedaction.enabled || summary.redacted)
+        guard safeToLinkLocalFile else {
             copyChatInstant(summary, forceFileRef: true)
             return
         }
@@ -1025,8 +1077,22 @@ final class AppState: ObservableObject {
     }
 
     func copyFullMarkdown(for summary: ExportedChatSummary) {
-        guard summary.origin == .localArchive,
-              let text = try? String(contentsOf: summary.fileURL, encoding: .utf8) else {
+        guard summary.origin == .localArchive else {
+            showToast("无法读取文件内容", isError: true)
+            return
+        }
+        if settings.defaultRedaction.enabled && !summary.redacted {
+            guard let draft = exporter.loadDraft(fromArchivedFile: summary.fileURL) else {
+                showToast("无法读取或脱敏文件内容", isError: true)
+                return
+            }
+            let (redactedMD, _) = exporter.renderPreviewMarkdown(draft: draft, redaction: settings.defaultRedaction)
+            copyToPasteboard(redactedMD)
+            playSuccessSoundIfEnabled()
+            showToast("已复制脱敏后的完整 Markdown（\(summary.messageCount) 条）")
+            return
+        }
+        guard let text = try? String(contentsOf: summary.fileURL, encoding: .utf8) else {
             showToast("无法读取文件内容", isError: true)
             return
         }
@@ -1301,95 +1367,64 @@ final class AppState: ObservableObject {
         return trimmed
     }
 
-    /// Appends freshly OCR-ed messages that are not already present in the stored history.
-    /// Fresh messages are redacted with the same options first, so redacted archive copies dedupe cleanly.
+    /// Chronologically merges freshly OCR-ed messages with stored history (prepending older backfill,
+    /// appending newer messages, preserving genuine repeated replies like `"收到"`).
     nonisolated static func mergeMessages(
         stored: [ChatMessage],
         fresh: [ChatMessage],
         redaction: RedactionOptions
     ) -> [ChatMessage] {
-        let storedClean = stored.filter { !$0.isGapMarker }
-        var freshClean = fresh.filter { !$0.isGapMarker }
-        guard !freshClean.isEmpty else { return storedClean }
-        if redaction.enabled {
-            let draft = ChatSessionDraft(title: "", isGroup: false, source: .ambientOCR, messages: freshClean)
-            freshClean = PrivacyRedactor().redact(draft, options: redaction).0.messages
-        }
-        guard !storedClean.isEmpty else { return freshClean }
-
-        func key(_ m: ChatMessage) -> String {
-            "\(m.side.rawValue)|\(TextSanitizer.normalizeForDedup(m.text))"
-        }
-        var seenIDs = Set(storedClean.map(\.id))
-        var seenKeys = Set(storedClean.map(key))
-        var merged = storedClean
-        for msg in freshClean {
-            let k = key(msg)
-            guard !seenIDs.contains(msg.id), !seenKeys.contains(k) else { continue }
-            seenIDs.insert(msg.id)
-            seenKeys.insert(k)
-            merged.append(msg)
-        }
-        return merged
+        MarkdownExporter.mergeChronologicalMessages(stored: stored, fresh: fresh, redaction: redaction)
     }
 
     nonisolated static func applyScope(_ scope: CopyMessageScope, to messages: [ChatMessage]) -> [ChatMessage] {
-        switch scope {
-        case .last30:
-            return Array(messages.suffix(30))
-        case .last50:
-            return Array(messages.suffix(50))
-        case .last100:
-            return Array(messages.suffix(100))
-        case .today:
-            let now = Date()
-            let df = DateFormatter()
-            df.locale = Locale(identifier: "en_US_POSIX")
-            df.dateFormat = "yyyy-MM-dd"
-            let todayPrefix = df.string(from: now)
-            let startOfDayMs = Int64(Calendar.current.startOfDay(for: now).timeIntervalSince1970 * 1000.0)
-            let filtered = messages.filter { msg in
-                if let ts = msg.timestampMs { return ts >= startOfDayMs }
-                if let t = msg.timeLabel { return t.hasPrefix(todayPrefix) || t.hasPrefix("今天") }
-                return true
+        MarkdownExporter.filterMessagesByScope(scope, messages: messages)
+    }
+
+    /// Writes an ephemeral `0o600` Markdown copy under `<exportRoot>/exports/<slug>.md` (never `chats/` or `INDEX.md`).
+    nonisolated static func materializeEphemeralExport(
+        draft: ChatSessionDraft,
+        exportRoot: URL,
+        redaction: RedactionOptions
+    ) -> URL? {
+        let fm = FileManager.default
+        let (markdown, _) = MarkdownExporter().renderPreviewMarkdown(draft: draft, redaction: redaction)
+        let effectiveTitle = redaction.enabled
+            ? PrivacyRedactor().redactText(draft.title, options: redaction).0
+            : draft.title
+        let exportsDir = exportRoot.appendingPathComponent("exports", isDirectory: true)
+        let fileURL = exportsDir.appendingPathComponent("\(TextSanitizer.safeFileSlug(for: effectiveTitle)).md")
+        do {
+            if !fm.fileExists(atPath: exportsDir.path) {
+                try fm.createDirectory(at: exportsDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             }
-            return filtered.isEmpty ? Array(messages.suffix(30)) : filtered
-        case .last7Days:
-            let now = Date()
-            let cutoff = now.addingTimeInterval(-7.0 * 86_400.0)
-            let cutoffMs = Int64(cutoff.timeIntervalSince1970 * 1000.0)
-            let df = DateFormatter()
-            df.locale = Locale(identifier: "en_US_POSIX")
-            df.dateFormat = "yyyy-MM-dd"
-            let cutoffPrefix = df.string(from: cutoff)
-            let filtered = messages.filter { msg in
-                if let ts = msg.timestampMs { return ts >= cutoffMs }
-                if let t = msg.timeLabel {
-                    if t.hasPrefix("今天") || t.hasPrefix("昨天") || t.hasPrefix("前天") { return true }
-                    if t.count >= 10 {
-                        let dayPart = String(t.prefix(10))
-                        if dayPart.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil {
-                            return dayPart >= cutoffPrefix
-                        }
-                    }
-                }
-                return true
+            let tmp = exportsDir.appendingPathComponent(".\(fileURL.lastPathComponent).tmp.\(UUID().uuidString)")
+            guard fm.createFile(atPath: tmp.path, contents: Data(markdown.utf8), attributes: [.posixPermissions: 0o600]) else {
+                return nil
             }
-            return filtered.isEmpty ? Array(messages.suffix(30)) : filtered
-        case .all:
-            return messages
+            _ = chmod(tmp.path, 0o600)
+            if Darwin.rename(tmp.path, fileURL.path) != 0 {
+                try? fm.removeItem(at: tmp)
+                return nil
+            }
+            return fileURL
+        } catch {
+            return nil
         }
     }
 
-    /// Writes a clean (redaction-honoring) Markdown copy of a Raw Memory / external session to
-    /// `<exportDir>/exports/<slug>.md` so `@path` references point at a real, Codex-readable file.
+    /// Writes a clean (redaction-honoring) Markdown copy of a Raw Memory / external / unredacted local session to
+    /// `<exportDir>/exports/<slug>.md` so `@path` references NEVER point at an unredacted file when redaction is enabled.
     nonisolated static func materializeSession(
         _ summary: ExportedChatSummary,
         settings: AppSettings,
         repository: UnifiedWeChatRepository
     ) -> URL? {
         let fm = FileManager.default
-        if summary.origin == .localArchive, fm.fileExists(atPath: summary.fileURL.path) {
+        let safeToReuseLocal = summary.origin == .localArchive
+            && fm.fileExists(atPath: summary.fileURL.path)
+            && (!settings.defaultRedaction.enabled || summary.redacted)
+        if safeToReuseLocal {
             return summary.fileURL
         }
         let messages = repository.loadMessages(
@@ -1407,17 +1442,11 @@ final class AppState: ObservableObject {
             messages: messages,
             sourceDetail: summary.origin.displayName
         )
-        let (markdown, _) = MarkdownExporter().renderPreviewMarkdown(draft: draft, redaction: settings.defaultRedaction)
-        let exportsDir = settings.exportDirectoryURL.appendingPathComponent("exports", isDirectory: true)
-        let fileURL = exportsDir.appendingPathComponent("\(TextSanitizer.safeFileSlug(for: summary.title)).md")
-        do {
-            try fm.createDirectory(at: exportsDir, withIntermediateDirectories: true)
-            try Data(markdown.utf8).write(to: fileURL, options: .atomic)
-            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
-            return fileURL
-        } catch {
-            return nil
-        }
+        return materializeEphemeralExport(
+            draft: draft,
+            exportRoot: settings.exportDirectoryURL,
+            redaction: settings.defaultRedaction
+        )
     }
 }
 
@@ -1469,6 +1498,9 @@ extension AppState {
             selfNamesProvider: { [weak self] in self?.settings.selfNames ?? [] },
             titleHintProvider: { [weak self] in
                 Self.shareTitleHint(self?.collector.currentWeChatWindowTitle)
+            },
+            redactionProvider: { [weak self] in
+                self?.settings.defaultRedaction ?? .allEnabled
             }
         )
     }

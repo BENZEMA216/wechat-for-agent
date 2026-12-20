@@ -1,6 +1,7 @@
+import Darwin
 import Foundation
 
-/// Atomic JSON settings store with fail-closed corruption backup.
+/// Atomic JSON settings store with 0o600 permissions and fail-closed corruption backup.
 public final class SettingsStore {
     public let fileURL: URL
     private let fm = FileManager.default
@@ -18,6 +19,26 @@ public final class SettingsStore {
         }
     }
 
+    /// Fail-closed fallback returned whenever an existing `settings.json` is corrupt/unreadable:
+    /// disables passive ambient capture & auto-archiving and enables redaction so previously excluded
+    /// chats can never be silently captured after settings corruption.
+    public static func failClosedFallback() -> AppSettings {
+        AppSettings(
+            defaultRedaction: .allEnabled,
+            ambientEnabled: false,
+            ambientOCREnabled: false,
+            ambientNotifEnabled: false,
+            captureScopeMode: .whitelistOnly,
+            watchedTitles: [],
+            excludedTitles: [],
+            rawMemorySyncEnabled: false,
+            clipboardAutoWatchEnabled: false,
+            clipboardAutoArchiveEnabled: false,
+            rawMemoryHubEnabled: false,
+            rawMemoryIncludeLocalOnly: false
+        )
+    }
+
     public func load() -> AppSettings {
         guard fm.fileExists(atPath: fileURL.path) else {
             return AppSettings()
@@ -27,27 +48,37 @@ public final class SettingsStore {
             let decoder = JSONDecoder()
             return try decoder.decode(AppSettings.self, from: data)
         } catch {
-            // Back up malformed settings instead of silently losing them.
+            // Back up malformed settings without overwriting an earlier backup, then fail closed.
             let ts = Int(Date().timeIntervalSince1970)
-            let backup = fileURL.deletingLastPathComponent()
-                .appendingPathComponent("settings.json.corrupt-\(ts)")
+            let dir = fileURL.deletingLastPathComponent()
+            var backup = dir.appendingPathComponent("settings.json.corrupt-\(ts)")
+            if fm.fileExists(atPath: backup.path) {
+                backup = dir.appendingPathComponent("settings.json.corrupt-\(ts)-\(UUID().uuidString.prefix(8))")
+            }
             try? fm.moveItem(at: fileURL, to: backup)
-            return AppSettings()
+            _ = chmod(backup.path, 0o600)
+            return Self.failClosedFallback()
         }
     }
 
     public func save(_ settings: AppSettings) throws {
         let dir = fileURL.deletingLastPathComponent()
-        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        if !fm.fileExists(atPath: dir.path) {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(settings)
         let tmp = dir.appendingPathComponent(".settings.json.tmp.\(UUID().uuidString)")
-        try data.write(to: tmp, options: .atomic)
-        if fm.fileExists(atPath: fileURL.path) {
-            _ = try fm.replaceItemAt(fileURL, withItemAt: tmp)
-        } else {
-            try fm.moveItem(at: tmp, to: fileURL)
+        // Create temp file directly with 0o600 so there is zero umask exposure window.
+        guard fm.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        _ = chmod(tmp.path, 0o600)
+        if Darwin.rename(tmp.path, fileURL.path) != 0 {
+            let err = Darwin.errno
+            try? fm.removeItem(at: tmp)
+            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
         }
     }
 }

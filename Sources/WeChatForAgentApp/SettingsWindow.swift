@@ -560,7 +560,7 @@ struct SettingsView: View {
                 Button("打开系统设置") { state.openScreenRecordingSettings() }
             }
             HStack {
-                Label("辅助功能（后台通知横幅收录）", systemImage: state.hasAccessibilityPermission ? "checkmark.circle.fill" : "circle")
+                Label("辅助功能（自动上滚补抓 / 后台通知横幅收录）", systemImage: state.hasAccessibilityPermission ? "checkmark.circle.fill" : "circle")
                     .foregroundStyle(state.hasAccessibilityPermission ? .green : .secondary)
                 Spacer()
                 Button("打开系统设置") { state.openAccessibilitySettings() }

@@ -5,7 +5,7 @@
   <key>CFBundleDevelopmentRegion</key>
   <string>zh_CN</string>
   <key>CFBundleDisplayName</key>
-  <string>复制到 Codex（WeChat for Agent）</string>
+  <string>复制给 Agent</string>
   <key>CFBundleExecutable</key>
   <string>WeChatForAgentShareCopyCodex</string>
   <key>CFBundleIconFile</key>
@@ -15,13 +15,13 @@
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>复制到 Codex（WeChat for Agent）</string>
+  <string>复制给 Agent</string>
   <key>CFBundlePackageType</key>
   <string>XPC!</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.4.0</string>
+  <string>0.5.4</string>
   <key>CFBundleVersion</key>
-  <string>400</string>
+  <string>504</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>RCShareAction</key>

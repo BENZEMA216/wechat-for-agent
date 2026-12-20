@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Writes Agent-ready Markdown chats into `~/RawContext/WeChat/chats/<slug>.md`,
@@ -17,7 +18,7 @@ public final class MarkdownExporter {
     }
 
     private static let formatterLock = NSLock()
-    private static let isoFormatter: ISO8601DateFormatter = {
+    nonisolated(unsafe) private static let isoFormatter: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime]
         f.timeZone = TimeZone.current
@@ -73,13 +74,18 @@ public final class MarkdownExporter {
 
         func resolve24Hour(hour rawHour: Int, meridiem: String) -> Int? {
             var hour = rawHour
-            if meridiem == "下午" || meridiem == "晚上" {
+            let m = meridiem.lowercased()
+            if m == "下午" || m == "晚上" || m == "pm" {
                 if hour >= 1 && hour <= 11 {
                     hour += 12
-                } else if meridiem == "晚上" && hour == 12 {
+                } else if m == "晚上" && hour == 12 {
                     hour = 0
                 }
-            } else if meridiem == "凌晨" || meridiem == "上午" {
+            } else if m == "中午" {
+                if hour >= 1 && hour <= 5 {
+                    hour += 12
+                }
+            } else if m == "凌晨" || m == "上午" || m == "am" {
                 if hour == 12 {
                     hour = 0
                 }
@@ -159,6 +165,43 @@ public final class MarkdownExporter {
             return String(format: "%@ %02d:%02d", gregorianDayPrefix(targetDate), hour, minute)
         }
 
+        // English relative & 12-hour formats: "3:20 PM", "12:05 AM", "Yesterday 14:20", "Yesterday 3:20 PM", "Today 9:00 AM"
+        if let m = matchRegex(#"^(?i)(yesterday|today)?\s*(\d{1,2}):(\d{2})(?::\d{2})?\s*(am|pm)?$"#, in: s),
+           m.count >= 5, (!m[1].isEmpty || !m[4].isEmpty)
+        {
+            let dayWord = m[1].lowercased()
+            let meridiem = m[4].lowercased()
+            let rawHour = Int(m[2]) ?? -1
+            if !meridiem.isEmpty, !(1...12).contains(rawHour) { return s }
+            guard let hour = resolve24Hour(hour: rawHour, meridiem: meridiem),
+                  let minute = Int(m[3]), (0...59).contains(minute) else { return s }
+            let dayOffset = (dayWord == "yesterday") ? -1 : 0
+            let targetDate = cal.date(byAdding: .day, value: dayOffset, to: referenceDate) ?? referenceDate
+            return String(format: "%@ %02d:%02d", gregorianDayPrefix(targetDate), hour, minute)
+        }
+
+        // English weekday relative date: "Monday 14:20", "Fri 3:20 PM"
+        if let m = matchRegex(#"^(?i)(sun(?:day)?|mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?)\s+(\d{1,2}):(\d{2})(?::\d{2})?\s*(am|pm)?$"#, in: s),
+           m.count >= 5
+        {
+            let weekdayMap: [String: Int] = ["sun": 1, "mon": 2, "tue": 3, "wed": 4, "thu": 5, "fri": 6, "sat": 7]
+            let key = String(m[1].lowercased().prefix(3))
+            let meridiem = m[4].lowercased()
+            let rawHour = Int(m[2]) ?? -1
+            if !meridiem.isEmpty, !(1...12).contains(rawHour) { return s }
+            if let targetWeekday = weekdayMap[key],
+               let hh = resolve24Hour(hour: rawHour, meridiem: meridiem),
+               let mm = Int(m[3]), (0...59).contains(mm)
+            {
+                let currentWeekday = cal.component(.weekday, from: referenceDate)
+                var delta = currentWeekday - targetWeekday
+                if delta <= 0 { delta += 7 }
+                let targetDate = cal.date(byAdding: .day, value: -delta, to: referenceDate) ?? referenceDate
+                return String(format: "%@ %02d:%02d", gregorianDayPrefix(targetDate), hh, mm)
+            }
+            return s
+        }
+
         return s
     }
 
@@ -173,22 +216,22 @@ public final class MarkdownExporter {
         let nonGap = draft.messages.filter { !$0.isGapMarker }
         guard !nonGap.isEmpty else { throw ExportError.emptyMessages }
 
-        let (processedDraft, incomingRedactionStats) = redactor.redact(draft, options: redaction)
         let chatsDir = rootDir.appendingPathComponent("chats", isDirectory: true)
         try fm.createDirectory(at: chatsDir, withIntermediateDirectories: true)
 
-        let slug = TextSanitizer.safeFileSlug(for: processedDraft.title)
-        let fileName = "\(slug).md"
-        let fileURL = chatsDir.appendingPathComponent(fileName)
-        let relativePath = "chats/\(fileName)"
+        let effectiveTitleForPath = redaction.enabled
+            ? redactor.redactText(draft.title, options: redaction).0
+            : draft.title
+        let (fileURL, relativePath) = resolveTargetFile(forTitle: effectiveTitleForPath, in: chatsDir)
 
-        var finalMessages = processedDraft.messages
-        var newlyAddedMessages = processedDraft.messages.filter { !$0.isGapMarker }
+        var processedDraft: ChatSessionDraft
+        var finalMessages: [ChatMessage]
+        var newlyAddedMessages: [ChatMessage]
         var mergedWithExisting = false
-        var addedCount = newlyAddedMessages.count
+        var addedCount: Int
         var upgradedCount = 0
-        var finalRedacted = redaction.enabled && incomingRedactionStats.total > 0
-        var totalRedactionStats = incomingRedactionStats
+        var finalRedacted: Bool
+        var totalRedactionStats: RedactionStats
         var existingTextOnDisk: String? = nil
 
         if mergeExisting, fm.fileExists(atPath: fileURL.path),
@@ -199,32 +242,96 @@ public final class MarkdownExporter {
             var existingMessages = parseExistingMessages(from: existingText)
             if !existingMessages.isEmpty {
                 if redaction.enabled {
+                    let existingMax = PrivacyRedactor.maxPlaceholderIndices(
+                        in: existingMessages,
+                        title: existingSummary.title
+                    )
                     let existingDraft = ChatSessionDraft(
-                        title: processedDraft.title,
-                        isGroup: processedDraft.isGroup,
+                        title: existingSummary.title,
+                        isGroup: draft.isGroup,
                         source: existingSummary.source,
                         messages: existingMessages
                     )
-                    let (redactedExisting, existingStats) = redactor.redact(existingDraft, options: redaction)
-                    existingMessages = redactedExisting.messages
-                    totalRedactionStats = RedactionStats(
-                        phones: totalRedactionStats.phones + existingStats.phones,
-                        emails: totalRedactionStats.emails + existingStats.emails,
-                        idCards: totalRedactionStats.idCards + existingStats.idCards,
-                        bankCards: totalRedactionStats.bankCards + existingStats.bankCards,
-                        apiKeys: totalRedactionStats.apiKeys + existingStats.apiKeys
-                    )
+                    if !existingSummary.redacted && existingMax.isEmpty {
+                        // Existing file on disk was unredacted: redact existing + incoming in ONE shared pass
+                        // so identical entities across both keep identical placeholders.
+                        let pair = redactor.redactPair(first: existingDraft, second: draft, options: redaction)
+                        existingMessages = pair.first.messages
+                        processedDraft = pair.second
+                        totalRedactionStats = Self.combineStats(pair.firstStats, pair.secondStats)
+                    } else {
+                        // Existing file already contains placeholders: offset new counters past existing max
+                        // so incoming entities NEVER collide with previously assigned [CATEGORY_1..N].
+                        let (reRedactedExisting, existingStats) = redactor.redact(
+                            existingDraft,
+                            options: redaction,
+                            startingCounters: existingMax
+                        )
+                        existingMessages = reRedactedExisting.messages
+                        var nextCounters = existingMax
+                        for (k, v) in PrivacyRedactor.maxPlaceholderIndices(in: existingMessages, title: reRedactedExisting.title) {
+                            nextCounters[k] = max(nextCounters[k, default: 0], v)
+                        }
+                        let (redactedIncoming, incStats) = redactor.redact(
+                            draft,
+                            options: redaction,
+                            startingCounters: nextCounters
+                        )
+                        var alignedIncoming = redactedIncoming
+                        // Preserve the existing redacted archive's canonical frontmatter title so subsequent
+                        // merges resolve to the same file instead of forking on an incremented placeholder.
+                        var titleRemap: [String: String] = [:]
+                        let oldTitleTokens = Self.extractPlaceholders(in: reRedactedExisting.title)
+                        let newTitleTokens = Self.extractPlaceholders(in: redactedIncoming.title)
+                        if oldTitleTokens.count == newTitleTokens.count {
+                            for (o, n) in zip(oldTitleTokens, newTitleTokens) where o != n {
+                                if o.split(separator: "_").dropLast() == n.split(separator: "_").dropLast() {
+                                    titleRemap[n] = o
+                                }
+                            }
+                        }
+                        if !titleRemap.isEmpty {
+                            alignedIncoming.messages = Self.applyPlaceholderRemap(titleRemap, to: alignedIncoming.messages)
+                        }
+                        if !reRedactedExisting.title.isEmpty {
+                            alignedIncoming.title = reRedactedExisting.title
+                        }
+                        processedDraft = alignedIncoming
+                        totalRedactionStats = Self.combineStats(existingStats, incStats)
+                    }
                     finalRedacted = existingSummary.redacted || totalRedactionStats.total > 0
                 } else {
+                    processedDraft = draft
+                    totalRedactionStats = RedactionStats()
                     finalRedacted = false
                 }
-                let mergeOut = mergeMessages(existing: existingMessages, incoming: processedDraft.messages)
+                let mergeOut = mergeMessages(
+                    existing: existingMessages,
+                    incoming: processedDraft.messages,
+                    alignRedactedPlaceholders: redaction.enabled
+                )
                 finalMessages = mergeOut.merged
                 newlyAddedMessages = mergeOut.addedMessages
                 addedCount = mergeOut.addedMessages.count
                 upgradedCount = mergeOut.upgradedCount
                 mergedWithExisting = true
+            } else {
+                let (p, s) = redactor.redact(draft, options: redaction)
+                processedDraft = p
+                totalRedactionStats = s
+                finalMessages = p.messages
+                newlyAddedMessages = p.messages.filter { !$0.isGapMarker }
+                addedCount = newlyAddedMessages.count
+                finalRedacted = redaction.enabled && s.total > 0
             }
+        } else {
+            let (p, s) = redactor.redact(draft, options: redaction)
+            processedDraft = p
+            totalRedactionStats = s
+            finalMessages = p.messages
+            newlyAddedMessages = p.messages.filter { !$0.isGapMarker }
+            addedCount = newlyAddedMessages.count
+            finalRedacted = redaction.enabled && s.total > 0
         }
 
         let cleanTitle = TextSanitizer.singleLine(processedDraft.title)
@@ -285,6 +392,49 @@ public final class MarkdownExporter {
         let (processed, stats) = redactor.redact(draft, options: redaction)
         let md = renderMarkdown(draft: processed, redacted: redaction.enabled && stats.total > 0)
         return (md, stats)
+    }
+
+    /// Reads the full untrimmed latest message (including multiline continuations) from the tail of an archived
+    /// Markdown file so callers can redact the entire message body BEFORE truncating to a 48-character preview.
+    public func loadLatestMessage(fromArchivedFile url: URL) -> ChatMessage? {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        for idx in stride(from: lines.count - 1, through: 0, by: -1) {
+            if lines[idx].hasPrefix("  ") { continue }
+            let trimmed = lines[idx].trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("- **"), let closeRange = trimmed.range(of: "**: ") {
+                let senderStart = trimmed.index(trimmed.startIndex, offsetBy: 4)
+                let sender = String(trimmed[senderStart..<closeRange.lowerBound])
+                var bodyLines = [String(trimmed[closeRange.upperBound...])]
+                var nextIdx = idx + 1
+                while nextIdx < lines.count && lines[nextIdx].hasPrefix("  ") {
+                    bodyLines.append(String(lines[nextIdx].dropFirst(2)))
+                    nextIdx += 1
+                }
+                let body = bodyLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !body.isEmpty else { continue }
+                let side: BubbleSide = (sender == "我") ? .selfUser : .peer
+                return ChatMessage(sender: sender, side: side, text: body)
+            }
+        }
+        return nil
+    }
+
+    /// Formats a bounded single-line preview without splitting a `[CATEGORY_N]` placeholder token in half.
+    public static func formatSafePreview(sender: String, side: BubbleSide, body: String, maxChars: Int = 48) -> String {
+        let oneLine = TextSanitizer.singleLine(body)
+        let clipped: String
+        if oneLine.count <= maxChars {
+            clipped = oneLine
+        } else {
+            var cut = String(oneLine.prefix(maxChars))
+            if let openBracket = cut.lastIndex(of: "["), cut[openBracket...].firstIndex(of: "]") == nil {
+                cut = String(cut[..<openBracket]).trimmingCharacters(in: .whitespaces)
+            }
+            clipped = cut
+        }
+        let displaySender = (side == .selfUser) ? "我" : TextSanitizer.singleLine(sender)
+        return "\(displaySender): \(clipped)"
     }
 
     /// Losslessly loads an archived Markdown chat file back into a `ChatSessionDraft` (preserving timestamps & multiline bodies).
@@ -480,6 +630,164 @@ public final class MarkdownExporter {
         return (text, sliced.count, draft.title, scopeLabel)
     }
 
+    /// Chronologically merges freshly captured messages with stored history (prepending older backfill,
+    /// appending newer continuation, preserving genuine repeated replies like `"收到"`).
+    public static func mergeChronologicalMessages(
+        stored: [ChatMessage],
+        fresh: [ChatMessage],
+        redaction: RedactionOptions = .disabled
+    ) -> [ChatMessage] {
+        let storedClean = stored.filter { !$0.isGapMarker }
+        let freshClean = fresh.filter { !$0.isGapMarker }
+        guard !freshClean.isEmpty else { return storedClean }
+
+        let exporter = MarkdownExporter()
+        if storedClean.isEmpty {
+            if redaction.enabled {
+                let draft = ChatSessionDraft(title: "", isGroup: false, source: .ambientOCR, messages: freshClean)
+                return PrivacyRedactor().redact(draft, options: redaction).0.messages
+            }
+            return freshClean
+        }
+
+        let effectiveStored: [ChatMessage]
+        let effectiveFresh: [ChatMessage]
+        if redaction.enabled {
+            let existingMax = PrivacyRedactor.maxPlaceholderIndices(in: storedClean)
+            if existingMax.isEmpty {
+                let d1 = ChatSessionDraft(title: "", isGroup: false, source: .ambientOCR, messages: storedClean)
+                let d2 = ChatSessionDraft(title: "", isGroup: false, source: .ambientOCR, messages: freshClean)
+                let pair = PrivacyRedactor().redactPair(first: d1, second: d2, options: redaction)
+                effectiveStored = pair.first.messages
+                effectiveFresh = pair.second.messages
+            } else {
+                let d2 = ChatSessionDraft(title: "", isGroup: false, source: .ambientOCR, messages: freshClean)
+                effectiveStored = storedClean
+                effectiveFresh = PrivacyRedactor().redact(d2, options: redaction, startingCounters: existingMax).0.messages
+            }
+        } else {
+            effectiveStored = storedClean
+            effectiveFresh = freshClean
+        }
+
+        return exporter.mergeMessages(
+            existing: effectiveStored,
+            incoming: effectiveFresh,
+            alignRedactedPlaceholders: redaction.enabled
+        ).merged
+    }
+
+    /// Filters chronological messages by `CopyMessageScope`, never leaking unstamped (`timeLabel == nil`)
+    /// historical messages into `.today` or `.last7Days`.
+    public static func filterMessagesByScope(
+        _ scope: CopyMessageScope,
+        messages: [ChatMessage],
+        referenceDate: Date = Date()
+    ) -> [ChatMessage] {
+        let clean = messages.filter { !$0.isGapMarker }
+        switch scope {
+        case .last30:
+            return Array(clean.suffix(30))
+        case .last50:
+            return Array(clean.suffix(50))
+        case .last100:
+            return Array(clean.suffix(100))
+        case .today:
+            let todayPrefix = Self.formatDayPrefix(referenceDate)
+            let startOfDayMs = Int64(Calendar.current.startOfDay(for: referenceDate).timeIntervalSince1970 * 1000.0)
+            let filtered = clean.filter { msg in
+                if let ts = msg.timestampMs { return ts >= startOfDayMs }
+                guard let t = msg.timeLabel, !t.isEmpty else { return false }
+                return t.hasPrefix(todayPrefix) || t.hasPrefix("今天")
+            }
+            return filtered.isEmpty ? Array(clean.suffix(30)) : filtered
+        case .last7Days:
+            let cutoffDate = Calendar.current.date(byAdding: .day, value: -7, to: referenceDate)
+                ?? referenceDate.addingTimeInterval(-7.0 * 86_400.0)
+            let cutoffMs = Int64(cutoffDate.timeIntervalSince1970 * 1000.0)
+            let cutoffPrefix = Self.formatDayPrefix(cutoffDate)
+            let filtered = clean.filter { msg in
+                if let ts = msg.timestampMs { return ts >= cutoffMs }
+                guard let t = msg.timeLabel, !t.isEmpty else { return false }
+                if t.hasPrefix("今天") || t.hasPrefix("昨天") || t.hasPrefix("前天") { return true }
+                if t.count >= 10 {
+                    let dayPart = String(t.prefix(10))
+                    if dayPart.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil {
+                        return dayPart >= cutoffPrefix
+                    }
+                }
+                return false
+            }
+            return filtered.isEmpty ? Array(clean.suffix(30)) : filtered
+        case .all:
+            return clean
+        }
+    }
+
+    // MARK: - Slug Collision Disambiguation & Redaction Helpers
+
+    private static func combineStats(_ a: RedactionStats, _ b: RedactionStats) -> RedactionStats {
+        RedactionStats(
+            phones: a.phones + b.phones,
+            emails: a.emails + b.emails,
+            idCards: a.idCards + b.idCards,
+            bankCards: a.bankCards + b.bankCards,
+            apiKeys: a.apiKeys + b.apiKeys
+        )
+    }
+
+    private static func canonicalChatIdentity(_ title: String) -> String {
+        let norm = TextSanitizer.normalizeTitle(title)
+        return norm.isEmpty ? TextSanitizer.singleLine(title) : norm
+    }
+
+    private static func sameLogicalChat(_ titleA: String, _ titleB: String) -> Bool {
+        canonicalChatIdentity(titleA) == canonicalChatIdentity(titleB)
+    }
+
+    /// Resolves `chats/<slug>.md`, preserving clean readable filenames for non-colliding chats while
+    /// deterministically disambiguating distinct chats that sanitize to the same slug (or collide
+    /// case-insensitively on macOS APFS).
+    private func resolveTargetFile(forTitle title: String, in chatsDir: URL) -> (URL, String) {
+        let baseSlug = TextSanitizer.safeFileSlug(for: title)
+        let identity = Self.canonicalChatIdentity(title)
+        let hash6 = TextSanitizer.sha256Prefix(identity, length: 6)
+        let disambigName = "\(baseSlug)_\(hash6).md"
+        let disambigURL = chatsDir.appendingPathComponent(disambigName)
+
+        // If this chat already owns a disambiguated file on disk, keep merging into it even if
+        // the original colliding base file was deleted later.
+        if fm.fileExists(atPath: disambigURL.path),
+           let text = try? String(contentsOf: disambigURL, encoding: .utf8),
+           Self.sameLogicalChat(parseSummary(from: text, fileURL: disambigURL).title, title)
+        {
+            return (disambigURL, "chats/\(disambigName)")
+        }
+
+        let baseName = "\(baseSlug).md"
+        let baseURL = chatsDir.appendingPathComponent(baseName)
+        if !fm.fileExists(atPath: baseURL.path) {
+            return (baseURL, "chats/\(baseName)")
+        }
+        if let existingText = try? String(contentsOf: baseURL, encoding: .utf8) {
+            let existingTitle = parseSummary(from: existingText, fileURL: baseURL).title
+            if Self.sameLogicalChat(existingTitle, title) {
+                return (baseURL, "chats/\(baseName)")
+            }
+        }
+
+        // Distinct title collided with baseURL (punctuation or APFS case-insensitivity): disambiguate.
+        if fm.fileExists(atPath: disambigURL.path),
+           let text = try? String(contentsOf: disambigURL, encoding: .utf8),
+           !Self.sameLogicalChat(parseSummary(from: text, fileURL: disambigURL).title, title)
+        {
+            let hash12 = TextSanitizer.sha256Prefix(identity, length: 12)
+            let fallbackName = "\(baseSlug)_\(hash12).md"
+            return (chatsDir.appendingPathComponent(fallbackName), "chats/\(fallbackName)")
+        }
+        return (disambigURL, "chats/\(disambigName)")
+    }
+
     // MARK: - Markdown Rendering & Upgrade-Aware Merging
 
     private func escapeYAML(_ raw: String) -> String {
@@ -607,10 +915,87 @@ public final class MarkdownExporter {
         var upgradedCount: Int
     }
 
+    private static let placeholderTokenRE = try! NSRegularExpression(pattern: #"\[([A-Z_]+)_\d+\]"#)
+
+    private static func normalizePlaceholdersForMatch(_ text: String) -> String {
+        guard text.contains("[") else { return text }
+        let ns = text as NSString
+        return placeholderTokenRE.stringByReplacingMatches(
+            in: text,
+            options: [],
+            range: NSRange(location: 0, length: ns.length),
+            withTemplate: "[$1_*]"
+        )
+    }
+
+    private static func extractPlaceholders(in text: String) -> [String] {
+        guard text.contains("[") else { return [] }
+        let ns = text as NSString
+        return placeholderTokenRE.matches(in: text, options: [], range: NSRange(location: 0, length: ns.length))
+            .map { ns.substring(with: $0.range) }
+    }
+
+    private static func learnPlaceholderRemap(
+        old: ChatMessage,
+        new: ChatMessage,
+        into remap: inout [String: String]
+    ) {
+        let oldTokens = extractPlaceholders(in: old.text)
+        let newTokens = extractPlaceholders(in: new.text)
+        if oldTokens.count == newTokens.count {
+            for (o, n) in zip(oldTokens, newTokens) where o != n {
+                if o.split(separator: "_").dropLast() == n.split(separator: "_").dropLast() {
+                    remap[n] = o
+                }
+            }
+        }
+        let oldSenderTokens = extractPlaceholders(in: old.sender)
+        let newSenderTokens = extractPlaceholders(in: new.sender)
+        if oldSenderTokens.count == newSenderTokens.count {
+            for (o, n) in zip(oldSenderTokens, newSenderTokens) where o != n {
+                if o.split(separator: "_").dropLast() == n.split(separator: "_").dropLast() {
+                    remap[n] = o
+                }
+            }
+        }
+    }
+
+    private static func applyPlaceholderRemap(_ remap: [String: String], to messages: [ChatMessage]) -> [ChatMessage] {
+        guard !remap.isEmpty else { return messages }
+        // Single-pass regex replacement so chained remaps never overwrite each other.
+        return messages.map { msg in
+            var copy = msg
+            func rewrite(_ s: String) -> String {
+                guard s.contains("[") else { return s }
+                let ns = s as NSString
+                let matches = placeholderTokenRE.matches(in: s, options: [], range: NSRange(location: 0, length: ns.length))
+                guard !matches.isEmpty else { return s }
+                var out = s
+                for m in matches.reversed() {
+                    guard let range = Range(m.range, in: s) else { continue }
+                    let tok = String(s[range])
+                    if let target = remap[tok] {
+                        out.replaceSubrange(range, with: target)
+                    }
+                }
+                return out
+            }
+            copy.sender = rewrite(copy.sender)
+            copy.text = rewrite(copy.text)
+            if let q = copy.quoteText { copy.quoteText = rewrite(q) }
+            if let u = copy.sharedURL { copy.sharedURL = rewrite(u) }
+            return copy
+        }
+    }
+
     /// Overlap- and upgrade-aware chronological merge.
     /// Tolerates clipped-edge upgrades, minor OCR jitter, and backfilled group sender labels (`"群成员" -> "Alice"`)
     /// so repeated passive OCR flushes NEVER cause O(N^2) duplicated history!
-    private func mergeMessages(existing: [ChatMessage], incoming: [ChatMessage]) -> MergeOutput {
+    private func mergeMessages(
+        existing: [ChatMessage],
+        incoming: [ChatMessage],
+        alignRedactedPlaceholders: Bool = false
+    ) -> MergeOutput {
         let existingReal = existing.filter { !$0.isGapMarker }
         let incomingReal = incoming.filter { !$0.isGapMarker }
         guard !incomingReal.isEmpty else {
@@ -620,15 +1005,28 @@ public final class MarkdownExporter {
             return MergeOutput(merged: incoming, addedMessages: incomingReal, upgradedCount: 0)
         }
 
-        let existingNorms = existingReal.map { TextSanitizer.normalizeForDedup($0.text) }
-        let incomingNorms = incomingReal.map { TextSanitizer.normalizeForDedup($0.text) }
+        let existingNorms = existingReal.map {
+            TextSanitizer.normalizeForDedup(alignRedactedPlaceholders ? Self.normalizePlaceholdersForMatch($0.text) : $0.text)
+        }
+        let incomingNorms = incomingReal.map {
+            TextSanitizer.normalizeForDedup(alignRedactedPlaceholders ? Self.normalizePlaceholdersForMatch($0.text) : $0.text)
+        }
 
-        func msgsMatch(_ a: ChatMessage, _ normA: String, _ b: ChatMessage, _ normB: String) -> Bool {
+        func msgsMatch(_ a: ChatMessage, _ normA: String, _ b: ChatMessage, _ normB: String, requireTimeCompat: Bool = false) -> Bool {
             if a.side != b.side { return false }
+            let aSender = alignRedactedPlaceholders ? Self.normalizePlaceholdersForMatch(a.sender) : a.sender
+            let bSender = alignRedactedPlaceholders ? Self.normalizePlaceholdersForMatch(b.sender) : b.sender
             let senderCompatible = a.side == .selfUser
-                || a.sender.caseInsensitiveCompare(b.sender) == .orderedSame
+                || aSender.caseInsensitiveCompare(bSender) == .orderedSame
                 || a.sender == "群成员" || b.sender == "群成员"
             guard senderCompatible else { return false }
+            if requireTimeCompat,
+               let ta = a.timeLabel, !ta.isEmpty,
+               let tb = b.timeLabel, !tb.isEmpty,
+               ta != tb
+            {
+                return false
+            }
             if normA == normB { return true }
             let shorter = normA.count <= normB.count ? normA : normB
             let longer = normA.count <= normB.count ? normB : normA
@@ -695,16 +1093,23 @@ public final class MarkdownExporter {
                     }
                 }
                 if allOk {
-                    var result: [ChatMessage] = Array(incomingReal.prefix(start))
+                    var remap: [String: String] = [:]
+                    if alignRedactedPlaceholders {
+                        for i in 0..<existingReal.count {
+                            Self.learnPlaceholderRemap(old: existingReal[i], new: incomingReal[start + i], into: &remap)
+                        }
+                    }
+                    let remappedIncoming = Self.applyPlaceholderRemap(remap, to: incomingReal)
+                    var result: [ChatMessage] = Array(remappedIncoming.prefix(start))
                     var upgrades = 0
                     for i in 0..<existingReal.count {
-                        let (m, didUpgrade) = mergePair(existingReal[i], incomingReal[start + i])
+                        let (m, didUpgrade) = mergePair(existingReal[i], remappedIncoming[start + i])
                         result.append(m)
                         if didUpgrade { upgrades += 1 }
                     }
-                    let tail = Array(incomingReal.dropFirst(start + existingReal.count))
+                    let tail = Array(remappedIncoming.dropFirst(start + existingReal.count))
                     result.append(contentsOf: tail)
-                    let added = Array(incomingReal.prefix(start)) + tail
+                    let added = Array(remappedIncoming.prefix(start)) + tail
                     return MergeOutput(merged: result, addedMessages: added, upgradedCount: upgrades)
                 }
             }
@@ -747,41 +1152,57 @@ public final class MarkdownExporter {
 
         if appendOverlap > 0 || prependOverlap > 0 {
             if appendOverlap >= prependOverlap {
+                var remap: [String: String] = [:]
+                if alignRedactedPlaceholders {
+                    for i in 0..<appendOverlap {
+                        let eIdx = existingReal.count - appendOverlap + i
+                        Self.learnPlaceholderRemap(old: existingReal[eIdx], new: incomingReal[i], into: &remap)
+                    }
+                }
+                let remappedIncoming = Self.applyPlaceholderRemap(remap, to: incomingReal)
                 var merged = existingReal
                 var upgrades = 0
                 for i in 0..<appendOverlap {
                     let eIdx = existingReal.count - appendOverlap + i
-                    let (m, didUpgrade) = mergePair(merged[eIdx], incomingReal[i])
+                    let (m, didUpgrade) = mergePair(merged[eIdx], remappedIncoming[i])
                     merged[eIdx] = m
                     if didUpgrade { upgrades += 1 }
                 }
-                let tail = Array(incomingReal.dropFirst(appendOverlap))
+                let tail = Array(remappedIncoming.dropFirst(appendOverlap))
                 merged.append(contentsOf: tail)
                 return MergeOutput(merged: merged, addedMessages: tail, upgradedCount: upgrades)
             } else {
+                var remap: [String: String] = [:]
+                if alignRedactedPlaceholders {
+                    for i in 0..<prependOverlap {
+                        let inIdx = incomingReal.count - prependOverlap + i
+                        Self.learnPlaceholderRemap(old: existingReal[i], new: incomingReal[inIdx], into: &remap)
+                    }
+                }
+                let remappedIncoming = Self.applyPlaceholderRemap(remap, to: incomingReal)
                 var merged = existingReal
                 var upgrades = 0
                 for i in 0..<prependOverlap {
-                    let inIdx = incomingReal.count - prependOverlap + i
-                    let (m, didUpgrade) = mergePair(merged[i], incomingReal[inIdx])
+                    let inIdx = remappedIncoming.count - prependOverlap + i
+                    let (m, didUpgrade) = mergePair(merged[i], remappedIncoming[inIdx])
                     merged[i] = m
                     if didUpgrade { upgrades += 1 }
                 }
-                let head = Array(incomingReal.prefix(incomingReal.count - prependOverlap))
+                let head = Array(remappedIncoming.prefix(remappedIncoming.count - prependOverlap))
                 merged.insert(contentsOf: head, at: 0)
                 return MergeOutput(merged: merged, addedMessages: head, upgradedCount: upgrades)
             }
         }
 
         // 5. Fallback for interleaved notification/OCR batches with slight interior overlap:
-        //    only append incoming messages not already present near the tail of existing.
+        //    only skip incoming messages matching an existing tail entry at a compatible timestamp.
         let recentWindowCount = min(existingReal.count, 30)
         let recentSlice = Array(existingReal.suffix(recentWindowCount))
         let recentNorms = Array(existingNorms.suffix(recentWindowCount))
         var genuinelyNew: [ChatMessage] = []
         for (idx, msg) in incomingReal.enumerated() {
             let alreadyRecent = zip(recentSlice, recentNorms).contains { eMsg, eNorm in
-                msgsMatch(eMsg, eNorm, msg, incomingNorms[idx])
+                msgsMatch(eMsg, eNorm, msg, incomingNorms[idx], requireTimeCompat: true)
             }
             if !alreadyRecent {
                 genuinelyNew.append(msg)
@@ -848,12 +1269,14 @@ public final class MarkdownExporter {
         // Extract latest message preview directly from the tail without parsing every historical line
         var latestPreview: String? = nil
         for rawLine in lines.reversed() {
+            if rawLine.hasPrefix("  ") { continue }
             let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("- **"), let closeRange = trimmed.range(of: "**: ") {
                 let senderStart = trimmed.index(trimmed.startIndex, offsetBy: 4)
                 let sender = String(trimmed[senderStart..<closeRange.lowerBound])
-                let body = TextSanitizer.singleLine(String(trimmed[closeRange.upperBound...]))
-                latestPreview = "\(sender): \(String(body.prefix(48)))"
+                let body = String(trimmed[closeRange.upperBound...])
+                let side: BubbleSide = (sender == "我") ? .selfUser : .peer
+                latestPreview = Self.formatSafePreview(sender: sender, side: side, body: body)
                 break
             }
         }
@@ -903,14 +1326,19 @@ public final class MarkdownExporter {
 
     private func atomicWrite(string: String, to destination: URL) throws {
         let dir = destination.deletingLastPathComponent()
-        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        if !fm.fileExists(atPath: dir.path) {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
         let tmp = dir.appendingPathComponent(".\(destination.lastPathComponent).tmp.\(UUID().uuidString)")
         let data = Data(string.utf8)
-        try data.write(to: tmp, options: .atomic)
-        if fm.fileExists(atPath: destination.path) {
-            _ = try fm.replaceItemAt(destination, withItemAt: tmp)
-        } else {
-            try fm.moveItem(at: tmp, to: destination)
+        guard fm.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        _ = chmod(tmp.path, 0o600)
+        if Darwin.rename(tmp.path, destination.path) != 0 {
+            let err = Darwin.errno
+            try? fm.removeItem(at: tmp)
+            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
         }
     }
 

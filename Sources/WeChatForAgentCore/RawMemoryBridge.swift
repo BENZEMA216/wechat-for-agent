@@ -2,8 +2,8 @@ import Foundation
 
 /// Optional opt-in bridge that forwards exported WeChat messages to a local Raw Memory engine
 /// (`http://127.0.0.1:8765/api/v2/events/batch`) strictly as `local_only` (fail-closed).
-public final class RawMemoryBridge {
-    private final class NoRedirects: NSObject, URLSessionTaskDelegate {
+public final class RawMemoryBridge: Sendable {
+    private final class NoRedirects: NSObject, URLSessionTaskDelegate, Sendable {
         func urlSession(
             _ session: URLSession,
             task: URLSessionTask,

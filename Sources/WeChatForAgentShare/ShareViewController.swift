@@ -150,6 +150,7 @@ final class ShareAttachmentImporter: @unchecked Sendable {
         itemsDir = stagingDir.appendingPathComponent(ShareInboxConstants.itemsDirectoryName, isDirectory: true)
     }
 
+    @MainActor
     func importAll(_ providers: [NSItemProvider]) async throws -> [ShareManifestItem] {
         var results: [ShareManifestItem] = []
         var lastError: Error?
@@ -167,13 +168,19 @@ final class ShareAttachmentImporter: @unchecked Sendable {
         return results
     }
 
+    @MainActor
     private func importOne(_ provider: NSItemProvider) async throws -> ShareManifestItem? {
         let registered = provider.registeredTypeIdentifiers
 
         // 1. File URL (WeChat "转发到其他应用" ZIP, Finder files): keeps the original filename.
-        if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
-           let item = try? await importFileURL(provider) {
-            return item
+        if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            do {
+                return try await importFileURL(provider)
+            } catch ShareImportError.tooLarge(let limit) {
+                throw ShareImportError.tooLarge(limit: limit)
+            } catch {
+                // Fall through to data/text representations only for non-size errors.
+            }
         }
 
         // 2. Any data-backed representation (zip, image, pdf, generic data).
@@ -183,8 +190,12 @@ final class ShareAttachmentImporter: @unchecked Sendable {
         }
         let preferred = dataTypes.sorted { rank($0) < rank($1) }
         for typeID in preferred {
-            if let item = try? await importFileRepresentation(provider, typeIdentifier: typeID) {
-                return item
+            do {
+                return try await importFileRepresentation(provider, typeIdentifier: typeID)
+            } catch ShareImportError.tooLarge(let limit) {
+                throw ShareImportError.tooLarge(limit: limit)
+            } catch {
+                // Try next representation.
             }
         }
 
@@ -209,6 +220,7 @@ final class ShareAttachmentImporter: @unchecked Sendable {
 
     // MARK: Loaders
 
+    @MainActor
     private func importFileURL(_ provider: NSItemProvider) async throws -> ShareManifestItem {
         let url: URL = try await withCheckedThrowingContinuation { continuation in
             provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, error in
@@ -238,6 +250,7 @@ final class ShareAttachmentImporter: @unchecked Sendable {
         return try copyFile(at: url, originalName: url.lastPathComponent, typeIdentifier: typeID)
     }
 
+    @MainActor
     private func importFileRepresentation(_ provider: NSItemProvider, typeIdentifier: String) async throws -> ShareManifestItem {
         let suggested = provider.suggestedName
         return try await withCheckedThrowingContinuation { continuation in
@@ -259,6 +272,7 @@ final class ShareAttachmentImporter: @unchecked Sendable {
         }
     }
 
+    @MainActor
     private func importText(_ provider: NSItemProvider, typeIdentifier: String) async throws -> ShareManifestItem {
         let text: String = try await withCheckedThrowingContinuation { continuation in
             provider.loadItem(forTypeIdentifier: typeIdentifier, options: nil) { item, error in
@@ -296,6 +310,13 @@ final class ShareAttachmentImporter: @unchecked Sendable {
         totalBytes += bytes
     }
 
+    private func refund(_ bytes: Int64) {
+        guard bytes > 0 else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        totalBytes = max(0, totalBytes - bytes)
+    }
+
     private func reserve(bytes: Int64, originalName: String) throws -> (URL, String) {
         try charge(bytes)
         lock.lock()
@@ -322,6 +343,7 @@ final class ShareAttachmentImporter: @unchecked Sendable {
         let dst = open(destination.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard dst >= 0 else { throw ShareImportError.unreadable("create \(name) (errno \(errno))") }
         var written: Int64 = 0
+        var charged: Int64 = 0
         do {
             defer { close(dst) }
             let chunkSize = 1 << 20
@@ -335,6 +357,7 @@ final class ShareAttachmentImporter: @unchecked Sendable {
                 }
                 if n == 0 { break }
                 try charge(Int64(n))
+                charged += Int64(n)
                 var offset = 0
                 while offset < n {
                     let w = write(dst, buffer.advanced(by: offset), n - offset)
@@ -349,6 +372,7 @@ final class ShareAttachmentImporter: @unchecked Sendable {
             _ = fchmod(dst, 0o600)
         } catch {
             _ = unlink(destination.path)
+            refund(charged)
             throw error
         }
         let finalSize = written
@@ -361,9 +385,13 @@ final class ShareAttachmentImporter: @unchecked Sendable {
     }
 
     private func writeData(_ data: Data, originalName: String, typeIdentifier: String) throws -> ShareManifestItem {
-        let (destination, name) = try reserve(bytes: Int64(data.count), originalName: originalName)
+        let byteCount = Int64(data.count)
+        let (destination, name) = try reserve(bytes: byteCount, originalName: originalName)
         let fd = open(destination.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw ShareImportError.unreadable("create \(name) (errno \(errno))") }
+        guard fd >= 0 else {
+            refund(byteCount)
+            throw ShareImportError.unreadable("create \(name) (errno \(errno))")
+        }
         defer { close(fd) }
         let ok = data.withUnsafeBytes { raw -> Bool in
             guard var base = raw.baseAddress else { return true }
@@ -378,13 +406,15 @@ final class ShareAttachmentImporter: @unchecked Sendable {
         }
         guard ok else {
             _ = unlink(destination.path)
+            refund(byteCount)
             throw ShareImportError.unreadable("write \(name)")
         }
+        _ = fchmod(fd, 0o600)
         return ShareManifestItem(
             relativePath: "\(ShareInboxConstants.itemsDirectoryName)/\(name)",
             originalFilename: originalName,
             typeIdentifier: typeIdentifier,
-            byteSize: Int64(data.count)
+            byteSize: byteCount
         )
     }
 
@@ -394,6 +424,7 @@ final class ShareAttachmentImporter: @unchecked Sendable {
         let last = (raw as NSString).lastPathComponent
         let forbidden = CharacterSet(charactersIn: "/:\\\0").union(.controlCharacters).union(.newlines)
         var cleaned = String(String.UnicodeScalarView(last.unicodeScalars.map { forbidden.contains($0) ? "_" : $0 }))
+        cleaned = cleaned.trimmingCharacters(in: .whitespaces)
         while cleaned.hasPrefix(".") { cleaned.removeFirst() }
         cleaned = cleaned.trimmingCharacters(in: .whitespaces)
         if cleaned.isEmpty { cleaned = "attachment" }

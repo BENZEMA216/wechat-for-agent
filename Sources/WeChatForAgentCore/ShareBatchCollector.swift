@@ -85,6 +85,26 @@ public final class ShareBatchCollector: @unchecked Sendable {
         lock.withLock { Self.effectiveTitle(override: _sessionTitleOverride, batches: _batches) }
     }
 
+    public var distinctNonGenericTitles: [String] {
+        lock.withLock {
+            var seen = Set<String>()
+            var result: [String] = []
+            for batch in _batches {
+                let cleaned = TextSanitizer.sanitize(batch.title, as: .title)
+                guard !cleaned.isEmpty, !ParsedNativeForward.isGenericTitle(cleaned) else { continue }
+                let key = cleaned.lowercased()
+                if seen.insert(key).inserted {
+                    result.append(cleaned)
+                }
+            }
+            return result
+        }
+    }
+
+    public var hasMixedChats: Bool {
+        distinctNonGenericTitles.count > 1
+    }
+
     @discardableResult
     public func appendBatch(_ parsed: ParsedNativeForward, batchID: String, receivedAt: Date = Date()) -> CollectedShareBatch {
         let visible = parsed.messages.filter { !$0.isGapMarker }
@@ -229,6 +249,31 @@ public final class ShareBatchCollector: @unchecked Sendable {
         }
         var remaining = Array(incoming.dropFirst(overlap))
         var dropped = overlap
+
+        // Interior subset dedup for fallback batches lacking `timestampMs`:
+        // if the entire incoming slice already appears contiguously in `mergedReal`, drop it.
+        if overlap == 0,
+           !remaining.isEmpty,
+           remaining.count <= mergedReal.count,
+           remaining.allSatisfy({ $0.timestampMs == nil })
+        {
+            let maxStart = mergedReal.count - remaining.count
+            var isContiguousSubset = false
+            for start in 0...maxStart {
+                var matched = true
+                for j in 0..<remaining.count where !sameMessage(mergedReal[start + j], remaining[j]) {
+                    matched = false
+                    break
+                }
+                if matched {
+                    isContiguousSubset = true
+                    break
+                }
+            }
+            if isContiguousSubset {
+                return (merged, dropped + remaining.count)
+            }
+        }
 
         // Time-window multiset dedup for partially overlapping / reordered selections.
         if let windowStart = remaining.compactMap(\.timestampMs).min(),

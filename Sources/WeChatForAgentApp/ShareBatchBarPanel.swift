@@ -10,8 +10,25 @@ final class ShareBatchBarPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
+    private final class ObserverHolder: @unchecked Sendable {
+        var observer: NSObjectProtocol?
+
+        func remove() {
+            guard let obs = observer else { return }
+            observer = nil
+            if Thread.isMainThread {
+                NotificationCenter.default.removeObserver(obs)
+            } else {
+                let box = ObsBox(value: obs)
+                DispatchQueue.main.async { NotificationCenter.default.removeObserver(box.value) }
+            }
+        }
+
+        private struct ObsBox: @unchecked Sendable { let value: NSObjectProtocol }
+    }
+
     private var hasBeenPositioned = false
-    private var frameObserver: NSObjectProtocol?
+    private let frameObserverHolder = ObserverHolder()
 
     init(contentView: NSView) {
         super.init(
@@ -34,7 +51,7 @@ final class ShareBatchBarPanel: NSPanel {
         animationBehavior = .utilityWindow
         self.contentView = contentView
         contentView.postsFrameChangedNotifications = true
-        frameObserver = NotificationCenter.default.addObserver(
+        frameObserverHolder.observer = NotificationCenter.default.addObserver(
             forName: NSView.frameDidChangeNotification,
             object: contentView,
             queue: .main
@@ -46,9 +63,7 @@ final class ShareBatchBarPanel: NSPanel {
     }
 
     deinit {
-        if let frameObserver {
-            NotificationCenter.default.removeObserver(frameObserver)
-        }
+        frameObserverHolder.remove()
     }
 
     /// Shows the bar without activating the app. Positions it bottom-center on first show only,

@@ -1,5 +1,5 @@
 import AppKit
-import ApplicationServices
+@preconcurrency import ApplicationServices
 import CoreGraphics
 import Foundation
 
@@ -15,11 +15,22 @@ public struct WeChatWindowInfo: Equatable, Sendable {
 public enum CaptureBoundary {
     public static let chatBundleID = "com.tencent.xinWeChat"
 
-    private static let ignoredTitles: [String] = [
+    private static let ignoredExactTitles: Set<String> = [
         "朋友圈", "视频号", "小程序", "图片查看", "图片与视频", "文件预览",
         "设置", "偏好设置", "登录", "微信登录", "语音通话", "视频通话",
         "moments", "channels", "mini program", "settings", "preferences",
     ]
+    private static let ignoredTitlePrefixes: [String] = [
+        "图片查看", "图片与视频", "文件预览", "微信登录",
+        "设置 -", "设置-", "偏好设置 -", "偏好设置-",
+    ]
+
+    static func isIgnoredWindowTitle(_ title: String) -> Bool {
+        let lower = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        if ignoredExactTitles.contains(lower) { return true }
+        return ignoredTitlePrefixes.contains(where: { lower.hasPrefix($0) })
+    }
 
     public static func hasScreenCapturePermission() -> Bool {
         CGPreflightScreenCaptureAccess()
@@ -96,8 +107,7 @@ public enum CaptureBoundary {
                 continue
             }
             let title = (item[kCGWindowName as String] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let lower = title.lowercased()
-            if ignoredTitles.contains(where: { lower == $0 || lower.contains($0) }) {
+            if isIgnoredWindowTitle(title) {
                 continue
             }
             return WeChatWindowInfo(

@@ -162,17 +162,20 @@ public final class UnifiedWeChatRepository: Sendable {
         guard !trimmed.isEmpty else { return nil }
         let all = listSessions(settings: settings)
         let lower = trimmed.lowercased()
-        let targetNorm = TextSanitizer.normalizeTitle(trimmed).lowercased()
-        let targetSlug = Self.sessionMergeKey(for: trimmed)
+        let targetKey = Self.sessionMergeKey(for: trimmed)
+        let targetNormLower = targetKey.lowercased()
 
-        if let exact = all.first(where: { $0.title.lowercased() == lower }) {
+        if let exact = all.first(where: { $0.title == trimmed }) {
             return exact
         }
-        if let normMatch = all.first(where: { TextSanitizer.normalizeTitle($0.title).lowercased() == targetNorm }) {
-            return normMatch
+        if let keyMatch = all.first(where: { Self.sessionMergeKey(for: $0.title) == targetKey }) {
+            return keyMatch
         }
-        if let slugMatch = all.first(where: { Self.sessionMergeKey(for: $0.title) == targetSlug }) {
-            return slugMatch
+        if let exactCI = all.first(where: { $0.title.lowercased() == lower }) {
+            return exactCI
+        }
+        if let normCI = all.first(where: { Self.sessionMergeKey(for: $0.title).lowercased() == targetNormLower }) {
+            return normCI
         }
         return all.first(where: { $0.title.lowercased().contains(lower) })
     }
@@ -552,8 +555,7 @@ public final class UnifiedWeChatRepository: Sendable {
 
     private static func sessionMergeKey(for title: String) -> String {
         let norm = TextSanitizer.normalizeTitle(title)
-        let base = norm.isEmpty ? title : norm
-        return TextSanitizer.safeFileSlug(for: base).lowercased()
+        return norm.isEmpty ? TextSanitizer.singleLine(title) : norm
     }
 
     private static func chatMatchesFilter(_ chatTitle: String, filter: String) -> Bool {
@@ -561,8 +563,8 @@ public final class UnifiedWeChatRepository: Sendable {
         if chatTitle.lowercased().contains(lowerFilter) { return true }
         let normTitle = TextSanitizer.normalizeTitle(chatTitle).lowercased()
         let normFilter = TextSanitizer.normalizeTitle(filter).lowercased()
-        if normTitle.contains(normFilter) { return true }
-        return sessionMergeKey(for: chatTitle) == sessionMergeKey(for: filter)
+        if !normFilter.isEmpty && normTitle.contains(normFilter) { return true }
+        return sessionMergeKey(for: chatTitle).lowercased() == sessionMergeKey(for: filter).lowercased()
     }
 
     private static func searchWithinMessages(

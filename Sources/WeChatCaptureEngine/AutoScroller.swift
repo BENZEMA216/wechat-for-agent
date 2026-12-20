@@ -12,17 +12,21 @@ public final class AutoScroller {
     public struct StepContext: Sendable {
         public let windowFrame: CGRect
         public let paneLeft: Double
+        public let paneRight: Double
         public let inputFloor: Double
 
-        public init(windowFrame: CGRect, paneLeft: Double, inputFloor: Double) {
+        public init(windowFrame: CGRect, paneLeft: Double, paneRight: Double = 1.0, inputFloor: Double) {
             self.windowFrame = windowFrame
             self.paneLeft = paneLeft
+            self.paneRight = paneRight
             self.inputFloor = inputFloor
         }
 
-        /// Quartz top-left global screen point squarely inside the chat messages canvas.
+        /// Quartz top-left global screen point squarely inside the chat messages canvas
+        /// (bounded by `[paneLeft, paneRight]` so an open right-side drawer is never targeted).
         public var scrollPoint: CGPoint {
-            let paneCenterRatio = paneLeft + (1.0 - paneLeft) * 0.55
+            let clampedRight = max(paneLeft + 0.15, min(1.0, paneRight))
+            let paneCenterRatio = paneLeft + (clampedRight - paneLeft) * 0.50
             let chatTopRatio = 0.16
             let chatBottomRatio = max(chatTopRatio + 0.15, 1.0 - inputFloor - 0.06)
             let midYRatio = (chatTopRatio + chatBottomRatio) / 2.0
@@ -32,17 +36,41 @@ public final class AutoScroller {
             )
         }
 
-        /// Scroll distance in pixels (~52% of visible message height) to guarantee ~45% overlap for stitching.
+        /// Scroll distance in pixels (~50% of visible message height) to guarantee ~50% overlap for stitching,
+        /// scaling cleanly down to 80px on compact/short windows.
         public var stepScrollPixels: Int32 {
             let visibleChatRatio = max(0.25, 0.875 - inputFloor)
             let visibleHeightPx = Double(windowFrame.height) * visibleChatRatio
-            return Int32(max(140.0, min(520.0, visibleHeightPx * 0.52)))
+            return Int32(max(80.0, min(520.0, visibleHeightPx * 0.50)))
+        }
+    }
+
+    private final class MonitorBag: @unchecked Sendable {
+        var monitors: [Any] = []
+
+        func removeAll() {
+            guard !monitors.isEmpty else { return }
+            if Thread.isMainThread {
+                performRemoveOnMain()
+            } else {
+                DispatchQueue.main.async {
+                    self.performRemoveOnMain()
+                }
+            }
+        }
+
+        private func performRemoveOnMain() {
+            let toRemove = monitors
+            monitors.removeAll()
+            for monitor in toRemove {
+                NSEvent.removeMonitor(monitor)
+            }
         }
     }
 
     private static let syntheticEventTag: Int64 = 0x5243_5741 // 'RCWA'
 
-    private var eventMonitors: [Any] = []
+    private let monitorBag = MonitorBag()
     private var userIntervenedFlag = false
     private var cancelFlag = false
     private var anchorPoint: CGPoint?
@@ -55,9 +83,7 @@ public final class AutoScroller {
     public init() {}
 
     deinit {
-        for monitor in eventMonitors {
-            NSEvent.removeMonitor(monitor)
-        }
+        monitorBag.removeAll()
     }
 
     public func resetForSession() {
@@ -79,15 +105,16 @@ public final class AutoScroller {
     public var didUserIntervene: Bool { userIntervenedFlag }
 
     /// Call with the stitcher's observed direction after a scroll step; flips wheel sign if step 1 scrolled downward.
+    /// Locks calibration ONLY on verified overlap (`.up` / `.down`), never on `.gapUp`/`.gapDown` fallback guesses.
     public func observeStitchDirection(_ direction: TimelineStitcher.ScrollDirection) {
         guard !hasCalibratedDirection else { return }
         switch direction {
-        case .up, .gapUp:
+        case .up:
             hasCalibratedDirection = true
-        case .down, .gapDown:
+        case .down:
             isInvertedSign.toggle()
             hasCalibratedDirection = true
-        case .initial, .unchanged:
+        case .initial, .unchanged, .gapUp, .gapDown:
             break
         }
     }
@@ -133,15 +160,12 @@ public final class AutoScroller {
             }
         }
         if let globalMonitor {
-            eventMonitors.append(globalMonitor)
+            monitorBag.monitors.append(globalMonitor)
         }
     }
 
     public func stopMonitoringUserIntervention() {
-        for monitor in eventMonitors {
-            NSEvent.removeMonitor(monitor)
-        }
-        eventMonitors.removeAll()
+        monitorBag.removeAll()
         anchorPoint = nil
         suppressMoveMonitorUntil = 0
     }
@@ -177,7 +201,7 @@ public final class AutoScroller {
             }
         }
 
-        if eventMonitors.isEmpty {
+        if monitorBag.monitors.isEmpty {
             beginMonitoringUserIntervention(at: target)
         }
 

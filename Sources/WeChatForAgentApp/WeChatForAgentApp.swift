@@ -260,9 +260,10 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
         appState.collector.$currentWeChatWindowTitle
             .removeDuplicates()
             .sink { [weak self] title in
-                guard let self, let title, !title.isEmpty else { return }
-                if self.dockController.viewModel.currentChatTitle != title {
-                    self.dockController.viewModel.currentChatTitle = title
+                guard let self else { return }
+                let next = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if self.dockController.viewModel.currentChatTitle != next {
+                    self.dockController.viewModel.currentChatTitle = next
                 }
             }
             .store(in: &cancellables)

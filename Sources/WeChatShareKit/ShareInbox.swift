@@ -257,11 +257,32 @@ public struct ShareInboxPaths: Sendable {
     /// In a sandboxed process `FileManager.homeDirectoryForCurrentUser` and `$HOME` point at
     /// `~/Library/Containers/<bundle-id>/Data`; `getpwuid(getuid())` returns `/Users/<user>`.
     public static func realUserHomeDirectory() -> URL {
-        if let pw = getpwuid(getuid()), let dir = pw.pointee.pw_dir {
-            let path = String(cString: dir)
-            if !path.isEmpty {
-                return URL(fileURLWithPath: path, isDirectory: true)
+        let uid = getuid()
+        let initialBufSize = max(Int(sysconf(_SC_GETPW_R_SIZE_MAX)), 16384)
+        var bufSize = initialBufSize
+        while bufSize <= 1 << 20 {
+            var pwd = passwd()
+            var result: UnsafeMutablePointer<passwd>? = nil
+            var buffer = [CChar](repeating: 0, count: bufSize)
+            let lookup: (rc: Int32, path: String?) = buffer.withUnsafeMutableBufferPointer { ptr in
+                let rc = getpwuid_r(uid, &pwd, ptr.baseAddress, bufSize, &result)
+                guard rc == 0, let pw = result, let dir = pw.pointee.pw_dir else {
+                    return (rc, nil)
+                }
+                // Copy pw_dir into a Swift String BEFORE `buffer` leaves scope (prevents lifetime-shortening UAF).
+                return (0, String(cString: dir))
             }
+            if lookup.rc == 0 {
+                if let path = lookup.path, !path.isEmpty {
+                    return URL(fileURLWithPath: path, isDirectory: true)
+                }
+                break
+            }
+            if lookup.rc == ERANGE {
+                bufSize *= 2
+                continue
+            }
+            break
         }
         // Fallback: strip a sandbox container suffix if present.
         let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -415,13 +436,24 @@ public struct ShareInboxPaths: Sendable {
     }
 
     static func makeDirectory(_ url: URL) throws {
-        let fm = FileManager.default
-        var isDir: ObjCBool = false
-        if fm.fileExists(atPath: url.path, isDirectory: &isDir) {
-            if isDir.boolValue { return }
-            throw ShareInboxError.posix(operation: "mkdir", path: url.path, code: EEXIST)
+        var st = stat()
+        if lstat(url.path, &st) == 0 {
+            let fileType = st.st_mode & S_IFMT
+            guard fileType == S_IFDIR else {
+                throw fileType == S_IFLNK
+                    ? ShareInboxError.unsafeItemPath(url.lastPathComponent)
+                    : ShareInboxError.posix(operation: "mkdir", path: url.path, code: EEXIST)
+            }
+            if chmod(url.path, 0o700) != 0 {
+                throw ShareInboxError.posix(operation: "chmod", path: url.path, code: errno)
+            }
+            return
         }
+        let fm = FileManager.default
         try fm.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        if chmod(url.path, 0o700) != 0 {
+            throw ShareInboxError.posix(operation: "chmod", path: url.path, code: errno)
+        }
     }
 
     static func writeFile(_ data: Data, to url: URL, mode: mode_t) throws {

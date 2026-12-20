@@ -71,7 +71,7 @@ private enum CLIError: Error, LocalizedError {
 }
 
 private enum WeChatContextCLI {
-    static let version = "0.5.3"
+    static let version = "0.5.4"
 
     static func run(arguments: [String]) -> Int32 {
         let args = Array(arguments.dropFirst())
@@ -309,13 +309,23 @@ private enum WeChatContextCLI {
 
         let rawSessions = repo.listSessions(settings: settings, query: query, limit: limit)
         let effectiveRedaction: RedactionOptions = forceRedact ? .allEnabled : settings.defaultRedaction
-        let sessions: [ExportedChatSummary]
+        let sessions: [(summary: ExportedChatSummary, safeToExposePath: Bool)]
         if effectiveRedaction.enabled {
             let redactor = PrivacyRedactor()
+            let exporter = MarkdownExporter()
             sessions = rawSessions.map { s in
                 var messages: [ChatMessage] = []
-                if let preview = s.latestPreview, !preview.isEmpty {
-                    messages.append(ChatMessage(sender: "preview", side: .peer, text: preview))
+                // Always load and redact the FULL untrimmed last message before truncating to 48 chars,
+                // preventing truncated secret prefixes (e.g. `gho_...` cut mid-token) from leaking,
+                // including when an archive was previously exported with partial redaction options.
+                let fullLast: ChatMessage?
+                if s.origin == .localArchive && !settings.rawMemoryHubEnabled && settings.externalSourceDirs.isEmpty {
+                    fullLast = exporter.loadLatestMessage(fromArchivedFile: s.fileURL)
+                } else {
+                    fullLast = repo.loadMessages(for: s, settings: settings, scope: .all, limit: 1).last
+                }
+                if let fullLast {
+                    messages.append(fullLast)
                 }
                 let draft = ChatSessionDraft(
                     title: s.title,
@@ -325,26 +335,37 @@ private enum WeChatContextCLI {
                     exportedAt: s.exportedAt
                 )
                 let (redactedDraft, stats) = redactor.redact(draft, options: effectiveRedaction)
+                let (_, pathStats) = redactor.redactText(s.relativePath, options: effectiveRedaction)
                 var copy = s
                 copy.title = redactedDraft.title
                 if let first = redactedDraft.messages.first {
-                    copy.latestPreview = first.text
+                    copy.latestPreview = MarkdownExporter.formatSafePreview(
+                        sender: first.sender,
+                        side: first.side,
+                        body: first.text
+                    )
+                } else {
+                    // Fail closed: never expose a pre-truncated preview when the full message couldn't be read.
+                    copy.latestPreview = nil
                 }
+                let safePath = (s.origin == .localArchive) && s.redacted && stats.total == 0 && pathStats.total == 0
                 if stats.total > 0 {
                     copy.redacted = true
-                    if copy.origin == .rawMemoryHub {
-                        copy.relativePath = "raw-memory://\(TextSanitizer.safeFileSlug(for: copy.title))"
-                    }
                 }
-                return copy
+                if !safePath {
+                    let prefix = copy.origin == .rawMemoryHub ? "raw-memory://" : "redacted://"
+                    copy.relativePath = "\(prefix)\(TextSanitizer.safeFileSlug(for: copy.title))"
+                }
+                return (copy, safePath)
             }
         } else {
-            sessions = rawSessions
+            sessions = rawSessions.map { ($0, $0.origin != .rawMemoryHub) }
         }
 
         if overrides.jsonOutput {
-            let items = sessions.map { s in
-                ChatsJSONOutput.Item(
+            let items = sessions.map { entry in
+                let s = entry.summary
+                return ChatsJSONOutput.Item(
                     title: s.title,
                     origin: s.origin.rawValue,
                     source: s.source.rawValue,
@@ -355,7 +376,7 @@ private enum WeChatContextCLI {
                     dateRange: s.dateRange,
                     latestPreview: s.latestPreview,
                     relativePath: s.relativePath,
-                    filePath: s.origin == .rawMemoryHub ? nil : s.fileURL.path
+                    filePath: entry.safeToExposePath ? s.fileURL.path : nil
                 )
             }
             try printJSON(ChatsJSONOutput(count: items.count, chats: items))
@@ -368,7 +389,8 @@ private enum WeChatContextCLI {
         }
 
         var lines: [String] = ["Found \(sessions.count) chat(s):"]
-        for (idx, chat) in sessions.enumerated() {
+        for (idx, entry) in sessions.enumerated() {
+            let chat = entry.summary
             let kind = chat.isGroup ? "群聊" : "私聊"
             let ts = formatDisplayDate(chat.exportedAt)
             let preview = chat.latestPreview.map { " — \($0)" } ?? ""
@@ -453,10 +475,17 @@ private enum WeChatContextCLI {
         let (processedDraft, redactionStats) = PrivacyRedactor().redact(draft, options: redaction)
 
         if overrides.jsonOutput {
+            let (_, pathStats) = redaction.enabled
+                ? PrivacyRedactor().redactText(session.fileURL.lastPathComponent, options: redaction)
+                : ("", RedactionStats())
+            let safeFilePath: String? = (session.origin == .rawMemoryHub
+                || (redaction.enabled && (!session.redacted || redactionStats.total > 0 || pathStats.total > 0)))
+                ? nil
+                : session.fileURL.path
             let payload = ReadJSONOutput(
                 title: processedDraft.title,
                 origin: session.origin.rawValue,
-                filePath: session.origin == .rawMemoryHub ? nil : session.fileURL.path,
+                filePath: safeFilePath,
                 count: processedDraft.messages.count,
                 redacted: redaction.enabled && redactionStats.total > 0,
                 redactionStats: redactionStats,
@@ -556,10 +585,10 @@ private enum WeChatContextCLI {
                 let newMatch = msgs[beforeCount]
                 let newAfter = Array(msgs.dropFirst(beforeCount + 1))
                 return ChatSearchHit(
-                    id: hit.id,
+                    id: "\(hit.origin.rawValue):\(TextSanitizer.safeFileSlug(for: redactedDraft.title)):\(newMatch.id)",
                     chatTitle: redactedDraft.title,
                     origin: hit.origin,
-                    fileURL: hit.fileURL,
+                    fileURL: nil,
                     match: newMatch,
                     contextBefore: newBefore,
                     contextAfter: newAfter

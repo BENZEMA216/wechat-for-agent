@@ -1,0 +1,1402 @@
+import AppKit
+import CoreGraphics
+import XCTest
+@testable import WeChatCaptureEngine
+@testable import WeChatForAgentCore
+
+/// Permanent regression test suite covering visual OCR scale/theme matrices, rich-media & adversarial
+/// screenshot/sticker filtering, window geometry extremes (ultra-wide, compact, popout, right drawer),
+/// TimelineStitcher invariants, AmbientWeChatCollector backfill math, AutoScroller calibration, and CaptureBoundary.
+final class OCRQARegressionTests: XCTestCase {
+
+    // MARK: - Synthetic Multi-Theme, Multi-Scale macOS WeChat Window Renderer
+
+    private struct QATheme {
+        let name: String
+        let sidebarBG: NSColor
+        let canvasBG: NSColor
+        let headerLine: NSColor
+        let inputLine: NSColor
+        let peerBubbleBG: NSColor
+        let selfBubbleBG: NSColor
+        let cardBG: NSColor
+        let quoteBG: NSColor
+        let drawerBG: NSColor
+        let drawerDivider: NSColor
+        let headerText: NSColor
+        let peerText: NSColor
+        let selfText: NSColor
+        let mutedText: NSColor
+        let linkBlue: NSColor
+        let isDark: Bool
+
+        static let wechat421Light = QATheme(
+            name: "4.2.1-Light",
+            sidebarBG: rgb(230, 230, 232),
+            canvasBG: rgb(250, 250, 250),      // #FAFAFA
+            headerLine: rgb(238, 238, 238),
+            inputLine: rgb(224, 224, 224),
+            peerBubbleBG: rgb(238, 238, 240),  // #EEEEF0
+            selfBubbleBG: rgb(157, 242, 159),  // #9DF29F
+            cardBG: rgb(255, 255, 255),        // #FFFFFF
+            quoteBG: rgb(232, 232, 234),       // #E8E8EA
+            drawerBG: rgb(255, 255, 255),      // #FFFFFF
+            drawerDivider: rgb(230, 230, 230),
+            headerText: rgb(26, 26, 27),
+            peerText: rgb(24, 24, 24),
+            selfText: rgb(20, 20, 20),
+            mutedText: rgb(145, 145, 148),
+            linkBlue: rgb(87, 107, 149),       // #576B95
+            isDark: false
+        )
+
+        static let wechat421Dark = QATheme(
+            name: "4.2.1-Dark",
+            sidebarBG: rgb(34, 34, 36),
+            canvasBG: rgb(25, 25, 25),         // #191919
+            headerLine: rgb(46, 46, 48),
+            inputLine: rgb(46, 46, 48),
+            peerBubbleBG: rgb(44, 44, 44),     // #2C2C2C
+            selfBubbleBG: rgb(62, 181, 117),   // #3EB575
+            cardBG: rgb(44, 44, 44),           // #2C2C2C
+            quoteBG: rgb(38, 38, 38),          // #262626
+            drawerBG: rgb(36, 36, 38),         // #242426
+            drawerDivider: rgb(52, 52, 54),
+            headerText: rgb(236, 236, 238),
+            peerText: rgb(232, 232, 234),
+            selfText: rgb(18, 18, 18),
+            mutedText: rgb(138, 138, 142),
+            linkBlue: rgb(82, 139, 255),       // #528BFF
+            isDark: true
+        )
+
+        static let wechat3xLight = QATheme(
+            name: "3.x-Light",
+            sidebarBG: rgb(232, 231, 230),
+            canvasBG: rgb(245, 245, 245),      // #F5F5F5
+            headerLine: rgb(231, 231, 231),
+            inputLine: rgb(224, 224, 224),
+            peerBubbleBG: rgb(255, 255, 255),  // #FFFFFF
+            selfBubbleBG: rgb(149, 236, 105),  // #95EC69
+            cardBG: rgb(255, 255, 255),
+            quoteBG: rgb(230, 230, 230),       // #E6E6E6
+            drawerBG: rgb(255, 255, 255),
+            drawerDivider: rgb(230, 230, 230),
+            headerText: rgb(24, 24, 24),
+            peerText: rgb(24, 24, 24),
+            selfText: rgb(20, 20, 20),
+            mutedText: rgb(150, 150, 150),
+            linkBlue: rgb(87, 107, 149),
+            isDark: false
+        )
+
+        static func rgb(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat) -> NSColor {
+            NSColor(srgbRed: r / 255.0, green: g / 255.0, blue: b / 255.0, alpha: 1)
+        }
+    }
+
+    private struct RenderConfig {
+        var title: String
+        var theme: QATheme = .wechat421Light
+        var scale: CGFloat = 2.0
+        var logicalWidth: CGFloat = 1200
+        var logicalHeight: CGFloat = 800
+        var sidebarWidth: CGFloat = 300
+        var headerHeight: CGFloat = 66
+        var inputHeight: CGFloat = 180
+        var rightDrawerWidth: CGFloat = 0
+        var inputDraftText: String? = nil
+        var drawSidebarText: Bool = true
+        var titleSuffixBell: Bool = false
+    }
+
+    private final class CanvasDrawer {
+        let cfg: RenderConfig
+        let paneX: CGFloat
+        let paneW: CGFloat
+        let chatTopY: CGFloat
+        let chatBottomY: CGFloat
+        var cursorY: CGFloat
+
+        init(cfg: RenderConfig) {
+            self.cfg = cfg
+            self.paneX = cfg.sidebarWidth
+            self.paneW = cfg.logicalWidth - cfg.sidebarWidth - cfg.rightDrawerWidth
+            self.chatTopY = cfg.headerHeight
+            self.chatBottomY = cfg.logicalHeight - cfg.inputHeight
+            self.cursorY = cfg.headerHeight + 18
+        }
+
+        func topRect(_ x: CGFloat, _ yTop: CGFloat, _ w: CGFloat, _ h: CGFloat) -> NSRect {
+            NSRect(x: x, y: cfg.logicalHeight - yTop - h, width: w, height: h)
+        }
+
+        func drawTimeDivider(_ label: String) {
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 12),
+                .foregroundColor: cfg.theme.mutedText,
+            ]
+            let sz = (label as NSString).size(withAttributes: attrs)
+            (label as NSString).draw(
+                in: topRect(paneX + (paneW - sz.width) / 2, cursorY, sz.width + 6, sz.height + 2),
+                withAttributes: attrs
+            )
+            cursorY += sz.height + 16
+        }
+
+        func drawSystemNotice(_ text: String, leftAlignedNearEdge: Bool = false) {
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 12),
+                .foregroundColor: cfg.theme.mutedText,
+            ]
+            let sz = (text as NSString).size(withAttributes: attrs)
+            let x = leftAlignedNearEdge ? (paneX + 80) : (paneX + (paneW - sz.width) / 2)
+            (text as NSString).draw(
+                in: topRect(x, cursorY, sz.width + 8, sz.height + 2),
+                withAttributes: attrs
+            )
+            cursorY += sz.height + 14
+        }
+
+        @discardableResult
+        func drawPeerBubble(
+            sender: String? = nil,
+            text: String,
+            textColor: NSColor? = nil,
+            fontSize: CGFloat = 14.5,
+            maxWidth: CGFloat? = nil,
+            atY: CGFloat? = nil,
+            gapAfter: CGFloat = 14
+        ) -> CGRect {
+            let startY = atY ?? cursorY
+            var y = startY
+            let avatarRect = topRect(paneX + 20, y, 34, 34)
+            NSColor(srgbRed: 0.35, green: 0.55, blue: 0.78, alpha: 1).setFill()
+            NSBezierPath(roundedRect: avatarRect, xRadius: 5, yRadius: 5).fill()
+
+            let bubbleLeft = paneX + 66
+            if let sender {
+                let sAttrs: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.systemFont(ofSize: 11.5),
+                    .foregroundColor: cfg.theme.mutedText,
+                ]
+                let sSz = (sender as NSString).size(withAttributes: sAttrs)
+                (sender as NSString).draw(
+                    in: topRect(bubbleLeft + 2, y, sSz.width + 8, sSz.height + 2),
+                    withAttributes: sAttrs
+                )
+                y += sSz.height + 5
+            }
+
+            let para = NSMutableParagraphStyle()
+            para.lineSpacing = 3
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: fontSize),
+                .foregroundColor: textColor ?? cfg.theme.peerText,
+                .paragraphStyle: para,
+            ]
+            let wrapW = maxWidth ?? min(480, paneW - 180)
+            let rect = (text as NSString).boundingRect(
+                with: NSSize(width: wrapW, height: 1000),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: attrs
+            )
+            let padX: CGFloat = 14, padY: CGFloat = 10
+            let extraLinePad: CGFloat = text.contains("\n") ? 8 : 0
+            let bW = ceil(rect.width) + padX * 2
+            let bH = ceil(rect.height) + padY * 2 + extraLinePad
+            cfg.theme.peerBubbleBG.setFill()
+            NSBezierPath(roundedRect: topRect(bubbleLeft, y, bW, bH), xRadius: 6, yRadius: 6).fill()
+            (text as NSString).draw(
+                in: topRect(bubbleLeft + padX, y + padY, ceil(rect.width) + 4, ceil(rect.height) + 4 + extraLinePad),
+                withAttributes: attrs
+            )
+            let box = CGRect(x: bubbleLeft, y: y, width: bW, height: bH)
+            if atY == nil { cursorY = y + bH + gapAfter }
+            return box
+        }
+
+        @discardableResult
+        func drawSelfBubble(
+            text: String,
+            textColor: NSColor? = nil,
+            fontSize: CGFloat = 14.5,
+            maxWidth: CGFloat? = nil,
+            atY: CGFloat? = nil,
+            gapAfter: CGFloat = 14,
+            withPointerTail: Bool = false
+        ) -> CGRect {
+            let y = atY ?? cursorY
+            let avatarRect = topRect(paneX + paneW - 54, y, 34, 34)
+            NSColor(srgbRed: 0.25, green: 0.45, blue: 0.65, alpha: 1).setFill()
+            NSBezierPath(roundedRect: avatarRect, xRadius: 5, yRadius: 5).fill()
+
+            let para = NSMutableParagraphStyle()
+            para.lineSpacing = 3
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: fontSize),
+                .foregroundColor: textColor ?? cfg.theme.selfText,
+                .paragraphStyle: para,
+            ]
+            let wrapW = maxWidth ?? min(480, paneW - 180)
+            let rect = (text as NSString).boundingRect(
+                with: NSSize(width: wrapW, height: 1000),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: attrs
+            )
+            let padX: CGFloat = 14, padY: CGFloat = 10
+            let bW = ceil(rect.width) + padX * 2
+            let bH = ceil(rect.height) + padY * 2
+            let bubbleLeft = paneX + paneW - 66 - bW
+            cfg.theme.selfBubbleBG.setFill()
+            NSBezierPath(roundedRect: topRect(bubbleLeft, y, bW, bH), xRadius: 6, yRadius: 6).fill()
+            if withPointerTail {
+                let tail = NSBezierPath()
+                let ty = cfg.logicalHeight - (y + 14)
+                tail.move(to: NSPoint(x: bubbleLeft + bW, y: ty + 5))
+                tail.line(to: NSPoint(x: bubbleLeft + bW + 6, y: ty))
+                tail.line(to: NSPoint(x: bubbleLeft + bW, y: ty - 5))
+                tail.close()
+                tail.fill()
+            }
+            (text as NSString).draw(
+                in: topRect(bubbleLeft + padX, y + padY, ceil(rect.width) + 4, ceil(rect.height) + 4),
+                withAttributes: attrs
+            )
+            let box = CGRect(x: bubbleLeft, y: y, width: bW, height: bH)
+            if atY == nil { cursorY = y + bH + gapAfter }
+            return box
+        }
+
+        func drawQuoteChip(rightAligned: Bool, text: String, gapAbove: CGFloat = 4, maxWidth: CGFloat? = nil) {
+            cursorY = cursorY - 14 + gapAbove
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 12),
+                .foregroundColor: cfg.theme.mutedText,
+            ]
+            let wrapW = maxWidth ?? min(440, paneW - 190)
+            let rect = (text as NSString).boundingRect(
+                with: NSSize(width: wrapW, height: 100),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: attrs
+            )
+            let padX: CGFloat = 10, padY: CGFloat = 6
+            let cW = ceil(rect.width) + padX * 2
+            let cH = max(27, ceil(rect.height) + padY * 2)
+            let x = rightAligned ? (paneX + paneW - 66 - cW) : (paneX + 66)
+            cfg.theme.quoteBG.setFill()
+            NSBezierPath(roundedRect: topRect(x, cursorY, cW, cH), xRadius: 4, yRadius: 4).fill()
+            (text as NSString).draw(
+                in: topRect(x + padX, cursorY + padY, ceil(rect.width) + 4, ceil(rect.height) + 4),
+                withAttributes: attrs
+            )
+            cursorY += cH + 14
+        }
+
+        func drawLinkCard(
+            rightAligned: Bool,
+            title: String,
+            summary: String,
+            domain: String,
+            thumbColor: NSColor = NSColor(srgbRed: 0.16, green: 0.56, blue: 0.88, alpha: 1),
+            atY: CGFloat? = nil
+        ) {
+            let y = atY ?? cursorY
+            let cW: CGFloat = 276, cH: CGFloat = 114
+            let cx = rightAligned ? (paneX + paneW - 66 - cW) : (paneX + 66)
+            cfg.theme.cardBG.setFill()
+            NSBezierPath(roundedRect: topRect(cx, y, cW, cH), xRadius: 6, yRadius: 6).fill()
+            (title as NSString).draw(
+                in: topRect(cx + 14, y + 12, cW - 28, 22),
+                withAttributes: [.font: NSFont.systemFont(ofSize: 14, weight: .medium), .foregroundColor: cfg.theme.peerText]
+            )
+            (summary as NSString).draw(
+                in: topRect(cx + 14, y + 40, cW - 80, 38),
+                withAttributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: cfg.theme.mutedText]
+            )
+            thumbColor.setFill()
+            NSBezierPath(roundedRect: topRect(cx + cW - 58, y + 38, 44, 44), xRadius: 4, yRadius: 4).fill()
+            cfg.theme.headerLine.setFill()
+            topRect(cx + 12, y + 88, cW - 24, 1).fill()
+            (domain as NSString).draw(
+                in: topRect(cx + 14, y + 93, 180, 16),
+                withAttributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: cfg.theme.mutedText]
+            )
+            if atY == nil { cursorY = y + cH + 14 }
+        }
+
+        func drawFileCard(
+            rightAligned: Bool,
+            filename: String,
+            sizeText: String,
+            iconColor: NSColor,
+            badgeText: String? = nil
+        ) {
+            let cW: CGFloat = 270, cH: CGFloat = 86
+            let cx = rightAligned ? (paneX + paneW - 66 - cW) : (paneX + 66)
+            cfg.theme.cardBG.setFill()
+            NSBezierPath(roundedRect: topRect(cx, cursorY, cW, cH), xRadius: 6, yRadius: 6).fill()
+            (filename as NSString).draw(
+                in: topRect(cx + 14, cursorY + 14, 190, 24),
+                withAttributes: [.font: NSFont.systemFont(ofSize: 14), .foregroundColor: cfg.theme.peerText]
+            )
+            (sizeText as NSString).draw(
+                in: topRect(cx + 14, cursorY + 46, 120, 18),
+                withAttributes: [.font: NSFont.systemFont(ofSize: 11.5), .foregroundColor: cfg.theme.mutedText]
+            )
+            iconColor.setFill()
+            NSBezierPath(roundedRect: topRect(cx + cW - 56, cursorY + 18, 42, 48), xRadius: 4, yRadius: 4).fill()
+            if let badgeText {
+                (badgeText as NSString).draw(
+                    in: topRect(cx + cW - 50, cursorY + 36, 32, 16),
+                    withAttributes: [.font: NSFont.boldSystemFont(ofSize: 10), .foregroundColor: NSColor.white]
+                )
+            }
+            cursorY += cH + 14
+        }
+
+        func drawMergedForwardCard(rightAligned: Bool, title: String, lines: [String]) {
+            let cW: CGFloat = 266
+            let cH: CGFloat = CGFloat(58 + lines.count * 20)
+            let cx = rightAligned ? (paneX + paneW - 66 - cW) : (paneX + 66)
+            cfg.theme.cardBG.setFill()
+            NSBezierPath(roundedRect: topRect(cx, cursorY, cW, cH), xRadius: 6, yRadius: 6).fill()
+            (title as NSString).draw(
+                in: topRect(cx + 14, cursorY + 12, cW - 28, 22),
+                withAttributes: [.font: NSFont.systemFont(ofSize: 14, weight: .medium), .foregroundColor: cfg.theme.peerText]
+            )
+            var ly = cursorY + 38
+            for ln in lines {
+                (ln as NSString).draw(
+                    in: topRect(cx + 14, ly, cW - 28, 18),
+                    withAttributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: cfg.theme.mutedText]
+                )
+                ly += 19
+            }
+            cfg.theme.headerLine.setFill()
+            topRect(cx + 12, cursorY + cH - 24, cW - 24, 1).fill()
+            ("聊天记录" as NSString).draw(
+                in: topRect(cx + 14, cursorY + cH - 20, 90, 16),
+                withAttributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: cfg.theme.mutedText]
+            )
+            cursorY += cH + 14
+        }
+
+        func drawRedPacketOrTransfer(rightAligned: Bool, mainText: String, subText: String, footer: String) {
+            let cW: CGFloat = 240, cH: CGFloat = 92
+            let cx = rightAligned ? (paneX + paneW - 66 - cW) : (paneX + 66)
+            NSColor(srgbRed: 250 / 255.0, green: 157 / 255.0, blue: 59 / 255.0, alpha: 1).setFill()
+            NSBezierPath(roundedRect: topRect(cx, cursorY, cW, cH), xRadius: 6, yRadius: 6).fill()
+            cfg.theme.cardBG.setFill()
+            topRect(cx, cursorY + cH - 24, cW, 24).fill()
+            (mainText as NSString).draw(
+                in: topRect(cx + 56, cursorY + 14, cW - 68, 22),
+                withAttributes: [.font: NSFont.systemFont(ofSize: 14, weight: .medium), .foregroundColor: NSColor.white]
+            )
+            (subText as NSString).draw(
+                in: topRect(cx + 56, cursorY + 38, cW - 68, 18),
+                withAttributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.white.withAlphaComponent(0.9)]
+            )
+            (footer as NSString).draw(
+                in: topRect(cx + 14, cursorY + cH - 20, 100, 16),
+                withAttributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: cfg.theme.mutedText]
+            )
+            cursorY += cH + 14
+        }
+    }
+
+    private func renderWindow(_ cfg: RenderConfig, drawContent: (CanvasDrawer) -> Void) -> CGImage {
+        let pixW = Int(cfg.logicalWidth * cfg.scale)
+        let pixH = Int(cfg.logicalHeight * cfg.scale)
+        let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pixW,
+            pixelsHigh: pixH,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        )!
+        rep.size = NSSize(width: cfg.logicalWidth, height: cfg.logicalHeight)
+
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)!
+        let d = CanvasDrawer(cfg: cfg)
+
+        if cfg.sidebarWidth > 0 {
+            cfg.theme.sidebarBG.setFill()
+            d.topRect(0, 0, cfg.sidebarWidth, cfg.logicalHeight).fill()
+            cfg.theme.headerLine.setFill()
+            d.topRect(cfg.sidebarWidth - 1, 0, 1, cfg.logicalHeight).fill()
+            if cfg.drawSidebarText {
+                let sAttrs: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.systemFont(ofSize: 13),
+                    .foregroundColor: cfg.theme.peerText,
+                ]
+                ("左侧会话列表项" as NSString).draw(in: d.topRect(76, 90, 180, 22), withAttributes: sAttrs)
+                ("另一条侧栏预览" as NSString).draw(in: d.topRect(76, 150, 180, 22), withAttributes: sAttrs)
+            }
+        }
+
+        cfg.theme.canvasBG.setFill()
+        d.topRect(d.paneX, 0, d.paneW, cfg.logicalHeight).fill()
+
+        NSGraphicsContext.saveGraphicsState()
+        NSBezierPath(rect: d.topRect(d.paneX, cfg.headerHeight + 1.5, d.paneW, d.chatBottomY - cfg.headerHeight - 1.5)).addClip()
+        drawContent(d)
+        NSGraphicsContext.restoreGraphicsState()
+
+        cfg.theme.canvasBG.setFill()
+        d.topRect(d.paneX, 0, d.paneW, cfg.headerHeight).fill()
+        cfg.theme.headerLine.setFill()
+        d.topRect(d.paneX, cfg.headerHeight, d.paneW, 1.5).fill()
+
+        let titleAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 16, weight: .semibold),
+            .foregroundColor: cfg.theme.headerText,
+        ]
+        let titleDisplay = cfg.titleSuffixBell ? "\(cfg.title) 🔕" : cfg.title
+        if !titleDisplay.isEmpty {
+            let tSz = (titleDisplay as NSString).size(withAttributes: titleAttrs)
+            (titleDisplay as NSString).draw(
+                in: d.topRect(d.paneX + 16, (cfg.headerHeight - tSz.height) / 2, tSz.width + 10, tSz.height + 4),
+                withAttributes: titleAttrs
+            )
+        }
+
+        cfg.theme.canvasBG.setFill()
+        d.topRect(d.paneX, d.chatBottomY, d.paneW, cfg.inputHeight).fill()
+        cfg.theme.inputLine.setFill()
+        d.topRect(d.paneX, d.chatBottomY, d.paneW, 1.5).fill()
+        if let draft = cfg.inputDraftText {
+            (draft as NSString).draw(
+                in: d.topRect(d.paneX + 24, d.chatBottomY + 42, 420, 26),
+                withAttributes: [.font: NSFont.systemFont(ofSize: 14), .foregroundColor: cfg.theme.peerText]
+            )
+        }
+
+        if cfg.rightDrawerWidth > 0 {
+            let rx = cfg.logicalWidth - cfg.rightDrawerWidth
+            cfg.theme.drawerBG.setFill()
+            d.topRect(rx, 0, cfg.rightDrawerWidth, cfg.logicalHeight).fill()
+            cfg.theme.drawerDivider.setFill()
+            d.topRect(rx, 0, 1.5, cfg.logicalHeight).fill()
+
+            let labelAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 13),
+                .foregroundColor: cfg.theme.peerText,
+            ]
+            let subAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 11.5),
+                .foregroundColor: cfg.theme.mutedText,
+            ]
+            ("聊天信息" as NSString).draw(in: d.topRect(rx + 18, 22, 120, 22), withAttributes: titleAttrs)
+            for i in 0..<3 {
+                let ax = rx + 20 + CGFloat(i) * 72
+                NSColor(srgbRed: 0.3, green: 0.5, blue: 0.7, alpha: 1).setFill()
+                NSBezierPath(roundedRect: d.topRect(ax, 78, 38, 38), xRadius: 5, yRadius: 5).fill()
+                ("成员\(i + 1)" as NSString).draw(in: d.topRect(ax, 120, 48, 16), withAttributes: subAttrs)
+            }
+            ("查找聊天内容" as NSString).draw(in: d.topRect(rx + 18, 180, 160, 22), withAttributes: labelAttrs)
+            ("消息免打扰" as NSString).draw(in: d.topRect(rx + 18, 230, 160, 22), withAttributes: labelAttrs)
+            ("置顶聊天" as NSString).draw(in: d.topRect(rx + 18, 280, 160, 22), withAttributes: labelAttrs)
+            ("群公告" as NSString).draw(in: d.topRect(rx + 18, 330, 160, 22), withAttributes: labelAttrs)
+            ("每周五下午同步进度" as NSString).draw(in: d.topRect(rx + 18, 356, 200, 20), withAttributes: subAttrs)
+        }
+
+        NSGraphicsContext.restoreGraphicsState()
+        return rep.cgImage!
+    }
+
+    private func recognize(
+        _ img: CGImage,
+        cfg: RenderConfig,
+        windowTitle: String = "微信",
+        windowTitleHint: String? = nil,
+        fallbackTitle: String? = nil,
+        passWindowSize: Bool = true
+    ) throws -> (geo: (paneLeft: Double, paneRight: Double, headerBottom: Double, inputFloor: Double, frameHash: String), frame: RecognizedChatFrame?) {
+        let rec = WeChatFrameRecognizer()
+        let geo = rec.inspectGeometryAndHash(
+            cgImage: img,
+            windowFrameWidth: cfg.logicalWidth,
+            windowFrameHeight: cfg.logicalHeight,
+            windowTitle: windowTitle
+        )
+        let frame = try rec.recognizeFrame(
+            cgImage: img,
+            paneLeft: geo.paneLeft,
+            paneRight: geo.paneRight,
+            headerBottom: geo.headerBottom,
+            inputFloor: geo.inputFloor,
+            frameHash: geo.frameHash,
+            windowTitleHint: windowTitleHint,
+            fallbackSessionTitle: fallbackTitle,
+            windowFrameSize: passWindowSize ? CGSize(width: cfg.logicalWidth, height: cfg.logicalHeight) : nil
+        )
+        return (geo, frame)
+    }
+
+    // MARK: - 1. Scale & Theme Matrix (1x vs 2x x 3 Themes)
+
+    func testScaleAndThemeMatrix_AllSixCombinations() throws {
+        let themes: [QATheme] = [.wechat421Light, .wechat421Dark, .wechat3xLight]
+        let scales: [CGFloat] = [1.0, 2.0]
+
+        for theme in themes {
+            for scale in scales {
+                let tag = "\(theme.name)@\(Int(scale))x"
+                let cfg = RenderConfig(
+                    title: "研发同步群 (12)",
+                    theme: theme,
+                    scale: scale,
+                    logicalWidth: 1200,
+                    logicalHeight: 800,
+                    sidebarWidth: 300,
+                    headerHeight: 66,
+                    inputHeight: 180,
+                    inputDraftText: "未发送的草稿绝对不能混入"
+                )
+                let img = renderWindow(cfg) { d in
+                    d.drawTimeDivider("昨天 14:20")
+                    d.drawPeerBubble(sender: "张明", text: "今天下午三点评审新架构方案")
+                    d.drawSelfBubble(text: "好的我提前准备好压测数据", withPointerTail: true)
+                    d.drawPeerBubble(sender: "李华", text: "接口文档已经更新到仓库了")
+                }
+
+                let (geo, frameOpt) = try recognize(img, cfg: cfg)
+                let frame = try XCTUnwrap(frameOpt, "[\(tag)] recognizeFrame returned nil (geo=\(geo))")
+                XCTAssertEqual(frame.title, "研发同步群", "[\(tag)] title mismatch")
+                XCTAssertTrue(frame.isGroup, "[\(tag)] isGroup should be true")
+                XCTAssertEqual(frame.bubbles.count, 3, "[\(tag)] expected 3 bubbles, got: \(frame.bubbles)")
+                if frame.bubbles.count == 3 {
+                    XCTAssertEqual(frame.bubbles[0].side, .peer, "[\(tag)] b0 side")
+                    XCTAssertEqual(frame.bubbles[0].senderLabel, "张明", "[\(tag)] b0 sender")
+                    XCTAssertEqual(frame.bubbles[0].timeLabel, "昨天 14:20", "[\(tag)] b0 timeLabel")
+                    XCTAssertEqual(frame.bubbles[1].side, .selfUser, "[\(tag)] b1 side")
+                    XCTAssertTrue(frame.bubbles[1].isGreen, "[\(tag)] b1 isGreen")
+                    XCTAssertEqual(frame.bubbles[2].side, .peer, "[\(tag)] b2 side")
+                    XCTAssertEqual(frame.bubbles[2].senderLabel, "李华", "[\(tag)] b2 sender")
+                }
+                let joined = frame.bubbles.map(\.text).joined(separator: "\n")
+                XCTAssertFalse(joined.contains("未发送的草稿"), "[\(tag)] leaked draft text")
+                XCTAssertFalse(joined.contains("左侧会话列表"), "[\(tag)] leaked sidebar text")
+            }
+        }
+    }
+
+    // MARK: - 2a. Short Emoji, Lowercase, Single-Char CJK & Blue URLs
+
+    func testShortEmojiLowercaseSingleCJKAndBlueURLs() throws {
+        for theme in [QATheme.wechat421Light, QATheme.wechat421Dark] {
+            for scale in [CGFloat(1.0), CGFloat(2.0)] {
+                let tag = "\(theme.name)@\(Int(scale))x"
+                let cfg = RenderConfig(title: "短消息测试", theme: theme, scale: scale, logicalHeight: 920)
+                let img = renderWindow(cfg) { d in
+                    d.drawSelfBubble(text: "收到👍")
+                    d.drawPeerBubble(text: "OK🔥")
+                    d.drawPeerBubble(text: "ok")
+                    d.drawSelfBubble(text: "no")
+                    d.drawPeerBubble(text: "嗯")
+                    d.drawPeerBubble(text: "x.com", textColor: theme.linkBlue)
+                    d.drawPeerBubble(text: "https://github.com/example/repo", textColor: theme.linkBlue)
+                    d.drawSelfBubble(text: "https://docs.example.org/v5", textColor: theme.isDark ? QATheme.rgb(22, 62, 130) : theme.linkBlue)
+                    if theme.isDark {
+                        d.drawPeerBubble(text: "https://status.example.net/api", textColor: QATheme.rgb(125, 144, 169))
+                    }
+                }
+                let (_, frameOpt) = try recognize(img, cfg: cfg)
+                let frame = try XCTUnwrap(frameOpt, "[\(tag)] frame is nil")
+                let joined = frame.bubbles.map(\.text).joined(separator: " | ")
+                XCTAssertTrue(joined.contains("收到"), "[\(tag)] missing 收到👍: \(joined)")
+                XCTAssertTrue(joined.lowercased().contains("ok"), "[\(tag)] missing ok/OK🔥: \(joined)")
+                XCTAssertTrue(joined.contains("嗯"), "[\(tag)] missing single-char CJK '嗯': \(joined)")
+                XCTAssertTrue(joined.lowercased().contains(".com"), "[\(tag)] missing 'x.com': \(joined)")
+                XCTAssertTrue(joined.contains("github.com/example/"), "[\(tag)] missing peer blue URL: \(joined)")
+                XCTAssertTrue(joined.contains("docs.example.org/v5"), "[\(tag)] missing self green blue URL: \(joined)")
+                if theme.isDark {
+                    XCTAssertTrue(joined.contains("status.example.net/api"), "[\(tag)] missing #7D90A9 dark blue URL: \(joined)")
+                }
+                // On 2x Retina, verify exact bubble count including tiny lowercase "no"
+                if scale >= 2.0 {
+                    let expectedCount = theme.isDark ? 9 : 8
+                    XCTAssertEqual(frame.bubbles.count, expectedCount, "[\(tag)] expected \(expectedCount) bubbles, got: \(joined)")
+                }
+            }
+        }
+    }
+
+    // MARK: - 2b. Stickers with Text (Colorful, Monochrome Panda-Head, Pastel, Transparent Big-Text)
+
+    func testStickersWithText_FilteredAcrossLightAndDark_1xAnd2x() throws {
+        for theme in [QATheme.wechat421Light, QATheme.wechat421Dark] {
+            for scale in [CGFloat(1.0), CGFloat(2.0)] {
+                let tag = "\(theme.name)@\(Int(scale))x"
+                let cfg = RenderConfig(title: "表情包测试群 (5)", theme: theme, scale: scale, logicalHeight: 1180)
+                let img = renderWindow(cfg) { d in
+                    d.drawPeerBubble(sender: "Alice", text: "今天上线顺利吗")
+
+                    // 1. Colorful cartoon sticker (left)
+                    do {
+                        let sx = d.paneX + 66, sW: CGFloat = 128, sH: CGFloat = 116
+                        NSColor(srgbRed: 1.0, green: 0.93, blue: 0.72, alpha: 1).setFill()
+                        NSBezierPath(roundedRect: d.topRect(sx, d.cursorY, sW, sH), xRadius: 12, yRadius: 12).fill()
+                        NSColor(srgbRed: 0.92, green: 0.45, blue: 0.25, alpha: 1).setFill()
+                        NSBezierPath(ovalIn: d.topRect(sx + 28, d.cursorY + 10, 72, 60)).fill()
+                        ("马上改！" as NSString).draw(
+                            in: d.topRect(sx + 20, d.cursorY + 76, 94, 28),
+                            withAttributes: [.font: NSFont.boldSystemFont(ofSize: 20), .foregroundColor: NSColor.black]
+                        )
+                        d.cursorY += sH + 14
+                    }
+
+                    // 2. Monochrome B&W "Panda-head / 熊猫头" sticker
+                    do {
+                        let sx = d.paneX + 66, sW: CGFloat = 136, sH: CGFloat = 136
+                        NSColor.white.setFill()
+                        NSBezierPath(roundedRect: d.topRect(sx, d.cursorY, sW, sH), xRadius: 6, yRadius: 6).fill()
+                        NSColor.black.setFill()
+                        NSBezierPath(ovalIn: d.topRect(sx + 26, d.cursorY + 12, 24, 22)).fill()
+                        NSBezierPath(ovalIn: d.topRect(sx + 86, d.cursorY + 12, 24, 22)).fill()
+                        NSColor.black.setStroke()
+                        let face = NSBezierPath(ovalIn: d.topRect(sx + 34, d.cursorY + 20, 68, 62))
+                        face.lineWidth = 3.0
+                        face.stroke()
+                        NSBezierPath(ovalIn: d.topRect(sx + 50, d.cursorY + 42, 8, 8)).fill()
+                        NSBezierPath(ovalIn: d.topRect(sx + 78, d.cursorY + 42, 8, 8)).fill()
+                        ("黑白熊猫头" as NSString).draw(
+                            in: d.topRect(sx + 18, d.cursorY + 94, 108, 28),
+                            withAttributes: [.font: NSFont.boldSystemFont(ofSize: 18), .foregroundColor: NSColor.black]
+                        )
+                        d.cursorY += sH + 14
+                    }
+
+                    // 3. Soft pastel sticker (low chroma = 15) on right
+                    do {
+                        let sW: CGFloat = 128, sH: CGFloat = 112
+                        let sx = d.paneX + d.paneW - 66 - sW
+                        NSColor(srgbRed: 245 / 255.0, green: 230 / 255.0, blue: 238 / 255.0, alpha: 1).setFill()
+                        NSBezierPath(roundedRect: d.topRect(sx, d.cursorY, sW, sH), xRadius: 10, yRadius: 10).fill()
+                        ("粉彩贴纸冲鸭" as NSString).draw(
+                            in: d.topRect(sx + 10, d.cursorY + 42, 112, 26),
+                            withAttributes: [.font: NSFont.boldSystemFont(ofSize: 16), .foregroundColor: NSColor(srgbRed: 90/255, green: 40/255, blue: 70/255, alpha: 1)]
+                        )
+                        d.cursorY += sH + 14
+                    }
+
+                    // 4. Transparent big-text meme sticker directly on canvas (left, 28pt)
+                    do {
+                        ("收到！" as NSString).draw(
+                            in: d.topRect(d.paneX + 74, d.cursorY, 120, 38),
+                            withAttributes: [.font: NSFont.boldSystemFont(ofSize: 28), .foregroundColor: theme.peerText]
+                        )
+                        d.cursorY += 48
+                    }
+
+                    // 5. Transparent medium-big meme sticker directly above a peer bubble
+                    do {
+                        ("牛逼" as NSString).draw(
+                            in: d.topRect(d.paneX + 74, d.cursorY, 80, 26),
+                            withAttributes: [.font: NSFont.boldSystemFont(ofSize: 19), .foregroundColor: theme.peerText]
+                        )
+                        d.cursorY += 32
+                    }
+
+                    d.drawPeerBubble(sender: nil, text: "已确认发布版本没问题")
+
+                    // 6. Transparent big-text meme sticker on right (self)
+                    do {
+                        ("好耶" as NSString).draw(
+                            in: d.topRect(d.paneX + d.paneW - 180, d.cursorY, 100, 38),
+                            withAttributes: [.font: NSFont.boldSystemFont(ofSize: 28), .foregroundColor: theme.peerText]
+                        )
+                        d.cursorY += 48
+                    }
+
+                    d.drawSelfBubble(text: "辛苦各位明天复盘")
+                }
+
+                let (_, frameOpt) = try recognize(img, cfg: cfg)
+                let frame = try XCTUnwrap(frameOpt, "[\(tag)] frame is nil")
+                let joined = frame.bubbles.map(\.text).joined(separator: "\n")
+                let senders = frame.bubbles.compactMap(\.senderLabel)
+
+                XCTAssertFalse(joined.contains("马上改"), "[\(tag)] colorful cartoon sticker leaked: \(joined)")
+                XCTAssertFalse(joined.contains("黑白熊猫头"), "[\(tag)] monochrome B&W panda-head sticker leaked: \(joined)")
+                XCTAssertFalse(joined.contains("粉彩贴纸"), "[\(tag)] pastel sticker leaked: \(joined)")
+                XCTAssertFalse(joined.contains("收到！"), "[\(tag)] transparent big-text sticker leaked: \(joined)")
+                XCTAssertFalse(joined.contains("好耶"), "[\(tag)] right transparent big-text sticker leaked: \(joined)")
+                XCTAssertFalse(senders.contains("牛逼"), "[\(tag)] transparent meme sticker hijacked senderLabel: \(senders)")
+                XCTAssertEqual(frame.bubbles.count, 3, "[\(tag)] expected 3 real messages, got: \(frame.bubbles)")
+            }
+        }
+    }
+
+    // MARK: - 2c. Adversarial Images (Pure-White B&W Doc, Dark Terminal, WeChat-in-WeChat 7.5pt & 10pt, Photo Meme)
+
+    func testAdversarialScreenshotsFiltered_LightAndDark_1xAnd2x() throws {
+        for theme in [QATheme.wechat421Light, QATheme.wechat421Dark] {
+            for scale in [CGFloat(1.0), CGFloat(2.0)] {
+                let tag = "\(theme.name)@\(Int(scale))x"
+                let cfg = RenderConfig(title: "对抗图片测试", theme: theme, scale: scale, logicalHeight: 1240)
+                let img = renderWindow(cfg) { d in
+                    d.drawPeerBubble(text: "真实文本基准线")
+
+                    // A. Pure-white B&W document/table screenshot (no dark topbar)
+                    do {
+                        let x = d.paneX + 66, w: CGFloat = 280, h: CGFloat = 150
+                        NSColor.white.setFill()
+                        NSBezierPath(roundedRect: d.topRect(x, d.cursorY, w, h), xRadius: 4, yRadius: 4).fill()
+                        NSColor(srgbRed: 210/255, green: 210/255, blue: 210/255, alpha: 1).setStroke()
+                        NSBezierPath(rect: d.topRect(x + 12, d.cursorY + 40, w - 24, 90)).stroke()
+                        ("季度财务核算明细表" as NSString).draw(
+                            in: d.topRect(x + 16, d.cursorY + 12, 220, 20),
+                            withAttributes: [.font: NSFont.boldSystemFont(ofSize: 12), .foregroundColor: NSColor.black]
+                        )
+                        ("项目编号 预算金额 审批状态" as NSString).draw(
+                            in: d.topRect(x + 18, d.cursorY + 52, 240, 18),
+                            withAttributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.black]
+                        )
+                        ("白底文档截图噪点文字" as NSString).draw(
+                            in: d.topRect(x + 18, d.cursorY + 86, 240, 18),
+                            withAttributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.black]
+                        )
+                        d.cursorY += h + 14
+                    }
+
+                    // B. Dark monochrome terminal screenshot with macOS traffic-light dots
+                    do {
+                        let w: CGFloat = 290, h: CGFloat = 130
+                        let x = d.paneX + d.paneW - 66 - w
+                        NSColor(srgbRed: 40/255, green: 40/255, blue: 42/255, alpha: 1).setFill()
+                        NSBezierPath(roundedRect: d.topRect(x, d.cursorY, w, h), xRadius: 6, yRadius: 6).fill()
+                        NSColor(srgbRed: 0.95, green: 0.35, blue: 0.32, alpha: 1).setFill()
+                        NSBezierPath(ovalIn: d.topRect(x + 10, d.cursorY + 8, 8, 8)).fill()
+                        NSColor(srgbRed: 0.96, green: 0.75, blue: 0.25, alpha: 1).setFill()
+                        NSBezierPath(ovalIn: d.topRect(x + 22, d.cursorY + 8, 8, 8)).fill()
+                        NSColor(srgbRed: 0.35, green: 0.80, blue: 0.38, alpha: 1).setFill()
+                        NSBezierPath(ovalIn: d.topRect(x + 34, d.cursorY + 8, 8, 8)).fill()
+                        ("$ swift test --parallel" as NSString).draw(
+                            in: d.topRect(x + 14, d.cursorY + 34, 260, 18),
+                            withAttributes: [.font: NSFont.monospacedSystemFont(ofSize: 11, weight: .regular), .foregroundColor: NSColor(srgbRed: 0.88, green: 0.88, blue: 0.90, alpha: 1)]
+                        )
+                        ("暗色终端截图噪点输出" as NSString).draw(
+                            in: d.topRect(x + 14, d.cursorY + 62, 260, 18),
+                            withAttributes: [.font: NSFont.monospacedSystemFont(ofSize: 11, weight: .regular), .foregroundColor: NSColor(srgbRed: 0.88, green: 0.88, blue: 0.90, alpha: 1)]
+                        )
+                        d.cursorY += h + 14
+                    }
+
+                    // C. Same-theme WeChat-in-WeChat shrunk screenshots (7.5pt AND 10pt mini-bubbles)
+                    do {
+                        let w: CGFloat = 270, h: CGFloat = 140
+                        let x = d.paneX + 66
+                        theme.canvasBG.setFill()
+                        d.topRect(x, d.cursorY, w, h).fill()
+                        theme.headerLine.setStroke()
+                        NSBezierPath(roundedRect: d.topRect(x, d.cursorY, w, h), xRadius: 4, yRadius: 4).stroke()
+                        theme.peerBubbleBG.setFill()
+                        NSBezierPath(roundedRect: d.topRect(x + 18, d.cursorY + 14, 145, 21), xRadius: 3, yRadius: 3).fill()
+                        ("套娃七号对方文字" as NSString).draw(
+                            in: d.topRect(x + 24, d.cursorY + 18, 130, 14),
+                            withAttributes: [.font: NSFont.systemFont(ofSize: 7.5), .foregroundColor: theme.peerText]
+                        )
+                        theme.selfBubbleBG.setFill()
+                        NSBezierPath(roundedRect: d.topRect(x + w - 152, d.cursorY + 46, 136, 21), xRadius: 3, yRadius: 3).fill()
+                        ("套娃七号绿色文字" as NSString).draw(
+                            in: d.topRect(x + w - 146, d.cursorY + 50, 124, 14),
+                            withAttributes: [.font: NSFont.systemFont(ofSize: 7.5), .foregroundColor: theme.selfText]
+                        )
+                        theme.peerBubbleBG.setFill()
+                        NSBezierPath(roundedRect: d.topRect(x + 18, d.cursorY + 84, 170, 28), xRadius: 4, yRadius: 4).fill()
+                        ("套娃十号放大截图文字" as NSString).draw(
+                            in: d.topRect(x + 26, d.cursorY + 90, 155, 16),
+                            withAttributes: [.font: NSFont.systemFont(ofSize: 10), .foregroundColor: theme.peerText]
+                        )
+                        d.cursorY += h + 14
+                    }
+
+                    // D. Photo-with-caption meme
+                    do {
+                        let w: CGFloat = 220, h: CGFloat = 160
+                        let x = d.paneX + d.paneW - 66 - w
+                        NSColor(srgbRed: 0.15, green: 0.45, blue: 0.78, alpha: 1).setFill()
+                        d.topRect(x, d.cursorY, w, 108).fill()
+                        NSColor(srgbRed: 0.92, green: 0.65, blue: 0.20, alpha: 1).setFill()
+                        NSBezierPath(ovalIn: d.topRect(x + 60, d.cursorY + 20, 100, 70)).fill()
+                        NSColor.white.setFill()
+                        d.topRect(x, d.cursorY + 108, w, 52).fill()
+                        ("配图梗图底部字幕" as NSString).draw(
+                            in: d.topRect(x + 26, d.cursorY + 122, 170, 24),
+                            withAttributes: [.font: NSFont.boldSystemFont(ofSize: 16), .foregroundColor: NSColor.black]
+                        )
+                        d.cursorY += h + 14
+                    }
+
+                    d.drawSelfBubble(text: "结尾真实确认消息")
+                }
+
+                let (_, frameOpt) = try recognize(img, cfg: cfg)
+                let frame = try XCTUnwrap(frameOpt, "[\(tag)] frame is nil")
+                let joined = frame.bubbles.map(\.text).joined(separator: "\n")
+                XCTAssertFalse(joined.contains("季度财务核算"), "[\(tag)] pure-white B&W doc screenshot leaked: \(joined)")
+                XCTAssertFalse(joined.contains("暗色终端截图"), "[\(tag)] dark monochrome terminal screenshot leaked: \(joined)")
+                XCTAssertFalse(joined.contains("套娃七号"), "[\(tag)] WeChat-in-WeChat 7.5pt mini-bubble leaked: \(joined)")
+                XCTAssertFalse(joined.contains("套娃十号"), "[\(tag)] WeChat-in-WeChat 10pt mini-bubble leaked: \(joined)")
+                XCTAssertFalse(joined.contains("配图梗图"), "[\(tag)] photo-with-caption meme leaked: \(joined)")
+                XCTAssertEqual(frame.bubbles.count, 2, "[\(tag)] expected only 2 real messages, got: \(frame.bubbles)")
+            }
+        }
+    }
+
+    // MARK: - 2d. Link Cards & File Cards (PDF/DOCX/XLSX/ZIP, Light & Dark, 1x & 2x)
+
+    func testLinkCardsAndFileAttachmentCardsStayMergedAcross1xAnd2x() throws {
+        for theme in [QATheme.wechat421Light, QATheme.wechat421Dark] {
+            for scale in [CGFloat(1.0), CGFloat(2.0)] {
+                let tag = "\(theme.name)@\(Int(scale))x"
+                let cfg = RenderConfig(title: "卡片测试", theme: theme, scale: scale, logicalHeight: 1100)
+                let img = renderWindow(cfg) { d in
+                    d.drawLinkCard(
+                        rightAligned: false,
+                        title: "多智能体记忆架构白皮书",
+                        summary: "深入对比本地证据链与向量检索的延迟差异",
+                        domain: "rawmemory.app"
+                    )
+                    d.drawLinkCard(
+                        rightAligned: true,
+                        title: "发布上线核验清单汇总",
+                        summary: "包含端到端测试指标与回滚预案说明",
+                        domain: "docs.example.com"
+                    )
+                    d.drawFileCard(
+                        rightAligned: false,
+                        filename: "系统架构评审报告.pdf",
+                        sizeText: "2.4 MB",
+                        iconColor: NSColor(srgbRed: 0.86, green: 0.22, blue: 0.20, alpha: 1),
+                        badgeText: "PDF"
+                    )
+                    d.drawFileCard(
+                        rightAligned: true,
+                        filename: "接口需求说明文档.docx",
+                        sizeText: "842 KB",
+                        iconColor: NSColor(srgbRed: 0.18, green: 0.44, blue: 0.82, alpha: 1),
+                        badgeText: "DOC"
+                    )
+                    d.drawFileCard(
+                        rightAligned: false,
+                        filename: "季度性能压测数据.xlsx",
+                        sizeText: "1.6 MB",
+                        iconColor: NSColor(srgbRed: 0.16, green: 0.62, blue: 0.34, alpha: 1),
+                        badgeText: "XLS"
+                    )
+                    d.drawFileCard(
+                        rightAligned: true,
+                        filename: "日志归档快照包.zip",
+                        sizeText: "18.5 MB",
+                        iconColor: NSColor(srgbRed: 0.52, green: 0.42, blue: 0.72, alpha: 1),
+                        badgeText: "ZIP"
+                    )
+                }
+
+                let (_, frameOpt) = try recognize(img, cfg: cfg)
+                let frame = try XCTUnwrap(frameOpt, "[\(tag)] frame is nil")
+                let joined = frame.bubbles.map(\.text).joined(separator: "\n")
+                XCTAssertEqual(frame.bubbles.count, 6, "[\(tag)] expected 6 merged cards, got \(frame.bubbles.count): \(frame.bubbles)")
+                XCTAssertTrue(joined.contains("多智能体记忆架构白皮书"), "[\(tag)] peer link card missing")
+                XCTAssertTrue(joined.contains("发布上线核验清单汇总"), "[\(tag)] self link card missing")
+                XCTAssertTrue(joined.contains("系统架构评审报告") && joined.contains("2.4 MB"), "[\(tag)] PDF card missing")
+                XCTAssertTrue(joined.contains("接口需求说明文档") && joined.contains("842 KB"), "[\(tag)] DOCX card missing")
+                XCTAssertTrue(joined.contains("性能压测数据") && joined.contains("1.6 MB"), "[\(tag)] XLSX card missing")
+                XCTAssertTrue(joined.contains("日志归档快照包") && joined.contains("18.5 MB"), "[\(tag)] ZIP card missing")
+                if frame.bubbles.count == 6 {
+                    XCTAssertEqual(frame.bubbles[0].side, .peer, "[\(tag)] link0 side")
+                    XCTAssertEqual(frame.bubbles[1].side, .selfUser, "[\(tag)] link1 side")
+                    XCTAssertEqual(frame.bubbles[2].side, .peer, "[\(tag)] pdf side")
+                    XCTAssertEqual(frame.bubbles[3].side, .selfUser, "[\(tag)] docx side")
+                    XCTAssertEqual(frame.bubbles[4].side, .peer, "[\(tag)] xlsx side")
+                    XCTAssertEqual(frame.bubbles[5].side, .selfUser, "[\(tag)] zip side")
+                }
+            }
+        }
+    }
+
+    // MARK: - 2e. Complex Elements (Quotes, 10-Line Wrapped, Merged-Forward, Voice-to-Text, System Notices, Red-Packet/Transfer)
+
+    func testComplexChatElementsAndSystemNoticeSenderGuard() throws {
+        for theme in [QATheme.wechat421Light, QATheme.wechat421Dark] {
+            for scale in [CGFloat(1.0), CGFloat(2.0)] {
+                let tag = "\(theme.name)@\(Int(scale))x"
+                let cfg = RenderConfig(title: "复杂元素测试群 (9)", theme: theme, scale: scale, logicalHeight: 1450)
+                let longWrapped = """
+                第一行先确认整体发布节奏和关键依赖项
+                第二行数据库迁移脚本需要在灰度环境先验证
+                第三行客户端缓存清理策略要兼容旧版本配置
+                第四行监控告警阈值同步调整到五分钟窗口
+                第五行文档和变更日志统一放到发行说明里
+                第六行安全审计重点检查本地接口访问控制
+                第七行压测报告需要覆盖高并发写入场景
+                第八行回滚预案必须能在两分钟内完成切换
+                第九行验收通过后由值班同学负责正式切流
+                第十行全部完成后在群里同步最终结果通知
+                """
+
+                let img = renderWindow(cfg) { d in
+                    d.drawPeerBubble(sender: "张明", text: "这个方案我觉得可以推进")
+                    d.drawQuoteChip(rightAligned: false, text: "李华: 建议把鉴权逻辑抽到公共模块", gapAbove: 3)
+
+                    d.drawSelfBubble(text: "同意我今晚先把接口改好")
+                    d.drawQuoteChip(rightAligned: true, text: "张明: 这个方案我觉得可以推进并且同步补齐全部单测用例覆盖边界情况", gapAbove: 2, maxWidth: 560)
+
+                    d.drawPeerBubble(sender: "王五", text: longWrapped, maxWidth: 380)
+
+                    d.drawMergedForwardCard(
+                        rightAligned: false,
+                        title: "群聊的聊天记录",
+                        lines: [
+                            "Alice: 先确定核心指标口径",
+                            "Bob: 建议按日活和留存拆分",
+                            "Charlie: 我下午整理完发出来",
+                        ]
+                    )
+
+                    d.drawPeerBubble(sender: "赵六", text: "12\"", gapAfter: 4)
+                    d.drawPeerBubble(sender: nil, text: "刚开完会大家对下周上线节奏没有异议")
+
+                    d.drawSystemNotice("以下为新消息")
+                    d.drawSystemNotice("你撤回了一条消息 重新编辑")
+                    d.drawSystemNotice("张明拍了拍李四的肩膀说干得漂亮", leftAlignedNearEdge: true)
+                    d.drawPeerBubble(sender: nil, text: "系统通知后面紧跟的正常消息")
+
+                    d.drawRedPacketOrTransfer(rightAligned: false, mainText: "恭喜发财，大吉大利", subText: "已被领完", footer: "微信红包")
+                    d.drawRedPacketOrTransfer(rightAligned: true, mainText: "¥100.00", subText: "已被接收", footer: "微信转账")
+                }
+
+                let (_, frameOpt) = try recognize(img, cfg: cfg)
+                let frame = try XCTUnwrap(frameOpt, "[\(tag)] frame is nil")
+                let joined = frame.bubbles.map(\.text).joined(separator: "\n")
+                let senders = frame.bubbles.compactMap(\.senderLabel)
+
+                XCTAssertTrue(joined.contains("这个方案我觉得可以推进"), "[\(tag)] peer bubble with quote missing")
+                XCTAssertTrue(joined.contains("同意我今晚先把接口改好"), "[\(tag)] self green bubble with tight quote chip dropped")
+
+                let longBubbles = frame.bubbles.filter { $0.text.contains("第一行") || $0.text.contains("第十行") }
+                XCTAssertEqual(longBubbles.count, 1, "[\(tag)] 10-line wrapped bubble fragmented")
+                if let lb = longBubbles.first {
+                    XCTAssertTrue(lb.text.contains("第一行") && lb.text.contains("第十行"), "[\(tag)] 10-line bubble lost lines")
+                }
+
+                XCTAssertTrue(joined.contains("群聊的聊天记录") && joined.contains("先确定核心指标口径"), "[\(tag)] merged-forward card missing")
+                XCTAssertTrue(joined.contains("刚开完会大家对下周上线节奏没有异议"), "[\(tag)] voice-to-text missing")
+                XCTAssertFalse(joined.contains("撤回了一条消息"), "[\(tag)] recall notice leaked")
+                XCTAssertFalse(joined.contains("以下为新消息"), "[\(tag)] new-messages notice leaked")
+                XCTAssertFalse(joined.contains("微信红包") || joined.contains("微信转账"), "[\(tag)] red packet/transfer footer leaked")
+                XCTAssertFalse(senders.contains { $0.contains("拍了拍") }, "[\(tag)] system notice hijacked senderLabel: \(senders)")
+                XCTAssertTrue(joined.contains("系统通知后面紧跟的正常消息"), "[\(tag)] peer bubble after system notice missing")
+            }
+        }
+    }
+
+    // MARK: - 2f. Viewport-Clipped Bubbles & Tall Window Clip Threshold
+
+    func testViewportClippedBubblesTopAndBottomAndTallWindowNoFalsePositive() throws {
+        for theme in [QATheme.wechat421Light, QATheme.wechat421Dark] {
+            for scale in [CGFloat(1.0), CGFloat(2.0)] {
+                let tag = "\(theme.name)@\(Int(scale))x"
+                let cfg = RenderConfig(title: "裁切边界测试", theme: theme, scale: scale, logicalHeight: 720, headerHeight: 66, inputHeight: 180)
+                let img = renderWindow(cfg) { d in
+                    d.drawPeerBubble(text: "被顶部导航栏遮挡的上半行内容\n露在顶部的下半行完整文字", atY: cfg.headerHeight - 20)
+                    d.drawSelfBubble(text: "中间完全可见的绿色消息", atY: cfg.headerHeight + 130)
+                    d.drawPeerBubble(text: "露在底部的上半行完整文字\n被底部输入框遮挡的下半行内容", atY: d.chatBottomY - 30)
+                }
+
+                let (_, frameOpt) = try recognize(img, cfg: cfg)
+                let frame = try XCTUnwrap(frameOpt, "[\(tag)] frame is nil")
+                XCTAssertEqual(frame.bubbles.count, 3, "[\(tag)] expected 3 bubbles")
+                if frame.bubbles.count == 3 {
+                    XCTAssertTrue(frame.bubbles[0].isTopClipped, "[\(tag)] top bubble must be flagged isTopClipped")
+                    XCTAssertFalse(frame.bubbles[1].isTopClipped || frame.bubbles[1].isBottomClipped, "[\(tag)] middle bubble must not be clipped")
+                    XCTAssertTrue(frame.bubbles[2].isBottomClipped, "[\(tag)] bottom bubble must be flagged isBottomClipped")
+                }
+            }
+        }
+
+        // Tall 1300pt window: unclipped bubble 12pt below header must NOT false-positive isTopClipped
+        let cfgTall = RenderConfig(title: "高屏裁切误判", theme: .wechat421Light, scale: 2.0, logicalWidth: 1200, logicalHeight: 1300, headerHeight: 66, inputHeight: 180)
+        let imgTall = renderWindow(cfgTall) { d in
+            d.drawPeerBubble(text: "顶部完全可见未裁切气泡", atY: cfgTall.headerHeight + 12)
+            d.drawSelfBubble(text: "第二条回复消息", atY: cfgTall.headerHeight + 90)
+        }
+        let (_, frameTall) = try recognize(imgTall, cfg: cfgTall)
+        XCTAssertEqual(frameTall?.bubbles.first?.isTopClipped, false)
+    }
+
+    // MARK: - 3. Window Geometry & Layout Extremes
+
+    func testUltraWideCompactPopoutAndRightDrawerLayouts() throws {
+        // 1. Ultra-wide 2000x900 (1x & 2x) with 300pt sidebar (0.15)
+        for scale in [CGFloat(1.0), CGFloat(2.0)] {
+            let tag = "2000x900@\(Int(scale))x"
+            let cfg = RenderConfig(title: "超宽屏技术群 (15)", theme: .wechat421Light, scale: scale, logicalWidth: 2000, logicalHeight: 900, sidebarWidth: 300, headerHeight: 66, inputHeight: 190)
+            let img = renderWindow(cfg) { d in
+                d.drawTimeDivider("10:30")
+                d.drawPeerBubble(sender: "陈工", text: "超宽屏左侧气泡首字不能被裁切")
+                d.drawSelfBubble(text: "收到我这边核验一下显示效果")
+            }
+            let (geo, frameOpt) = try recognize(img, cfg: cfg)
+            XCTAssertLessThan(abs(geo.paneLeft - 0.15), 0.02, "[\(tag)] paneLeft=\(geo.paneLeft) missed 300pt sidebar")
+            let frame = try XCTUnwrap(frameOpt, "[\(tag)] ultra-wide window returned nil")
+            XCTAssertEqual(frame.title, "超宽屏技术群")
+            XCTAssertEqual(frame.bubbles.count, 2)
+            XCTAssertTrue(frame.bubbles[0].text.contains("超宽屏左侧气泡首字不能被裁切"))
+        }
+
+        // 2. Standalone popout window (no sidebar) with both named AND empty CGWindowName
+        let cfgPop = RenderConfig(title: "独立弹窗联调", theme: .wechat421Light, scale: 2.0, logicalWidth: 760, logicalHeight: 700, sidebarWidth: 0)
+        let imgPop = renderWindow(cfgPop) { d in
+            d.drawPeerBubble(text: "弹窗没有侧边栏左侧文字应完整保留", maxWidth: 420)
+            d.drawSelfBubble(text: "确认弹窗模式识别正常")
+        }
+        let (geoPopNamed, fPopNamed) = try recognize(imgPop, cfg: cfgPop, windowTitle: "独立弹窗联调", windowTitleHint: "独立弹窗联调")
+        XCTAssertLessThan(geoPopNamed.paneLeft, 0.05)
+        XCTAssertEqual(fPopNamed?.bubbles.count, 2)
+
+        let (geoPopEmpty, fPopEmpty) = try recognize(imgPop, cfg: cfgPop, windowTitle: "", windowTitleHint: nil)
+        XCTAssertLessThan(geoPopEmpty.paneLeft, 0.05)
+        XCTAssertEqual(fPopEmpty?.title, "独立弹窗联调")
+        XCTAssertEqual(fPopEmpty?.bubbles.count, 2)
+
+        // 3. Right-side "聊天信息" drawer (~260pt) open in BOTH Light & Dark Mode
+        for theme in [QATheme.wechat421Light, QATheme.wechat421Dark] {
+            let tag = "Drawer-\(theme.name)"
+            let cfgD = RenderConfig(
+                title: "项目核心群 (18)",
+                theme: theme,
+                scale: 2.0,
+                logicalWidth: 1120,
+                logicalHeight: 800,
+                sidebarWidth: 280,
+                headerHeight: 66,
+                inputHeight: 180,
+                rightDrawerWidth: 260,
+                inputDraftText: "抽屉打开时草稿不能泄露"
+            )
+            let imgD = renderWindow(cfgD) { d in
+                d.drawTimeDivider("15:40")
+                d.drawPeerBubble(sender: "Alice", text: "右侧聊天信息抽屉打开时消息要干净")
+                d.drawSelfBubble(text: "好的收到我马上确认")
+                d.drawLinkCard(rightAligned: true, title: "右侧抽屉下的自发链接卡片", summary: "验证自发卡片不会被判成对方", domain: "example.com")
+            }
+            let (geoD, frameOpt) = try recognize(imgD, cfg: cfgD)
+            XCTAssertLessThan(geoD.paneRight, 0.80, "[\(tag)] paneRight must exclude 260pt right drawer: \(geoD.paneRight)")
+            let frame = try XCTUnwrap(frameOpt, "[\(tag)] frame is nil")
+            let joined = frame.bubbles.map(\.text).joined(separator: "\n")
+            XCTAssertFalse(joined.contains("查找聊天内容"), "[\(tag)] leaked drawer text")
+            XCTAssertFalse(joined.contains("消息免打扰"), "[\(tag)] leaked drawer text")
+            XCTAssertFalse(joined.contains("每周五下午同步进度"), "[\(tag)] leaked drawer announcement")
+            XCTAssertFalse(joined.contains("草稿不能泄露"), "[\(tag)] leaked input draft")
+            XCTAssertEqual(frame.bubbles.count, 3, "[\(tag)] expected 3 real messages, got: \(frame.bubbles)")
+            if frame.bubbles.count == 3 {
+                XCTAssertEqual(frame.bubbles[0].side, .peer)
+                XCTAssertEqual(frame.bubbles[0].senderLabel, "Alice")
+                XCTAssertEqual(frame.bubbles[0].timeLabel, "15:40")
+                XCTAssertEqual(frame.bubbles[1].side, .selfUser)
+                XCTAssertEqual(frame.bubbles[2].side, .selfUser)
+            }
+        }
+
+        // 4. Compact 800x460 window with tall 200pt input box + quoted-reply pill inside input box
+        let cfgIn = RenderConfig(title: "输入栏泄漏测试", theme: .wechat421Light, scale: 2.0, logicalWidth: 800, logicalHeight: 460, sidebarWidth: 230, headerHeight: 60, inputHeight: 200)
+        let imgIn = renderWindow(cfgIn) { d in
+            d.drawPeerBubble(text: "正常聊天消息一条")
+        }
+        let pixW = Int(cfgIn.logicalWidth * cfgIn.scale), pixH = Int(cfgIn.logicalHeight * cfgIn.scale)
+        let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: pixW, pixelsHigh: pixH,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        )!
+        rep.size = NSSize(width: cfgIn.logicalWidth, height: cfgIn.logicalHeight)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)!
+        NSGraphicsContext.current!.cgContext.draw(imgIn, in: CGRect(x: 0, y: 0, width: cfgIn.logicalWidth, height: cfgIn.logicalHeight))
+        let pillRect = NSRect(x: 254, y: cfgIn.logicalHeight - 290 - 34, width: 260, height: 34)
+        QATheme.wechat421Light.peerBubbleBG.setFill()
+        NSBezierPath(roundedRect: pillRect, xRadius: 5, yRadius: 5).fill()
+        ("回复张三: 输入框待发引用条" as NSString).draw(
+            in: NSRect(x: 266, y: cfgIn.logicalHeight - 298 - 20, width: 236, height: 20),
+            withAttributes: [.font: NSFont.systemFont(ofSize: 13), .foregroundColor: QATheme.wechat421Light.peerText]
+        )
+        NSGraphicsContext.restoreGraphicsState()
+        let (geoIn, frameIn) = try recognize(rep.cgImage!, cfg: cfgIn)
+        XCTAssertGreaterThan(geoIn.inputFloor, 0.40)
+        XCTAssertFalse(frameIn?.bubbles.map(\.text).joined().contains("输入框待发引用条") ?? false)
+    }
+
+    func testHeaders_BoxGlyphFallback_Emoji_GroupCounts_SpecialStreams_WideSelfQuote() throws {
+        // 1. Box-glyph / icon-artifact header ("口口") must fall back instead of returning .rejectedNonChat
+        let cfgBox = RenderConfig(title: "口口", theme: .wechat421Light, scale: 2.0)
+        let imgBox = renderWindow(cfgBox) { d in
+            d.drawPeerBubble(text: "图标昵称联系人消息不能被误当成非聊天页")
+            d.drawSelfBubble(text: "好的收到")
+        }
+        let (_, frameBox) = try recognize(imgBox, cfg: cfgBox, fallbackTitle: "当前微信会话")
+        let unwrappedBox = try XCTUnwrap(frameBox)
+        XCTAssertTrue(unwrappedBox.usedFallbackTitle)
+        XCTAssertEqual(unwrappedBox.bubbles.count, 2)
+
+        // 2. Pure-emoji headers fall back cleanly
+        for emoji in ["🐧", "🐧🐱"] {
+            let cfg = RenderConfig(title: emoji, theme: .wechat421Light, scale: 2.0)
+            let img = renderWindow(cfg) { d in
+                d.drawPeerBubble(text: "企鹅联系人消息")
+                d.drawSelfBubble(text: "确认回复")
+            }
+            let (_, f) = try recognize(img, cfg: cfg, fallbackTitle: "当前微信会话")
+            XCTAssertEqual(f?.usedFallbackTitle, true)
+            XCTAssertEqual(f?.bubbles.count, 2)
+        }
+
+        // 3. Group (1) vs (23) + muted bell
+        let cfg1 = RenderConfig(title: "备忘录 (1)", theme: .wechat421Light, scale: 2.0, titleSuffixBell: true)
+        let (_, f1) = try recognize(renderWindow(cfg1) { $0.drawSelfBubble(text: "单人群测试") }, cfg: cfg1)
+        XCTAssertEqual(f1?.title, "备忘录")
+        XCTAssertEqual(f1?.isGroup, false)
+
+        let cfg23 = RenderConfig(title: "核心研发群 (23)", theme: .wechat421Light, scale: 2.0, titleSuffixBell: true)
+        let (_, f23) = try recognize(renderWindow(cfg23) { $0.drawPeerBubble(sender: "李四", text: "二十三人群测试") }, cfg: cfg23)
+        XCTAssertEqual(f23?.title, "核心研发群")
+        XCTAssertEqual(f23?.isGroup, true)
+
+        // 4. Special system streams vs 文件传输助手
+        for (hdr, shouldCapture) in [("服务通知", false), ("订阅号消息", false), ("微信支付", false), ("文件传输助手", true)] {
+            let cfg = RenderConfig(title: hdr, theme: .wechat421Light, scale: 2.0)
+            let (_, frame) = try recognize(renderWindow(cfg) { $0.drawPeerBubble(text: "测试消息内容一条") }, cfg: cfg, fallbackTitle: "当前微信会话")
+            if shouldCapture {
+                XCTAssertEqual(frame?.title, hdr)
+            } else {
+                XCTAssertNil(frame, "Non-chat stream '\(hdr)' must return nil even with fallbackTitle")
+            }
+        }
+
+        // 5. Wide right-aligned quote chip under self green bubble stays .selfUser
+        let cfgQ = RenderConfig(title: "引用归属测试", theme: .wechat421Light, scale: 2.0, logicalWidth: 900, logicalHeight: 700, sidebarWidth: 300)
+        let imgQ = renderWindow(cfgQ) { d in
+            d.drawSelfBubble(text: "好的我马上改")
+            d.drawQuoteChip(rightAligned: true, text: "张明: 这是一段非常长的被引用原文用于验证右侧宽引用条归属不会翻转", gapAbove: 4, maxWidth: 440)
+        }
+        let (_, frameQ) = try recognize(imgQ, cfg: cfgQ)
+        let quoteBubble = try XCTUnwrap(frameQ?.bubbles.first(where: { $0.text.contains("被引用原文") }))
+        XCTAssertEqual(quoteBubble.side, .selfUser)
+    }
+
+    func testBuildBubbles_VerticalOverlapMergeAndHorizontalRowSortAndRecallReedit() {
+        let rec = WeChatFrameRecognizer()
+
+        // Vertical 0.002 bounding-box overlap stays 1 bubble
+        let wrappedObs: [WeChatFrameRecognizer.ObsItem] = [
+            .init(text: "深入对比本地证据链与向量检索的延", x: 0.32, y: 0.600, w: 0.22, h: 0.022, confidence: 0.9, isGreen: false, surface: .peerBubble),
+            .init(text: "迟差异与成本曲线", x: 0.32, y: 0.580, w: 0.14, h: 0.022, confidence: 0.9, isGreen: false, surface: .peerBubble),
+        ]
+        let wrappedBubbles = rec.buildBubbles(observations: wrappedObs, paneLeft: 0.25, inputFloor: 0.20, isGroup: false, rgba: nil)
+        XCTAssertEqual(wrappedBubbles.count, 1)
+
+        // Same-line horizontal fragments with 0.0016 y jitter stay ordered left-to-right and merged
+        let horizObs: [WeChatFrameRecognizer.ObsItem] = [
+            .init(text: "左半句内容", x: 0.32, y: 0.5004, w: 0.10, h: 0.020, confidence: 0.9, isGreen: false, surface: .peerBubble),
+            .init(text: "右半句内容", x: 0.43, y: 0.5020, w: 0.10, h: 0.020, confidence: 0.9, isGreen: false, surface: .peerBubble),
+        ]
+        let horizBubbles = rec.buildBubbles(observations: horizObs, paneLeft: 0.25, inputFloor: 0.20, isGroup: false, rgba: nil)
+        XCTAssertEqual(horizBubbles.count, 1)
+        XCTAssertEqual(horizBubbles.first?.text, "左半句内容 右半句内容")
+
+        // Recall notice with "重新编辑" is filtered out
+        let recallObs: [WeChatFrameRecognizer.ObsItem] = [
+            .init(text: "你撤回了一条消息 重新编辑", x: 0.45, y: 0.50, w: 0.20, h: 0.020, confidence: 0.9, isGreen: false, surface: .peerBubble),
+            .init(text: "正常消息保留一条", x: 0.32, y: 0.40, w: 0.15, h: 0.020, confidence: 0.9, isGreen: false, surface: .peerBubble),
+        ]
+        let recallBubbles = rec.buildBubbles(observations: recallObs, paneLeft: 0.25, inputFloor: 0.20, isGroup: false, rgba: nil)
+        XCTAssertEqual(recallBubbles.map(\.text), ["正常消息保留一条"])
+    }
+
+    // MARK: - 4. TimelineStitcher, Scope Backfill, HeaderHash, AutoScroller & CaptureBoundary
+
+    func testTimelineStitcher_RepeatedMessages_GapTimeReset_PostGapBackfill_ClippedSliverPreserved() {
+        // 1. Repeated short tokens ["收到", "收到"] must NOT beat strong unique anchor and invert direction
+        let sRep = TimelineStitcher()
+        _ = sRep.ingestFrame(title: "群", isGroup: true, bubbles: [
+            CapturedBubble(side: .peer, text: "讨论方案细节一条较长消息"),
+            CapturedBubble(side: .selfUser, text: "收到", isGreen: true),
+            CapturedBubble(side: .selfUser, text: "收到", isGreen: true),
+        ], preferredGapDirection: .up)
+        let rRep = sRep.ingestFrame(title: "群", isGroup: true, bubbles: [
+            CapturedBubble(side: .selfUser, text: "收到", isGreen: true),
+            CapturedBubble(side: .selfUser, text: "收到", isGreen: true),
+            CapturedBubble(side: .peer, text: "讨论方案细节一条较长消息"),
+        ], preferredGapDirection: .up)
+        XCTAssertEqual(rRep.direction, .up)
+        let dRep = sRep.buildDraft(source: .ocrAutoScroll)
+        XCTAssertEqual(dRep.messages.map(\.text), [
+            "收到", "收到", "讨论方案细节一条较长消息", "收到", "收到",
+        ])
+        XCTAssertEqual(Set(dRep.messages.map(\.id)).count, 5)
+
+        // 2. activeTimeLabel resets across a gap marker (no old timestamp bleed)
+        let sGap = TimelineStitcher()
+        _ = sGap.ingestFrame(title: "群", isGroup: false, bubbles: [
+            CapturedBubble(side: .peer, text: "今天下午最新的消息没有带时间戳"),
+            CapturedBubble(side: .selfUser, text: "今天下午最新的第二条回复消息", isGreen: true),
+        ], preferredGapDirection: .up)
+        _ = sGap.ingestFrame(title: "群", isGroup: false, bubbles: [
+            CapturedBubble(side: .peer, text: "上周一的历史讨论第一条消息", timeLabel: "2026-12-10 09:00"),
+            CapturedBubble(side: .peer, text: "上周一的历史讨论第二条消息"),
+        ], preferredGapDirection: .up)
+        XCTAssertNil(sGap.buildDraft(source: .ocrAutoScroll).messages.last?.timeLabel)
+
+        // 3. Post-gap upward stitching aligns against trailing segment (no order scramble or duplicate M20)
+        let stale = TimelineStitcher()
+        _ = stale.ingestFrame(title: "产品群", isGroup: true, bubbles: [
+            CapturedBubble(side: .peer, text: "历史第一条很长的消息内容M1"),
+            CapturedBubble(side: .peer, text: "历史第二条很长的消息内容M2"),
+        ], preferredGapDirection: .down)
+        _ = stale.ingestFrame(title: "产品群", isGroup: true, bubbles: [
+            CapturedBubble(side: .peer, text: "底部最新消息内容M20"),
+            CapturedBubble(side: .selfUser, text: "底部最新回复内容M21", isGreen: true),
+        ], preferredGapDirection: .down)
+        let rSeg = stale.ingestFrame(title: "产品群", isGroup: true, bubbles: [
+            CapturedBubble(side: .peer, text: "倒数第四条消息内容M18"),
+            CapturedBubble(side: .peer, text: "倒数第三条消息内容M19"),
+            CapturedBubble(side: .peer, text: "底部最新消息内容M20"),
+        ], preferredGapDirection: .up)
+        XCTAssertEqual(rSeg.direction, .up)
+        XCTAssertEqual(rSeg.gapCount, 1)
+        let segTexts = stale.buildDraft(source: .ambientOCR).messages.filter { !$0.isGapMarker }.map(\.text)
+        XCTAssertEqual(segTexts, [
+            "历史第一条很长的消息内容M1",
+            "历史第二条很长的消息内容M2",
+            "倒数第四条消息内容M18",
+            "倒数第三条消息内容M19",
+            "底部最新消息内容M20",
+            "底部最新回复内容M21",
+        ])
+
+        // 4. Clipped top entry is NOT silently deleted when replacementPrefix is empty
+        let sClip = TimelineStitcher()
+        _ = sClip.ingestFrame(title: "群", isGroup: false, bubbles: [
+            CapturedBubble(side: .peer, text: "顶部裁切露出的第一条尾部", isTopClipped: true),
+            CapturedBubble(side: .peer, text: "第二条完整锚点消息内容"),
+            CapturedBubble(side: .selfUser, text: "第三条完整锚点回复内容", isGreen: true),
+            CapturedBubble(side: .peer, text: "第四条完整尾部消息内容"),
+        ])
+        _ = sClip.ingestFrame(title: "群", isGroup: false, bubbles: [
+            CapturedBubble(side: .peer, text: "第二条完整锚点消息内容"),
+            CapturedBubble(side: .selfUser, text: "第三条完整锚点回复内容", isGreen: true),
+            CapturedBubble(side: .peer, text: "底部微弱", isBottomClipped: true),
+        ], preferredGapDirection: .up)
+        XCTAssertTrue(sClip.buildDraft(source: .ocrAutoScroll).messages.map(\.text).contains("顶部裁切露出的第一条尾部"))
+    }
+
+    func testAmbientBackfillSatisfactionDoesNotShortCircuitOnDisconnectedArchive() {
+        let ref = ISO8601DateFormatter().date(from: "2026-12-20T08:00:00Z")!
+
+        // Disconnected yesterday archive MUST NOT short-circuit `.today` backfill on step 0!
+        let storedYesterday = [ChatMessage(sender: "Alice", side: .peer, text: "昨天存盘的旧消息完整内容", timeLabel: "2026-12-19 18:00")]
+        let currentScreenToday = (1...5).map {
+            ChatMessage(sender: "Alice", side: .peer, text: "今天底部第\($0)条消息内容", timeLabel: "2026-12-20 15:5\($0)")
+        }
+        XCTAssertFalse(
+            AmbientWeChatCollector.isBackfillSatisfied(
+                scope: .today,
+                freshMessages: currentScreenToday,
+                storedMessages: storedYesterday,
+                referenceDate: ref
+            )
+        )
+
+        // Once fresh scroll connects to yesterday's stored message, `.today` IS satisfied!
+        let connectedFresh = [storedYesterday[0]] + currentScreenToday
+        XCTAssertTrue(
+            AmbientWeChatCollector.isBackfillSatisfied(
+                scope: .today,
+                freshMessages: connectedFresh,
+                storedMessages: storedYesterday,
+                referenceDate: ref
+            )
+        )
+
+        // Disconnected old 50-message archive MUST NOT short-circuit `.last30`!
+        let oldArchive50 = (1...50).map { ChatMessage(sender: "Alice", side: .peer, text: "上个月归档的第\($0)条完整消息") }
+        XCTAssertFalse(
+            AmbientWeChatCollector.isBackfillSatisfied(
+                scope: .last30,
+                freshMessages: currentScreenToday,
+                storedMessages: oldArchive50,
+                referenceDate: ref
+            )
+        )
+
+        // mergeUniqueCountMessages preserves genuinely repeated identical messages ("收到" x3)
+        let storedOne = [ChatMessage(id: "s1", sender: "我", side: .selfUser, text: "收到")]
+        let capturedThree = [
+            ChatMessage(id: "c1", sender: "我", side: .selfUser, text: "收到"),
+            ChatMessage(id: "c2", sender: "我", side: .selfUser, text: "收到"),
+            ChatMessage(id: "c3", sender: "我", side: .selfUser, text: "收到"),
+        ]
+        let mergedCount = AmbientWeChatCollector.mergeUniqueCountMessages(stored: storedOne, captured: capturedThree)
+        XCTAssertEqual(mergedCount.count, 3, "Genuine repeated '收到' messages must not collapse to 1")
+    }
+
+    @MainActor
+    func testHeaderHashAutoScrollerCalibrationGeometryAndCaptureBoundary() {
+        let rec = WeChatFrameRecognizer()
+        var hashes: [String: String] = [:]
+        for emoji in ["🐧", "🐱", "🔥"] {
+            let cfg = RenderConfig(title: emoji, theme: .wechat421Light, scale: 2.0)
+            let img = renderWindow(cfg) { $0.drawPeerBubble(text: "测试消息") }
+            let geo = rec.inspectGeometryAndHash(cgImage: img, windowFrameWidth: cfg.logicalWidth, windowFrameHeight: cfg.logicalHeight, windowTitle: "微信")
+            hashes[emoji] = rec.computeHeaderHash(cgImage: img, paneLeft: geo.paneLeft, paneRight: geo.paneRight, headerBottom: geo.headerBottom)
+        }
+        XCTAssertEqual(Set(hashes.values).count, 3)
+
+        // AutoScroller: .gapUp must NOT prematurely lock hasCalibratedDirection
+        let scroller = AutoScroller()
+        scroller.resetForSession()
+        scroller.observeStitchDirection(.gapUp)
+        XCTAssertFalse(scroller.hasCalibratedDirection)
+        scroller.observeStitchDirection(.down)
+        XCTAssertTrue(scroller.hasCalibratedDirection)
+        XCTAssertTrue(scroller.isInvertedSign)
+
+        // Compact 800x460 scroll distance leaves >= 45% overlap
+        let compactCtx = AutoScroller.StepContext(
+            windowFrame: CGRect(x: 100, y: 100, width: 800, height: 460),
+            paneLeft: 230.0 / 800.0,
+            inputFloor: 190.0 / 460.0
+        )
+        let scrollFrac = Double(compactCtx.stepScrollPixels) / 210.0
+        XCTAssertLessThanOrEqual(scrollFrac, 0.55)
+
+        // Right-drawer scrollPoint stays centered inside chat pane (well left of 260pt drawer)
+        let drawerCtx = AutoScroller.StepContext(
+            windowFrame: CGRect(x: 100, y: 100, width: 860, height: 700),
+            paneLeft: 240.0 / 860.0,
+            paneRight: 600.0 / 860.0,
+            inputFloor: 180.0 / 700.0
+        )
+        XCTAssertLessThan(drawerCtx.scrollPoint.x, 600.0)
+        XCTAssertGreaterThan(drawerCtx.scrollPoint.x, 400.0)
+
+        // CaptureBoundary: system windows ignored, popout chat names containing keywords preserved
+        XCTAssertTrue(CaptureBoundary.isIgnoredWindowTitle("朋友圈"))
+        XCTAssertTrue(CaptureBoundary.isIgnoredWindowTitle("小程序"))
+        XCTAssertTrue(CaptureBoundary.isIgnoredWindowTitle("图片查看 - photo.png"))
+        XCTAssertTrue(CaptureBoundary.isIgnoredWindowTitle("Settings"))
+        XCTAssertFalse(CaptureBoundary.isIgnoredWindowTitle("小程序研发群"))
+        XCTAssertFalse(CaptureBoundary.isIgnoredWindowTitle("视频号增长组"))
+        XCTAssertFalse(CaptureBoundary.isIgnoredWindowTitle("朋友圈运营讨论"))
+        XCTAssertFalse(CaptureBoundary.isIgnoredWindowTitle("AI Settings Discussion"))
+    }
+}

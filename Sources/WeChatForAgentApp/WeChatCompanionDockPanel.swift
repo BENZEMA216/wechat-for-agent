@@ -128,10 +128,40 @@ final class WeChatCompanionDockController {
     private static let rightInset: CGFloat = 64
     private static let topInset: CGFloat = 14
 
+    private final class DockTeardown: @unchecked Sendable {
+        var trackingTimer: Timer?
+        var workspaceObservers: [NSObjectProtocol] = []
+
+        func stopTimer() {
+            trackingTimer?.invalidate()
+            trackingTimer = nil
+        }
+
+        func removeObservers() {
+            let center = NSWorkspace.shared.notificationCenter
+            for obs in workspaceObservers {
+                center.removeObserver(obs)
+            }
+            workspaceObservers.removeAll()
+        }
+
+        func tearDown() {
+            guard trackingTimer != nil || !workspaceObservers.isEmpty else { return }
+            if Thread.isMainThread {
+                stopTimer()
+                removeObservers()
+            } else {
+                DispatchQueue.main.async { [self] in
+                    stopTimer()
+                    removeObservers()
+                }
+            }
+        }
+    }
+
     private let hostingView: DockHostingView<WeChatCompanionDockView>
-    private var workspaceObservers: [NSObjectProtocol] = []
+    private let teardown = DockTeardown()
     private var cancellables: Set<AnyCancellable> = []
-    private var trackingTimer: Timer?
     private var isStarted = false
     private var lastWeChatFrame: CGRect?
     private var offset: CGVector
@@ -162,11 +192,7 @@ final class WeChatCompanionDockController {
     }
 
     deinit {
-        trackingTimer?.invalidate()
-        let center = NSWorkspace.shared.notificationCenter
-        for obs in workspaceObservers {
-            center.removeObserver(obs)
-        }
+        teardown.tearDown()
     }
 
     // MARK: Public API
@@ -243,7 +269,7 @@ final class WeChatCompanionDockController {
         removeWorkspaceObservers()
         let center = NSWorkspace.shared.notificationCenter
 
-        workspaceObservers.append(
+        teardown.workspaceObservers.append(
             center.addObserver(
                 forName: NSWorkspace.didActivateApplicationNotification,
                 object: nil,
@@ -258,7 +284,7 @@ final class WeChatCompanionDockController {
             NSWorkspace.screensDidSleepNotification,
             NSWorkspace.sessionDidResignActiveNotification,
         ] {
-            workspaceObservers.append(
+            teardown.workspaceObservers.append(
                 center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                     MainActor.assumeIsolated { self?.hideAndStopTracking() }
                 }
@@ -271,7 +297,7 @@ final class WeChatCompanionDockController {
             NSWorkspace.sessionDidBecomeActiveNotification,
             NSWorkspace.activeSpaceDidChangeNotification,
         ] {
-            workspaceObservers.append(
+            teardown.workspaceObservers.append(
                 center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                     MainActor.assumeIsolated { self?.evaluateVisibility(forceReposition: true) }
                 }
@@ -280,11 +306,7 @@ final class WeChatCompanionDockController {
     }
 
     private func removeWorkspaceObservers() {
-        let center = NSWorkspace.shared.notificationCenter
-        for obs in workspaceObservers {
-            center.removeObserver(obs)
-        }
-        workspaceObservers.removeAll()
+        teardown.removeObservers()
     }
 
     // MARK: Visibility & Tracking
@@ -308,24 +330,26 @@ final class WeChatCompanionDockController {
     private func hideAndStopTracking() {
         stopTracking()
         lastWeChatFrame = nil
+        if !viewModel.currentChatTitle.isEmpty {
+            viewModel.currentChatTitle = ""
+        }
         if panel.isVisible {
             panel.orderOut(nil)
         }
     }
 
     private func startTrackingIfNeeded() {
-        guard trackingTimer == nil else { return }
+        guard teardown.trackingTimer == nil else { return }
         let timer = Timer(timeInterval: Self.trackingInterval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.trackTick() }
         }
         timer.tolerance = 0.08
         RunLoop.main.add(timer, forMode: .common)
-        trackingTimer = timer
+        teardown.trackingTimer = timer
     }
 
     private func stopTracking() {
-        trackingTimer?.invalidate()
-        trackingTimer = nil
+        teardown.stopTimer()
     }
 
     private func trackTick() {
@@ -362,8 +386,8 @@ final class WeChatCompanionDockController {
         let provided = titleProvider?()?.trimmingCharacters(in: .whitespacesAndNewlines)
         let cg = windowTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         let cgMeaningful = (cg.isEmpty || cg == "微信" || cg.lowercased() == "wechat") ? nil : cg
-        let next = (provided?.isEmpty == false ? provided : nil) ?? cgMeaningful
-        if let next, next != viewModel.currentChatTitle {
+        let next = (provided?.isEmpty == false ? provided : nil) ?? cgMeaningful ?? ""
+        if next != viewModel.currentChatTitle {
             viewModel.currentChatTitle = next
         }
     }

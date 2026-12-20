@@ -12,6 +12,7 @@ public enum TextSanitizer {
         "腾讯新闻", "微信运动", "公众号", "微信当前窗口", "登录", "微信登录", "语音通话", "视频通话",
         "详情", "群聊的聊天记录", "合并转发的聊天记录", "收藏详情", "消息详情", "资料设置",
         "朋友权限", "发现", "文件", "图片", "视频", "链接", "音乐", "新建群聊", "选择联系人",
+        "微信支付", "wechat pay",
         "moments", "channels", "mini program", "settings", "preferences", "favorites",
     ]
     private static let iconArtifactGlyphs = CharacterSet(charactersIn: "□▢◯⊕⊗✕×≡⋮⋯▸▾◂▴⊞⊡🔔🔕📌···…")
@@ -23,7 +24,7 @@ public enum TextSanitizer {
     ]
 
     public static let systemNoiseRegex = try! NSRegularExpression(
-        pattern: #"^(?:.*撤回了一条消息|你已添加了.*|以上是打招呼的内容|.*加入了群聊|.*邀请.*加入了群聊|.*拍了拍.*|以下为新消息)$"#
+        pattern: #"^(?:.*撤回了一条消息(?:\s*重新编辑)?|你已添加了.*|以上是打招呼的内容|.*加入了群聊|.*邀请.*加入了群聊|.*拍了拍.*|以下为新消息)$"#
     )
 
     public static func decodeEntities(_ text: String) -> String {
@@ -102,20 +103,30 @@ public enum TextSanitizer {
     }
 
     public static func isPlausibleChatTitle(_ raw: String, fromOCR: Bool = true) -> Bool {
-        if fromOCR && !OCRQuality.accepts(raw, title: true) { return false }
+        // Strip trailing WeChat group member count like " (2)" BEFORE symbol-ratio OCR quality check
+        // so legitimate 1-CJK-char groups ("群 (2)", "家 (4)") are not rejected for having 2/4 = 50% parentheses.
+        let rawWithoutCount = raw.replacingOccurrences(of: #"\s*[（(]\d+[）)]$"#, with: "", options: .regularExpression)
+        if fromOCR && !OCRQuality.accepts(rawWithoutCount, title: true) { return false }
         let norm = normalizeTitle(raw)
-        if norm.isEmpty || (fromOCR && norm != raw && !OCRQuality.accepts(norm, title: true)) { return false }
+        if norm.isEmpty || (fromOCR && norm != rawWithoutCount && !OCRQuality.accepts(norm, title: true)) { return false }
         let lower = norm.lowercased()
         if nonChatTitles.contains(lower) || norm.hasSuffix("的聊天记录") { return false }
-        // Reject explicit URLs and OCR-typo URLs (scheme, www., or domain+path), while allowing
-        // legitimate bare-domain group/contact names like "rawmemory.app" or "AI.dev".
+        // Reject explicit URLs and OCR-typo URLs (scheme, missing colon, fullwidth colon, www., or domain+path),
+        // while allowing legitimate bare-domain group/contact names like "rawmemory.app" or "AI.dev".
         if lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("www.") { return false }
-        if lower.range(of: #"^(?:htt[a-z0-9]{1,3}://|[a-z0-9.-]+\.(?:com|cn|net|org|io|app|dev|ai|co)/)"#, options: .regularExpression) != nil {
+        if lower.range(of: #"^(?:(?:h?tt?p[a-z0-9]{0,3}|htt[a-z0-9]{1,3})[:：]?//|[a-z0-9.-]+\.(?:com|cn|net|org|io|app|dev|ai|co)/)"#, options: .regularExpression) != nil {
             return false
         }
         if norm.range(
             of: #"^(?:(?:昨天|今天|前天|星期[一二三四五六日天]|周[一二三四五六日天]|\d{1,2}月\d{1,2}日|\d{4}年\d{1,2}月\d{1,2}日)\s*|(?:(?:\d{4}[/-])?\d{1,2}[/-]\d{1,2})\s+)?(?:上午|下午|晚上|凌晨|中午)?\s*\d{1,2}:\d{2}$"#,
             options: .regularExpression
+        ) != nil {
+            return false
+        }
+        // Reject standalone relative/calendar date dividers (no trailing HH:mm).
+        if norm.range(
+            of: #"^(?:昨天|今天|前天|yesterday|today|星期[一二三四五六日天]|周[一二三四五六日天]|\d{1,2}月\d{1,2}日|\d{4}年\d{1,2}月\d{1,2}日|\d{4}[/-]\d{1,2}[/-]\d{1,2})$"#,
+            options: [.regularExpression, .caseInsensitive]
         ) != nil {
             return false
         }

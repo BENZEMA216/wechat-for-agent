@@ -131,13 +131,23 @@ public final class TimelineStitcher {
         // 3. Evaluate downward-scroll overlap: prefix of `filtered` aligns with suffix of `entries`.
         let downOverlap = bestPrefixSuffixOverlap(frame: filtered, timeline: entries)
 
-        // Choose stronger overlap; tie breaks toward preferred/recent scroll direction.
+        // Choose stronger overlap by anchor quality `(strongAnchors, matchedChars, count)` so genuinely
+        // unique longer messages beat coincidental repeated short tokens (e.g. ["收到", "收到"]);
+        // exact ties break toward preferred/recent scroll direction.
         if upOverlap > 0 || downOverlap > 0 {
+            let upScore = overlapQuality(
+                frame: filtered, frameStart: filtered.count - upOverlap,
+                timeline: entries, timelineStart: 0,
+                count: upOverlap
+            )
+            let downScore = overlapQuality(
+                frame: filtered, frameStart: 0,
+                timeline: entries, timelineStart: entries.count - downOverlap,
+                count: downOverlap
+            )
             let chooseUp: Bool
-            if upOverlap > downOverlap {
-                chooseUp = true
-            } else if downOverlap > upOverlap {
-                chooseUp = false
+            if upScore != downScore {
+                chooseUp = upScore > downScore
             } else {
                 chooseUp = (defaultGapDirection != .down)
             }
@@ -177,7 +187,6 @@ public final class TimelineStitcher {
 
         // 4. Clipped-edge fallback alignment: tolerate 1 clipped sliver at a boundary when >= 2 interior bubbles match.
         if let clippedUp = findClippedUpwardAnchor(frame: filtered) {
-            // Drop the clipped top sliver at entries[0] if frame provides the full unclipped sequence right before the anchor
             let upgraded = upgradeSlice(
                 entriesStart: clippedUp.timelineStart,
                 frame: filtered,
@@ -186,12 +195,23 @@ public final class TimelineStitcher {
             )
             let replaceCount = clippedUp.timelineStart // 1 clipped sliver at head of timeline
             let replacementPrefix = Array(filtered.prefix(clippedUp.frameStart))
-            entries.replaceSubrange(0..<replaceCount, with: replacementPrefix)
-            defaultGapDirection = .up
+            // Only replace a top-clipped head sliver when the new frame actually provides replacement prefix entries;
+            // NEVER silently delete `entries[0]` when `replacementPrefix` is empty!
+            if replaceCount == 0 || !replacementPrefix.isEmpty {
+                entries.replaceSubrange(0..<replaceCount, with: replacementPrefix)
+                defaultGapDirection = .up
+                return FrameMergeReport(
+                    direction: (replacementPrefix.isEmpty && replaceCount == 0) ? .unchanged : .up,
+                    addedCount: max(0, replacementPrefix.count - replaceCount),
+                    upgradedCount: upgraded + replaceCount,
+                    totalMessages: messageCount,
+                    gapCount: gapCount
+                )
+            }
             return FrameMergeReport(
-                direction: .up,
-                addedCount: max(0, replacementPrefix.count - replaceCount),
-                upgradedCount: upgraded + replaceCount,
+                direction: .unchanged,
+                addedCount: 0,
+                upgradedCount: upgraded,
                 totalMessages: messageCount,
                 gapCount: gapCount
             )
@@ -206,15 +226,48 @@ public final class TimelineStitcher {
             let suffixStartInTimeline = clippedDown.timelineStart + clippedDown.matchCount
             let replacedTailCount = entries.count - suffixStartInTimeline
             let replacementSuffix = Array(filtered.dropFirst(clippedDown.frameStart + clippedDown.matchCount))
-            entries.replaceSubrange(suffixStartInTimeline..<entries.count, with: replacementSuffix)
-            defaultGapDirection = .down
+            if replacedTailCount == 0 || !replacementSuffix.isEmpty {
+                entries.replaceSubrange(suffixStartInTimeline..<entries.count, with: replacementSuffix)
+                defaultGapDirection = .down
+                return FrameMergeReport(
+                    direction: (replacementSuffix.isEmpty && replacedTailCount == 0) ? .unchanged : .down,
+                    addedCount: max(0, replacementSuffix.count - replacedTailCount),
+                    upgradedCount: upgraded + replacedTailCount,
+                    totalMessages: messageCount,
+                    gapCount: gapCount
+                )
+            }
             return FrameMergeReport(
-                direction: .down,
-                addedCount: max(0, replacementSuffix.count - replacedTailCount),
-                upgradedCount: upgraded + replacedTailCount,
+                direction: .unchanged,
+                addedCount: 0,
+                upgradedCount: upgraded,
                 totalMessages: messageCount,
                 gapCount: gapCount
             )
+        }
+
+        // 4b. Post-gap active-segment upward stitch: if `entries` already ends with a discontinuous segment
+        // after a gap marker (e.g. `[M1, M2, GAP, M20, M21]`) and the user scrolls UP from the bottom segment,
+        // align against that trailing segment instead of prepending a second gap before `M1`!
+        if let lastGapIdx = entries.lastIndex(where: \.isGapMarker), lastGapIdx + 1 < entries.count {
+            let segStart = lastGapIdx + 1
+            let tailSegment = Array(entries[segStart...])
+            let segUp = bestSuffixPrefixOverlap(frame: filtered, timeline: tailSegment)
+            if segUp > 0 {
+                let upgraded = upgradeSlice(entriesStart: segStart, frame: filtered, frameStart: filtered.count - segUp, count: segUp)
+                let newPrefix = Array(filtered.prefix(filtered.count - segUp))
+                if !newPrefix.isEmpty {
+                    entries.insert(contentsOf: newPrefix, at: segStart)
+                }
+                defaultGapDirection = .up
+                return FrameMergeReport(
+                    direction: newPrefix.isEmpty ? .unchanged : .up,
+                    addedCount: newPrefix.count,
+                    upgradedCount: upgraded,
+                    totalMessages: messageCount,
+                    gapCount: gapCount
+                )
+            }
         }
 
         // 5. Check partial interior overlap (e.g., frame covers entire current timeline plus extensions on one/both sides).
@@ -285,6 +338,8 @@ public final class TimelineStitcher {
 
         for entry in entries {
             if entry.isGapMarker {
+                // Never bleed an old pre-gap timestamp onto unstamped messages after a discontinuous gap!
+                activeTimeLabel = nil
                 messages.append(
                     ChatMessage(
                         id: "gap_\(messages.count)",
@@ -340,6 +395,36 @@ public final class TimelineStitcher {
     }
 
     // MARK: - Overlap & Anchor Matching
+
+    private struct OverlapScore: Comparable {
+        let strongAnchors: Int
+        let matchedChars: Int
+        let count: Int
+
+        static func < (lhs: OverlapScore, rhs: OverlapScore) -> Bool {
+            if lhs.strongAnchors != rhs.strongAnchors { return lhs.strongAnchors < rhs.strongAnchors }
+            if lhs.matchedChars != rhs.matchedChars { return lhs.matchedChars < rhs.matchedChars }
+            return lhs.count < rhs.count
+        }
+    }
+
+    private func overlapQuality(
+        frame: [Entry],
+        frameStart: Int,
+        timeline: [Entry],
+        timelineStart: Int,
+        count: Int
+    ) -> OverlapScore {
+        guard count > 0 else { return OverlapScore(strongAnchors: 0, matchedChars: 0, count: 0) }
+        var strong = 0
+        var chars = 0
+        for i in 0..<count {
+            let len = min(frame[frameStart + i].norm.count, timeline[timelineStart + i].norm.count)
+            chars += len
+            if len >= 6 { strong += 1 }
+        }
+        return OverlapScore(strongAnchors: strong, matchedChars: chars, count: count)
+    }
 
     private func findContainedIndex(frame: [Entry]) -> Int? {
         guard frame.count <= entries.count else { return nil }

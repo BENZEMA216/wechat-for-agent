@@ -36,6 +36,7 @@ final class ShareInboxWatcher {
     private var attachmentsRootProvider: (() -> URL)?
     private var selfNamesProvider: (() -> [String])?
     private var titleHintProvider: (() -> String?)?
+    private var redactionProvider: (() -> RedactionOptions)?
 
     private enum Outcome: Sendable {
         case ready(IncomingShareBatch)
@@ -47,12 +48,14 @@ final class ShareInboxWatcher {
     func start(
         attachmentsRootProvider: @escaping () -> URL,
         selfNamesProvider: @escaping () -> [String],
-        titleHintProvider: @escaping () -> String?
+        titleHintProvider: @escaping () -> String?,
+        redactionProvider: (() -> RedactionOptions)? = nil
     ) {
         stop()
         self.attachmentsRootProvider = attachmentsRootProvider
         self.selfNamesProvider = selfNamesProvider
         self.titleHintProvider = titleHintProvider
+        self.redactionProvider = redactionProvider
         isRunning = true
 
         let paths = ShareInboxPaths.default
@@ -120,6 +123,7 @@ final class ShareInboxWatcher {
             ?? AppSettings().exportDirectoryURL.appendingPathComponent("attachments", isDirectory: true)
         let selfNames = selfNamesProvider?() ?? []
         let fallbackHint = titleHintProvider?()
+        let explicitRedaction = redactionProvider?()
 
         Task { [weak self] in
             let dirs = await Task.detached(priority: .userInitiated) {
@@ -142,12 +146,17 @@ final class ShareInboxWatcher {
                         paths: paths,
                         attachmentsRoot: attachmentsRoot,
                         selfNames: selfNames,
-                        fallbackTitleHint: fallbackHint
+                        fallbackTitleHint: fallbackHint,
+                        explicitRedaction: explicitRedaction
                     )
                 }.value
 
                 // `markBatchProcessed` always removes the directory from `Ready/`, so the ID can be released.
                 self.inFlightBatchIDs.remove(key)
+                guard self.isRunning else {
+                    self.isDraining = false
+                    return
+                }
                 switch outcome {
                 case .ready(let batch):
                     self.onBatchReady?(batch)
@@ -170,7 +179,8 @@ final class ShareInboxWatcher {
         paths: ShareInboxPaths,
         attachmentsRoot: URL,
         selfNames: [String],
-        fallbackTitleHint: String?
+        fallbackTitleHint: String?,
+        explicitRedaction: RedactionOptions?
     ) -> Outcome {
         let manifest: ShareBatchManifest
         do {
@@ -190,13 +200,15 @@ final class ShareInboxWatcher {
             return .failed(manifest.action, "转发内容未通过安全校验，已丢弃：\(error.localizedDescription)")
         }
         let hint = manifest.sourceTitleHint.flatMap { $0.isEmpty ? nil : $0 } ?? fallbackTitleHint
+        let effectiveRedaction = explicitRedaction ?? SettingsStore().load().defaultRedaction
         do {
             let parsed = try WeChatNativeForwardParser().parseSharedFiles(
                 fileURLs,
                 batchID: manifest.batchID,
                 attachmentsRoot: attachmentsRoot,
                 titleHint: hint,
-                selfNames: selfNames
+                selfNames: selfNames,
+                redaction: effectiveRedaction
             )
             paths.markBatchProcessed(batchDir)
             return .ready(IncomingShareBatch(batchDir: batchDir, manifest: manifest, parsed: parsed))

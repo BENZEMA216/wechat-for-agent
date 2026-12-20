@@ -77,12 +77,38 @@ public final class AmbientWeChatCollector: ObservableObject {
     private let coordinator: ArchiveCoordinator
     private var isBackfilling = false
 
+    private final class LifecycleBag: @unchecked Sendable {
+        var foregroundTimer: Timer?
+        var workspaceObservers: [NSObjectProtocol] = []
+
+        func tearDownAll() {
+            if Thread.isMainThread {
+                performTearDownOnMain()
+            } else {
+                DispatchQueue.main.async {
+                    self.performTearDownOnMain()
+                }
+            }
+        }
+
+        private func performTearDownOnMain() {
+            foregroundTimer?.invalidate()
+            foregroundTimer = nil
+            let observers = workspaceObservers
+            workspaceObservers.removeAll()
+            let center = NSWorkspace.shared.notificationCenter
+            for obs in observers {
+                center.removeObserver(obs)
+            }
+        }
+    }
+
     private var settingsProvider: () -> AppSettings
-    private var foregroundTimer: Timer?
-    private var workspaceObservers: [NSObjectProtocol] = []
+    private let lifecycleBag = LifecycleBag()
     private var inFlightOCR = false
     private var lastFrameHashes: [CGWindowID: String] = [:]
     private var stitchersBySlug: [String: TimelineStitcher] = [:]
+    private var forgetGenerationsBySlug: [String: UInt64] = [:]
     private var currentDayKey: String = ""
 
     public var onArchiveUpdated: (() -> Void)?
@@ -103,11 +129,7 @@ public final class AmbientWeChatCollector: ObservableObject {
     }
 
     deinit {
-        foregroundTimer?.invalidate()
-        let center = NSWorkspace.shared.notificationCenter
-        for obs in workspaceObservers {
-            center.removeObserver(obs)
-        }
+        lifecycleBag.tearDownAll()
     }
 
     public func start() {
@@ -171,9 +193,11 @@ public final class AmbientWeChatCollector: ObservableObject {
         updateStatusSummary()
     }
 
-    /// Drops cached in-memory stitcher & pixel hash for a chat when user deletes or excludes it.
+    /// Drops cached in-memory stitcher & pixel hash for a chat when user deletes or excludes it,
+    /// and bumps its forget-generation so any in-flight async OCR/backfill cannot resurrect it.
     public func forgetSession(title: String) {
         let slug = TextSanitizer.safeFileSlug(for: title).lowercased()
+        forgetGenerationsBySlug[slug, default: 0] &+= 1
         stitchersBySlug.removeValue(forKey: slug)
         lastFrameHashes.removeAll()
     }
@@ -184,7 +208,7 @@ public final class AmbientWeChatCollector: ObservableObject {
         removeWorkspaceObservers()
         let center = NSWorkspace.shared.notificationCenter
 
-        workspaceObservers.append(
+        lifecycleBag.workspaceObservers.append(
             center.addObserver(
                 forName: NSWorkspace.didActivateApplicationNotification,
                 object: nil,
@@ -202,10 +226,26 @@ public final class AmbientWeChatCollector: ObservableObject {
             NSWorkspace.willSleepNotification,
             NSWorkspace.sessionDidResignActiveNotification,
         ] {
-            workspaceObservers.append(
+            lifecycleBag.workspaceObservers.append(
                 center.addObserver(forName: interruptName, object: nil, queue: .main) { [weak self] _ in
                     Task { @MainActor in
                         self?.handleSystemInterrupt()
+                    }
+                }
+            )
+        }
+
+        // Resume foreground OCR after sleep/wake or lock/unlock even when WeChat stayed frontmost
+        // (macOS does not re-emit didActivateApplicationNotification in that case).
+        for resumeName in [
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidWakeNotification,
+            NSWorkspace.sessionDidBecomeActiveNotification,
+        ] {
+            lifecycleBag.workspaceObservers.append(
+                center.addObserver(forName: resumeName, object: nil, queue: .main) { [weak self] _ in
+                    Task { @MainActor in
+                        self?.handleSystemResume()
                     }
                 }
             )
@@ -214,10 +254,10 @@ public final class AmbientWeChatCollector: ObservableObject {
 
     private func removeWorkspaceObservers() {
         let center = NSWorkspace.shared.notificationCenter
-        for obs in workspaceObservers {
+        for obs in lifecycleBag.workspaceObservers {
             center.removeObserver(obs)
         }
-        workspaceObservers.removeAll()
+        lifecycleBag.workspaceObservers.removeAll()
     }
 
     private func handleAppActivation(_ app: NSRunningApplication) {
@@ -243,6 +283,19 @@ public final class AmbientWeChatCollector: ObservableObject {
         isWeChatFrontmost = false
         currentWeChatWindowTitle = nil
         updateStatusSummary()
+    }
+
+    private func handleSystemResume() {
+        guard isRunning else { return }
+        guard CaptureBoundary.sessionAvailable() else {
+            updateStatusSummary()
+            return
+        }
+        if let front = NSWorkspace.shared.frontmostApplication {
+            handleAppActivation(front)
+        } else {
+            updateStatusSummary()
+        }
     }
 
     // MARK: - Current Window Title (Cheap, CGWindowList Only)
@@ -338,7 +391,59 @@ public final class AmbientWeChatCollector: ObservableObject {
         return prefix
     }
 
-    nonisolated private static func mergeUniqueCountMessages(
+    /// Determines whether upward backfill can stop cleanly for `scope`.
+    /// - Always returns `true` once the freshly scrolled timeline itself satisfies `scope`.
+    /// - Only allows archived `storedMessages` to satisfy `scope` AFTER the freshly scrolled timeline
+    ///   has genuinely overlapped/connected with `storedMessages` (preventing older archived history
+    ///   from short-circuiting step 0 and leaving an uncaptured gap between archive and current screen!).
+    nonisolated public static func isBackfillSatisfied(
+        scope: CopyMessageScope,
+        freshMessages: [ChatMessage],
+        storedMessages: [ChatMessage],
+        referenceDate: Date = Date()
+    ) -> Bool {
+        if isScopeSatisfied(scope: scope, messages: freshMessages, referenceDate: referenceDate) {
+            return true
+        }
+        guard !storedMessages.isEmpty,
+              freshConnectsToStored(fresh: freshMessages, stored: storedMessages) else {
+            return false
+        }
+        let combined = mergeUniqueCountMessages(stored: storedMessages, captured: freshMessages)
+        return isScopeSatisfied(scope: scope, messages: combined, referenceDate: referenceDate)
+    }
+
+    nonisolated private static func freshConnectsToStored(
+        fresh: [ChatMessage],
+        stored: [ChatMessage]
+    ) -> Bool {
+        let freshClean = fresh.filter { !$0.isGapMarker }
+        let storedClean = stored.filter { !$0.isGapMarker }
+        guard !freshClean.isEmpty, !storedClean.isEmpty else { return false }
+
+        let storedNorms = storedClean.map { ($0.side, TextSanitizer.normalizeForDedup($0.text)) }
+        let freshNorms = freshClean.map { ($0.side, TextSanitizer.normalizeForDedup($0.text)) }
+
+        // Check whether a prefix/suffix overlap or strong anchor connects the fresh scroll timeline to stored history.
+        let headWindow = min(freshNorms.count, 8)
+        for i in 0..<headWindow {
+            let (side, norm) = freshNorms[i]
+            if norm.count >= 8, storedNorms.contains(where: { $0.0 == side && $0.1 == norm }) {
+                return true
+            }
+            if i + 1 < headWindow {
+                let next = freshNorms[i + 1]
+                for j in 0..<(storedNorms.count - 1) {
+                    if storedNorms[j] == freshNorms[i] && storedNorms[j + 1] == next {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    nonisolated static func mergeUniqueCountMessages(
         stored: [ChatMessage],
         captured: [ChatMessage]
     ) -> [ChatMessage] {
@@ -350,14 +455,22 @@ public final class AmbientWeChatCollector: ObservableObject {
         func key(_ m: ChatMessage) -> String {
             "\(m.side.rawValue)|\(TextSanitizer.normalizeForDedup(m.text))"
         }
-        var seenIDs = Set(storedClean.map(\.id))
-        var seenKeys = Set(storedClean.map(key))
+        // Track remaining multiplicity of keys already in `stored` so genuine repeated messages
+        // inside `captured` (e.g. "收到" twice in a row) are NOT collapsed to 1!
+        var storedIDs = Set(storedClean.map(\.id))
+        var storedKeyBudget: [String: Int] = [:]
+        for m in storedClean {
+            storedKeyBudget[key(m), default: 0] += 1
+        }
         var combined = storedClean
         for msg in capturedClean {
+            if storedIDs.contains(msg.id) { continue }
             let k = key(msg)
-            guard !seenIDs.contains(msg.id), !seenKeys.contains(k) else { continue }
-            seenIDs.insert(msg.id)
-            seenKeys.insert(k)
+            if let remaining = storedKeyBudget[k], remaining > 0 {
+                storedKeyBudget[k] = remaining - 1
+                continue
+            }
+            storedIDs.insert(msg.id)
             combined.append(msg)
         }
         return combined
@@ -383,6 +496,7 @@ public final class AmbientWeChatCollector: ObservableObject {
         isBackfilling = true
         autoScroller.resetForSession()
         stopForegroundTimer()
+        let startForgetGenerations = forgetGenerationsBySlug
         defer {
             autoScroller.stopMonitoringUserIntervention()
             autoScroller.restoreOriginalCursorIfNeeded()
@@ -396,10 +510,10 @@ public final class AmbientWeChatCollector: ObservableObject {
         let windowID = initialWin.windowID
         let recognizerRef = recognizer
 
-        func captureOneFrame(fallbackTitle: String?) async -> (frame: RecognizedChatFrame, geo: (paneLeft: Double, headerBottom: Double, inputFloor: Double, frameHash: String, headerHash: String), winFrame: CGRect)? {
+        func captureOneFrame(fallbackTitle: String?) async -> (frame: RecognizedChatFrame, geo: (paneLeft: Double, paneRight: Double, headerBottom: Double, inputFloor: Double, frameHash: String, headerHash: String), winFrame: CGRect)? {
             guard CaptureBoundary.sessionAvailable() else { return nil }
             guard let captured = try? await recognizerRef.captureWindowImage(windowID: windowID) else { return nil }
-            let result = try? await Task.detached(priority: .userInitiated) { () throws -> (RecognizedChatFrame, Double, Double, Double, String, String)? in
+            let result = try? await Task.detached(priority: .userInitiated) { () throws -> (RecognizedChatFrame, Double, Double, Double, Double, String, String)? in
                 let geo = recognizerRef.inspectGeometryAndHash(
                     cgImage: captured.image,
                     windowFrameWidth: captured.windowFrame.width,
@@ -409,12 +523,14 @@ public final class AmbientWeChatCollector: ObservableObject {
                 let headerHash = recognizerRef.computeHeaderHash(
                     cgImage: captured.image,
                     paneLeft: geo.paneLeft,
+                    paneRight: geo.paneRight,
                     headerBottom: geo.headerBottom
                 )
                 let titleHint = Self.meaningfulTitle(captured.windowTitle)
                 guard let frame = try recognizerRef.recognizeFrame(
                     cgImage: captured.image,
                     paneLeft: geo.paneLeft,
+                    paneRight: geo.paneRight,
                     headerBottom: geo.headerBottom,
                     inputFloor: geo.inputFloor,
                     frameHash: geo.frameHash,
@@ -424,10 +540,10 @@ public final class AmbientWeChatCollector: ObservableObject {
                 ) else {
                     return nil
                 }
-                return (frame, geo.paneLeft, geo.headerBottom, geo.inputFloor, geo.frameHash, headerHash)
+                return (frame, geo.paneLeft, geo.paneRight, geo.headerBottom, geo.inputFloor, geo.frameHash, headerHash)
             }.value
             guard let result else { return nil }
-            return (result.0, (result.1, result.2, result.3, result.4, result.5), captured.windowFrame)
+            return (result.0, (result.1, result.2, result.3, result.4, result.5, result.6), captured.windowFrame)
         }
 
         guard let first = await captureOneFrame(fallbackTitle: "当前微信会话"), !first.frame.bubbles.isEmpty else {
@@ -439,6 +555,9 @@ public final class AmbientWeChatCollector: ObservableObject {
         let targetSlug = TextSanitizer.safeFileSlug(for: targetTitle).lowercased()
         let initialHeaderHash = first.geo.headerHash
         let isGroup = first.frame.isGroup
+        // Snapshot the ArchiveCoordinator epoch BEFORE multi-second upward backfill begins so a concurrent
+        // delete/exclude during backfill cannot be resurrected when persistAmbient runs at the end!
+        let initialEpoch = await coordinator.currentEpoch(forTitle: targetTitle)
         lastFrameHashes[windowID] = first.geo.frameHash
         if !usedFallbackTitle {
             currentWeChatWindowTitle = Self.meaningfulTitle(targetTitle) ?? currentWeChatWindowTitle
@@ -455,8 +574,9 @@ public final class AmbientWeChatCollector: ObservableObject {
             resolvedStoredMessages = existingStoredMessages
         }
 
-        // Use an isolated ephemeral stitcher for untitled/emoji-only contacts so distinct contacts never mix.
-        let stitcher = usedFallbackTitle ? TimelineStitcher() : sessionStitcher(forTitle: targetTitle)
+        // Always start backfill with a fresh TimelineStitcher so stale passive-OCR state from an earlier
+        // scroll position can NEVER create a disjoint gap and scramble chronological order.
+        let stitcher = TimelineStitcher()
         let firstCaptureTime = Date()
         let firstBubbles = first.frame.bubbles.map { bubble -> CapturedBubble in
             var copy = bubble
@@ -471,14 +591,16 @@ public final class AmbientWeChatCollector: ObservableObject {
         )
 
         var currentDraft = stitcher.buildDraft(source: .ambientOCR, fallbackTitle: targetTitle)
-        var combined = Self.mergeUniqueCountMessages(stored: resolvedStoredMessages, captured: currentDraft.messages)
-        onProgress?(GrabBackfillProgress(capturedCount: combined.count, targetShortLabel: scope.shortLabel, stepIndex: 0))
+        var progressCount = Self.freshConnectsToStored(fresh: currentDraft.messages, stored: resolvedStoredMessages)
+            ? Self.mergeUniqueCountMessages(stored: resolvedStoredMessages, captured: currentDraft.messages).count
+            : currentDraft.nonGapMessageCount
+        onProgress?(GrabBackfillProgress(capturedCount: progressCount, targetShortLabel: scope.shortLabel, stepIndex: 0))
 
         var stopReason: GrabBackfillStopReason = .targetSatisfied
         var scrolledSteps = 0
         var totalSkippedMedia = first.frame.skippedMediaCount
 
-        if !Self.isScopeSatisfied(scope: scope, messages: combined) {
+        if !Self.isBackfillSatisfied(scope: scope, freshMessages: currentDraft.messages, storedMessages: resolvedStoredMessages) {
             if autoScroller.isCancelled {
                 stopReason = .cancelled
             } else if !CaptureBoundary.hasAccessibilityPermission() {
@@ -517,6 +639,7 @@ public final class AmbientWeChatCollector: ObservableObject {
                     let stepCtx = AutoScroller.StepContext(
                         windowFrame: lastWinFrame,
                         paneLeft: lastGeo.paneLeft,
+                        paneRight: lastGeo.paneRight,
                         inputFloor: lastGeo.inputFloor
                     )
                     let ok = await autoScroller.performScrollStep(context: stepCtx)
@@ -588,10 +711,12 @@ public final class AmbientWeChatCollector: ObservableObject {
                     autoScroller.observeStitchDirection(report.direction)
 
                     currentDraft = stitcher.buildDraft(source: .ambientOCR, fallbackTitle: targetTitle)
-                    combined = Self.mergeUniqueCountMessages(stored: resolvedStoredMessages, captured: currentDraft.messages)
-                    onProgress?(GrabBackfillProgress(capturedCount: combined.count, targetShortLabel: scope.shortLabel, stepIndex: step))
+                    progressCount = Self.freshConnectsToStored(fresh: currentDraft.messages, stored: resolvedStoredMessages)
+                        ? Self.mergeUniqueCountMessages(stored: resolvedStoredMessages, captured: currentDraft.messages).count
+                        : currentDraft.nonGapMessageCount
+                    onProgress?(GrabBackfillProgress(capturedCount: progressCount, targetShortLabel: scope.shortLabel, stepIndex: step))
 
-                    if Self.isScopeSatisfied(scope: scope, messages: combined) {
+                    if Self.isBackfillSatisfied(scope: scope, freshMessages: currentDraft.messages, storedMessages: resolvedStoredMessages) {
                         stopReason = .targetSatisfied
                         break
                     }
@@ -599,11 +724,15 @@ public final class AmbientWeChatCollector: ObservableObject {
             }
         }
 
-        let settings = settingsProvider()
-        if !usedFallbackTitle, !currentDraft.messages.isEmpty, settings.allowsAmbientCapture(forTitle: targetTitle) {
+        // Re-read live settings and verify the chat was not deleted/excluded mid-backfill before persisting.
+        let liveSettings = settingsProvider()
+        let notForgotten = forgetGenerationsBySlug[targetSlug, default: 0] == startForgetGenerations[targetSlug, default: 0]
+        if !usedFallbackTitle && notForgotten {
+            stitchersBySlug[targetSlug] = stitcher
+        }
+        if !usedFallbackTitle, notForgotten, !currentDraft.messages.isEmpty, liveSettings.allowsAmbientCapture(forTitle: targetTitle) {
             let coord = coordinator
-            let expectedEpoch = await coord.currentEpoch(forTitle: currentDraft.title)
-            if let result = await coord.persistAmbient(draft: currentDraft, expectedEpoch: expectedEpoch, settings: settings) {
+            if let result = await coord.persistAmbient(draft: currentDraft, expectedEpoch: initialEpoch, settings: liveSettings) {
                 rollDayIfNeeded()
                 if result.addedCount > 0 {
                     todayAddedCount += result.addedCount
@@ -638,10 +767,19 @@ public final class AmbientWeChatCollector: ObservableObject {
     ///   `nil` when Screen Recording is denied, the session is locked, or no chat window / bubbles were found.
     @MainActor
     public func captureCurrentWindowOnce() async -> (title: String, messages: [ChatMessage], newlyAdded: Int)? {
+        guard !isBackfilling else { return nil }
         guard CaptureBoundary.hasScreenCapturePermission(), CaptureBoundary.sessionAvailable() else { return nil }
         guard let win = CaptureBoundary.findWeChatChatWindow(requireFrontmost: true)
             ?? CaptureBoundary.findWeChatChatWindow(requireFrontmost: false) else {
             return nil
+        }
+
+        let startForgetGenerations = forgetGenerationsBySlug
+        let hintTitle = Self.meaningfulTitle(win.title) ?? currentWeChatWindowTitle
+        let preEpoch: UInt64? = if let hintTitle {
+            await coordinator.currentEpoch(forTitle: hintTitle)
+        } else {
+            nil
         }
 
         let windowID = win.windowID
@@ -660,6 +798,7 @@ public final class AmbientWeChatCollector: ObservableObject {
                 return try recognizerRef.recognizeFrame(
                     cgImage: captured.image,
                     paneLeft: geo.paneLeft,
+                    paneRight: geo.paneRight,
                     headerBottom: geo.headerBottom,
                     inputFloor: geo.inputFloor,
                     frameHash: geo.frameHash,
@@ -671,7 +810,7 @@ public final class AmbientWeChatCollector: ObservableObject {
         } catch {
             return nil
         }
-        guard let frame, !frame.bubbles.isEmpty else { return nil }
+        guard !isBackfilling, let frame, !frame.bubbles.isEmpty else { return nil }
         lastFrameHashes[windowID] = frame.frameHash
 
         let captureTime = Date()
@@ -681,7 +820,9 @@ public final class AmbientWeChatCollector: ObservableObject {
             return copy
         }
 
-        let stitcher = frame.usedFallbackTitle ? TimelineStitcher() : sessionStitcher(forTitle: frame.title)
+        let slug = TextSanitizer.safeFileSlug(for: frame.title).lowercased()
+        let notForgotten = forgetGenerationsBySlug[slug, default: 0] == startForgetGenerations[slug, default: 0]
+        let stitcher = (frame.usedFallbackTitle || !notForgotten) ? TimelineStitcher() : sessionStitcher(forTitle: frame.title)
         let report = stitcher.ingestFrame(
             title: frame.title,
             isGroup: frame.isGroup,
@@ -695,11 +836,17 @@ public final class AmbientWeChatCollector: ObservableObject {
         }
 
         var added = report.addedCount
-        let settings = settingsProvider()
-        if !frame.usedFallbackTitle, settings.allowsAmbientCapture(forTitle: frame.title) {
+        let liveSettings = settingsProvider()
+        if !frame.usedFallbackTitle, notForgotten, liveSettings.allowsAmbientCapture(forTitle: frame.title) {
             let coord = coordinator
-            let expectedEpoch = await coord.currentEpoch(forTitle: draft.title)
-            if let result = await coord.persistAmbient(draft: draft, expectedEpoch: expectedEpoch, settings: settings) {
+            let sameHintSlug = hintTitle.map { TextSanitizer.safeFileSlug(for: $0).lowercased() == slug } ?? false
+            let expectedEpoch: UInt64
+            if sameHintSlug, let preEpoch {
+                expectedEpoch = preEpoch
+            } else {
+                expectedEpoch = await coord.currentEpoch(forTitle: draft.title)
+            }
+            if let result = await coord.persistAmbient(draft: draft, expectedEpoch: expectedEpoch, settings: liveSettings) {
                 added = result.addedCount
                 rollDayIfNeeded()
                 if result.addedCount > 0 {
@@ -740,8 +887,8 @@ public final class AmbientWeChatCollector: ObservableObject {
     }
 
     private func startForegroundTimerIfNeeded() {
-        guard foregroundTimer == nil else { return }
-        foregroundTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
+        guard lifecycleBag.foregroundTimer == nil else { return }
+        lifecycleBag.foregroundTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.triggerPassiveOCRScan()
             }
@@ -749,8 +896,8 @@ public final class AmbientWeChatCollector: ObservableObject {
     }
 
     private func stopForegroundTimer() {
-        foregroundTimer?.invalidate()
-        foregroundTimer = nil
+        lifecycleBag.foregroundTimer?.invalidate()
+        lifecycleBag.foregroundTimer = nil
     }
 
     // MARK: - Passive Foreground OCR Pass (100% Off-Main-Thread Image Processing)
@@ -769,6 +916,8 @@ public final class AmbientWeChatCollector: ObservableObject {
         inFlightOCR = true
         let windowID = win.windowID
         let prevHash = lastFrameHashes[windowID] ?? ""
+        let startForgetGenerations = forgetGenerationsBySlug
+        let hintTitle = Self.meaningfulTitle(win.title) ?? currentWeChatWindowTitle
         let recognizerRef = recognizer
 
         Task { [weak self] in
@@ -777,6 +926,12 @@ public final class AmbientWeChatCollector: ObservableObject {
                 Task { @MainActor in
                     self.inFlightOCR = false
                 }
+            }
+
+            let preEpoch: UInt64? = if let hintTitle {
+                await self.coordinator.currentEpoch(forTitle: hintTitle)
+            } else {
+                nil
             }
 
             do {
@@ -798,6 +953,7 @@ public final class AmbientWeChatCollector: ObservableObject {
                     let frame = try recognizerRef.recognizeFrame(
                         cgImage: captured.image,
                         paneLeft: geo.paneLeft,
+                        paneRight: geo.paneRight,
                         headerBottom: geo.headerBottom,
                         inputFloor: geo.inputFloor,
                         frameHash: geo.frameHash,
@@ -811,13 +967,20 @@ public final class AmbientWeChatCollector: ObservableObject {
                 guard let processed else { return }
 
                 await MainActor.run {
-                    // Re-check paused/enabled/backfill state after async OCR completes so passive scans
-                    // never race with `captureCurrentSessionToScope` over the shared TimelineStitcher.
+                    // Re-check paused/enabled/backfill/forget state after async OCR completes so passive scans
+                    // never race with `captureCurrentSessionToScope` or resurrect a deleted/excluded chat.
                     let liveSettings = self.settingsProvider()
                     guard self.isRunning, !self.isBackfilling, liveSettings.ambientEnabled, liveSettings.ambientOCREnabled else { return }
                     self.lastFrameHashes[windowID] = processed.hash
                     guard let frame = processed.frame else { return }
-                    self.ingestRecognizedOCRFrame(frame, settings: liveSettings)
+                    let slug = TextSanitizer.safeFileSlug(for: frame.title).lowercased()
+                    guard self.forgetGenerationsBySlug[slug, default: 0] == startForgetGenerations[slug, default: 0] else { return }
+                    let matchedEpoch: UInt64? = if let hintTitle, TextSanitizer.safeFileSlug(for: hintTitle).lowercased() == slug {
+                        preEpoch
+                    } else {
+                        nil
+                    }
+                    self.ingestRecognizedOCRFrame(frame, settings: liveSettings, preCapturedEpoch: matchedEpoch)
                 }
             } catch {
                 // Transient window/capture error; skip cleanly until next tick
@@ -825,7 +988,7 @@ public final class AmbientWeChatCollector: ObservableObject {
         }
     }
 
-    private func ingestRecognizedOCRFrame(_ frame: RecognizedChatFrame, settings: AppSettings) {
+    private func ingestRecognizedOCRFrame(_ frame: RecognizedChatFrame, settings: AppSettings, preCapturedEpoch: UInt64? = nil) {
         if isWeChatFrontmost, let title = Self.meaningfulTitle(frame.title), title != currentWeChatWindowTitle {
             currentWeChatWindowTitle = title
         }
@@ -851,7 +1014,7 @@ public final class AmbientWeChatCollector: ObservableObject {
         guard report.addedCount > 0 || report.upgradedCount > 0 else { return }
 
         let draft = stitcher.buildDraft(source: .ambientOCR, fallbackTitle: frame.title)
-        persistDraft(draft, settings: settings)
+        persistDraft(draft, preCapturedEpoch: preCapturedEpoch)
     }
 
     // MARK: - Passive Notification Banner Ingestion
@@ -882,19 +1045,35 @@ public final class AmbientWeChatCollector: ObservableObject {
             exportedAt: msg.timestamp
         )
 
-        persistDraft(draft, settings: settings)
+        persistDraft(draft)
     }
 
     // MARK: - Serialized Epoch-Guarded Persistence
 
-    private func persistDraft(_ draft: ChatSessionDraft, settings: AppSettings) {
+    private func persistDraft(_ draft: ChatSessionDraft, preCapturedEpoch: UInt64? = nil) {
         let coord = coordinator
+        let slug = TextSanitizer.safeFileSlug(for: draft.title).lowercased()
+        let expectedForgetGen = forgetGenerationsBySlug[slug, default: 0]
         Task { [weak self] in
-            let expectedEpoch = await coord.currentEpoch(forTitle: draft.title)
+            let expectedEpoch: UInt64
+            if let preCapturedEpoch {
+                expectedEpoch = preCapturedEpoch
+            } else {
+                expectedEpoch = await coord.currentEpoch(forTitle: draft.title)
+            }
+            // Re-read live settings and verify the chat was not forgotten/excluded before touching disk.
+            let gate: AppSettings? = await MainActor.run { [weak self] in
+                guard let self else { return nil }
+                guard self.forgetGenerationsBySlug[slug, default: 0] == expectedForgetGen else { return nil }
+                let live = self.settingsProvider()
+                guard self.isRunning, live.allowsAmbientCapture(forTitle: draft.title) else { return nil }
+                return live
+            }
+            guard let liveSettings = gate else { return }
             guard let result = await coord.persistAmbient(
                 draft: draft,
                 expectedEpoch: expectedEpoch,
-                settings: settings
+                settings: liveSettings
             ) else {
                 return
             }

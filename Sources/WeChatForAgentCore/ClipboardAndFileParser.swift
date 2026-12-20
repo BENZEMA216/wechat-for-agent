@@ -45,6 +45,9 @@ public final class ClipboardAndFileParser {
     private static let inlineSenderFirstRE = try! NSRegularExpression(
         pattern: #"^([^\n:：]{1,48}?)\s+((?:20\d{2}[-/])?\d{1,2}[-/]\d{1,2})\s+(\d{1,2}:\d{2}(?::\d{2})?)\s*[:：]?\s+(.+)$"#
     )
+    private static let bareDateOnlyRE = try! NSRegularExpression(
+        pattern: #"^(?:20\d{2}(?:[-/年]\d{1,2}[-/月]\d{1,2}日?)|\d{1,2}[-/月]\d{1,2}日?)$"#
+    )
     private static let quoteBlockRE = try! NSRegularExpression(
         pattern: #"^[「\"“]([\s\S]+?)[」\"”]\s*\n[-—\s]{6,}\n([\s\S]+)$"#
     )
@@ -56,19 +59,37 @@ public final class ClipboardAndFileParser {
         return f
     }()
 
-    private static let tsFormatterLock = NSLock()
-    private static let cachedDateFormatters: [DateFormatter] = [
-        "yyyy-MM-dd HH:mm:ss",
-        "yyyy/MM/dd HH:mm:ss",
-        "yyyy-MM-dd HH:mm",
-        "yyyy/MM/dd HH:mm",
-    ].map { fmt in
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = fmt
-        return f
+    private final class LockedTimestampParser: @unchecked Sendable {
+        private let lock = NSLock()
+        private let dateFormatters: [DateFormatter] = [
+            "yyyy-MM-dd HH:mm:ss",
+            "yyyy/MM/dd HH:mm:ss",
+            "yyyy-MM-dd HH:mm",
+            "yyyy/MM/dd HH:mm",
+        ].map { fmt in
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.dateFormat = fmt
+            return f
+        }
+        private let isoFormatter = ISO8601DateFormatter()
+
+        func parseMs(_ str: String) -> Int64? {
+            lock.withLock {
+                for df in dateFormatters {
+                    if let d = df.date(from: str) {
+                        return Int64(d.timeIntervalSince1970 * 1000.0)
+                    }
+                }
+                if let d = isoFormatter.date(from: str) {
+                    return Int64(d.timeIntervalSince1970 * 1000.0)
+                }
+                return nil
+            }
+        }
     }
-    private static let cachedISOFormatter = ISO8601DateFormatter()
+
+    private static let timestampParser = LockedTimestampParser()
 
     public init() {}
 
@@ -110,13 +131,22 @@ public final class ClipboardAndFileParser {
             .filter { !$0.isEmpty }
         guard lines.count >= 2 else { return false }
 
+        if WeChatNativeForwardParser.parseNativeTranscript(text) != nil {
+            return true
+        }
         if firstMatch(Self.mergedGroupHeaderRE, in: lines[0]) != nil
             || firstMatch(Self.mergedDMHeaderRE, in: lines[0]) != nil {
             return true
         }
         var headerHits = 0
         for line in lines.prefix(40) {
-            if firstMatch(Self.senderFirstHeaderRE, in: line) != nil
+            let senderFirstHit: Bool
+            if let hdr = captureGroups(Self.senderFirstHeaderRE, in: line), hdr.count >= 2 {
+                senderFirstHit = !Self.isBareDate(hdr[1].trimmingCharacters(in: .whitespaces))
+            } else {
+                senderFirstHit = false
+            }
+            if senderFirstHit
                 || firstMatch(Self.weflowTxtHeaderRE, in: line) != nil
                 || firstMatch(Self.inlineTsFirstRE, in: line) != nil
                 || firstMatch(Self.inlineSenderFirstRE, in: line) != nil
@@ -141,6 +171,32 @@ public final class ClipboardAndFileParser {
            let jsonDraft = try? parseJSONBytes(data, fallbackTitle: fallbackTitle, selfNames: selfNames, source: source)
         {
             return jsonDraft
+        }
+
+        // Recognize macOS WeChat 4.x native `·Sender\n<date> <time>\nbody` transcripts directly
+        // before line-oriented regexes can mistake bare date lines for sender names.
+        if let nativeMessages = WeChatNativeForwardParser.parseNativeTranscript(rawText, selfNames: selfNames),
+           !nativeMessages.isEmpty
+        {
+            let normalizedMessages: [ChatMessage] = nativeMessages.compactMap { msg in
+                let cleaned = cleanMessagePayload(msg.text)
+                guard !cleaned.isEmpty, !TextSanitizer.isSystemOrStickerNoise(cleaned) else { return nil }
+                var copy = msg
+                copy.sender = msg.side == .selfUser ? "我" : msg.sender
+                copy.text = cleaned
+                copy.sharedURL = msg.sharedURL ?? TextSanitizer.extractFirstURL(from: cleaned)
+                return copy
+            }
+            if !normalizedMessages.isEmpty {
+                let finalTitle = TextSanitizer.displayTitle(fallbackTitle)
+                let distinctSenders = Set(normalizedMessages.map { $0.sender.lowercased() })
+                return ChatSessionDraft(
+                    title: finalTitle.isEmpty ? fallbackTitle : finalTitle,
+                    isGroup: distinctSenders.count >= 3,
+                    source: source,
+                    messages: normalizedMessages
+                )
+            }
         }
 
         let normalized = rawText
@@ -245,13 +301,16 @@ public final class ClipboardAndFileParser {
             }
 
             if let hdr = captureGroups(Self.senderFirstHeaderRE, in: cleanLine), hdr.count >= 4 {
-                flushActive()
-                active = RawMsg(
-                    sender: hdr[1].trimmingCharacters(in: .whitespaces),
-                    timeLabel: formatTime(dateStr: hdr[2].isEmpty ? nil : hdr[2], timeStr: hdr[3]),
-                    bodyLines: []
-                )
-                continue
+                let candidateSender = hdr[1].trimmingCharacters(in: .whitespaces)
+                if !Self.isBareDate(candidateSender) {
+                    flushActive()
+                    active = RawMsg(
+                        sender: candidateSender,
+                        timeLabel: formatTime(dateStr: hdr[2].isEmpty ? nil : hdr[2], timeStr: hdr[3]),
+                        bodyLines: []
+                    )
+                    continue
+                }
             }
 
             if active != nil {
@@ -840,60 +899,34 @@ public final class ClipboardAndFileParser {
         return try parsePastedText(plain, fallbackTitle: title, selfNames: selfNames, source: .fileImport)
     }
 
-    // MARK: - Zip-Slip & Zip-Bomb Safe ZIP Archive Import
+    // MARK: - Zip-Slip & Zip-Bomb Safe ZIP Archive Import (In-Process SafeZipReader)
 
     private func parseZipArchive(at url: URL, selfNames: [String]) throws -> [ChatSessionDraft] {
-        let fm = FileManager.default
-        let stageRoot = fm.temporaryDirectory.appendingPathComponent("wfa-zip-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: stageRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        defer { try? fm.removeItem(at: stageRoot) }
-
-        // Stage archive under a clean glob-free filename so filenames like `聊天[2026].zip` never trigger Info-ZIP wildcards.
-        let stagedArchive = stageRoot.appendingPathComponent("archive.zip")
-        try fm.copyItem(at: url, to: stagedArchive)
-
-        // 1. Inspect every entry strictly before extracting.
-        let rawPaths = try runProcess("/usr/bin/unzip", args: ["-Z1", stagedArchive.path])
-        let detailOut = try runProcess("/usr/bin/unzip", args: ["-Z", "-l", stagedArchive.path])
-
-        let totalRE = try! NSRegularExpression(pattern: #"(\d+)\s+bytes\s+uncompressed"#)
-        var parsedTotalBytes: Int64? = nil
-        for line in detailOut.split(separator: "\n").map(String.init) {
-            if line.hasPrefix("l") {
-                throw ParseError.unsafeArchive("压缩包含符号链接条目，已拒绝解压")
-            }
-            if let g = captureGroups(totalRE, in: line), g.count >= 2, let bytes = Int64(g[1]) {
-                parsedTotalBytes = bytes
-            }
-        }
-        guard let totalBytes = parsedTotalBytes else {
-            throw ParseError.unsafeArchive("无法校验压缩包解压总大小")
-        }
-        if totalBytes > Self.maxZipUncompressedBytes {
-            throw ParseError.unsafeArchive("解压总大小超过 100 MB 安全上限")
+        let reader: SafeZipReader
+        do {
+            reader = try SafeZipReader(noFollowURL: url)
+        } catch {
+            throw ParseError.unsafeArchive(error.localizedDescription)
         }
 
-        let entries = rawPaths
-            .split(separator: "\n")
-            .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: "\r")) }
-            .filter { !$0.isEmpty }
-        if entries.count > Self.maxZipEntries * 3 {
+        if reader.entries.count > Self.maxZipEntries * 3 {
             throw ParseError.unsafeArchive("压缩包内条目总数过多")
         }
 
-        var safeEntries: [String] = []
-        let supportedExts: Set<String> = ["json", "jsonl", "ndjson", "csv", "txt", "md", "html", "htm"]
+        var declaredTotalBytes: Int64 = 0
+        for entry in reader.entries {
+            declaredTotalBytes += Int64(entry.uncompressedSize)
+            if declaredTotalBytes > Self.maxZipUncompressedBytes {
+                throw ParseError.unsafeArchive("解压总大小超过 100 MB 安全上限")
+            }
+        }
 
-        for name in entries {
-            if name.hasPrefix("/") || name.contains("\\") || name.split(separator: "/").contains("..") {
-                throw ParseError.unsafeArchive("检测到非法路径遍历条目：\(name)")
-            }
-            if name.hasSuffix("/") || name.hasPrefix("__MACOSX/") || URL(fileURLWithPath: name).lastPathComponent.hasPrefix("._") {
-                continue
-            }
-            let ext = URL(fileURLWithPath: name).pathExtension.lowercased()
+        let supportedExts: Set<String> = ["json", "jsonl", "ndjson", "csv", "txt", "md", "html", "htm"]
+        var safeEntries: [ZipEntry] = []
+        for entry in reader.entries where !entry.isDirectory && !WeChatNativeForwardParser.isJunkPath(entry.path) {
+            let ext = (entry.path as NSString).pathExtension.lowercased()
             if supportedExts.contains(ext) {
-                safeEntries.append(name)
+                safeEntries.append(entry)
                 if safeEntries.count > Self.maxZipEntries {
                     throw ParseError.unsafeArchive("压缩包内可导入文件数量超过 \(Self.maxZipEntries) 上限")
                 }
@@ -902,86 +935,53 @@ public final class ClipboardAndFileParser {
 
         guard !safeEntries.isEmpty else { throw ParseError.noMessagesFound }
 
-        // 2. Extract into isolated subdirectory, then verify actual on-disk bytes (defends against spoofed central-dir headers).
-        let extractDir = stageRoot.appendingPathComponent("extracted", isDirectory: true)
-        try fm.createDirectory(at: extractDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        _ = try runProcess("/usr/bin/unzip", args: ["-qq", "-o", stagedArchive.path, "-d", extractDir.path])
-
-        let canonicalRoot = extractDir.resolvingSymlinksInPath().path
+        let archiveStem = url.deletingPathExtension().lastPathComponent
         var actualBytes: Int64 = 0
-        if let enumerator = fm.enumerator(
-            at: extractDir,
-            includingPropertiesForKeys: [.isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey]
-        ) {
-            for case let fileURL as URL in enumerator {
-                let vals = try fileURL.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey])
-                if vals.isSymbolicLink == true {
-                    throw ParseError.unsafeArchive("解压后检测到非法符号链接")
-                }
-                if vals.isRegularFile == true {
-                    actualBytes += Int64(vals.fileSize ?? 0)
-                    if actualBytes > Self.maxZipUncompressedBytes {
-                        throw ParseError.unsafeArchive("实际解压大小超过 100 MB 安全上限")
-                    }
-                }
-            }
-        }
-
         var drafts: [ChatSessionDraft] = []
+
         for entry in safeEntries {
-            let candidate = extractDir.appendingPathComponent(entry)
-            guard let attrs = try? fm.attributesOfItem(atPath: candidate.path),
-                  attrs[.type] as? FileAttributeType == .typeRegular else {
-                continue
+            guard Int64(entry.uncompressedSize) <= Self.maxSingleFileBytes else {
+                throw ParseError.fileTooLarge(Self.maxSingleFileBytes / (1024 * 1024))
             }
-            let resolved = candidate.resolvingSymlinksInPath().path
-            guard resolved.hasPrefix(canonicalRoot + "/") else {
-                throw ParseError.unsafeArchive("解压路径越界：\(entry)")
+            let data: Data
+            do {
+                data = try reader.extractData(entry)
+            } catch {
+                throw ParseError.unsafeArchive(error.localizedDescription)
             }
-            if let parsed = try? parseFile(at: candidate, selfNames: selfNames) {
-                drafts.append(contentsOf: parsed)
+            actualBytes += Int64(data.count)
+            if actualBytes > Self.maxZipUncompressedBytes {
+                throw ParseError.unsafeArchive("实际解压大小超过 100 MB 安全上限")
+            }
+
+            let fileName = (entry.path as NSString).lastPathComponent
+            let ext = (fileName as NSString).pathExtension.lowercased()
+            let entryStem = (fileName as NSString).deletingPathExtension
+            let fallbackTitle = ParsedNativeForward.isGenericTitle(entryStem) ? archiveStem : entryStem
+
+            let parsed: ChatSessionDraft?
+            switch ext {
+            case "json":
+                parsed = try? parseJSONBytes(data, fallbackTitle: fallbackTitle, selfNames: selfNames, source: .fileImport)
+            case "jsonl", "ndjson":
+                parsed = try? parseJSONLBytes(data, fallbackTitle: fallbackTitle, selfNames: selfNames, source: .fileImport)
+            case "csv":
+                parsed = try? parseCSVBytes(data, fallbackTitle: fallbackTitle, selfNames: selfNames)
+            case "html", "htm":
+                parsed = try? parseHTMLBytes(data, fallbackTitle: fallbackTitle, selfNames: selfNames)
+            case "txt", "md":
+                let text = Self.decodeBytes(data)
+                parsed = try? parsePastedText(text, fallbackTitle: fallbackTitle, selfNames: selfNames, source: .fileImport)
+            default:
+                parsed = nil
+            }
+            if let parsed {
+                drafts.append(parsed)
             }
         }
 
         guard !drafts.isEmpty else { throw ParseError.noMessagesFound }
         return drafts
-    }
-
-    private func runProcess(_ launchPath: String, args: [String]) throws -> String {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: launchPath)
-        proc.arguments = args
-        proc.standardInput = FileHandle.nullDevice
-        let stdout = Pipe()
-        let stderr = Pipe()
-        proc.standardOutput = stdout
-        proc.standardError = stderr
-        try proc.run()
-
-        // Drain stdout & stderr concurrently BEFORE waitUntilExit() to prevent >64KB pipe-buffer deadlocks!
-        let group = DispatchGroup()
-        var outData = Data()
-        var errData = Data()
-
-        group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            outData = stdout.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
-        }
-        group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            errData = stderr.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
-        }
-
-        group.wait()
-        proc.waitUntilExit()
-
-        if proc.terminationStatus != 0 {
-            let errText = String(decoding: errData, as: UTF8.self)
-            throw ParseError.unsafeArchive("无法读取压缩包：\(errText.prefix(120))")
-        }
-        return String(decoding: outData, as: UTF8.self)
     }
 
     // MARK: - XML Envelope / AppMsg Payload Cleaning
@@ -1081,17 +1081,12 @@ public final class ClipboardAndFileParser {
         if let intVal = Int64(str), intVal > 0 {
             return intVal < 10_000_000_000 ? intVal * 1000 : intVal
         }
-        return Self.tsFormatterLock.withLock {
-            for df in Self.cachedDateFormatters {
-                if let d = df.date(from: str) {
-                    return Int64(d.timeIntervalSince1970 * 1000.0)
-                }
-            }
-            if let d = Self.cachedISOFormatter.date(from: str) {
-                return Int64(d.timeIntervalSince1970 * 1000.0)
-            }
-            return nil
-        }
+        return Self.timestampParser.parseMs(str)
+    }
+
+    private static func isBareDate(_ candidate: String) -> Bool {
+        let ns = candidate as NSString
+        return bareDateOnlyRE.firstMatch(in: candidate, options: [], range: NSRange(location: 0, length: ns.length)) != nil
     }
 
     private func firstMatch(_ regex: NSRegularExpression, in text: String) -> NSTextCheckingResult? {

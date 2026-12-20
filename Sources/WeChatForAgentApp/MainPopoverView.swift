@@ -114,7 +114,7 @@ struct MainPopoverView: View {
             }
             .buttonStyle(.plain)
             .disabled(state.isGrabbingCurrentChat)
-            .help(state.hasBasketItems ? "复制发送篮到剪贴板（⌥⇧C）" : "复制当前微信群到剪贴板，不切窗口（⌥⇧C）")
+            .help(state.hasBasketItems ? "复制发送篮到剪贴板（⌥⇧C）" : "复制当前会话到剪贴板，不切窗口（⌥⇧C）")
 
             Button(action: onOpenQuickPicker) {
                 headerChip(symbol: "magnifyingglass", text: "⌥⇧W")
@@ -317,7 +317,7 @@ struct MainPopoverView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("微信 4.1.13+：多选消息 → 合并转发 → 转发到其他应用 → 选「复制到 Codex」等入口；点此管理入口")
+            .help("微信 4.1.13+：多选消息 → 合并转发 → 转发到其他应用 → 选「复制给 Agent」；点此管理入口")
 
             Divider().opacity(0.45)
 
@@ -450,7 +450,7 @@ struct MainPopoverView: View {
                 : "转发入口未启用 · 点此在设置里打开"
         }
         if enabled.count == statuses.count {
-            return "已启用：复制到 Codex / 分批收集 / 带场景 / 仅存 Context"
+            return "已启用：" + enabled.map(\.shortName).joined(separator: " / ")
         }
         return "已启用 \(enabled.count)/\(statuses.count)：" + enabled.map(\.shortName).joined(separator: " / ")
     }
@@ -822,24 +822,37 @@ struct MainPopoverView: View {
         )
     }
 
+    private final class LockedURLCollector: @unchecked Sendable {
+        private let lock = NSLock()
+        private var urls: [URL] = []
+
+        func append(_ url: URL) {
+            lock.withLock { urls.append(url) }
+        }
+
+        func snapshot() -> [URL] {
+            lock.withLock { urls }
+        }
+    }
+
     private func handleFileDrop(_ providers: [NSItemProvider]) -> Bool {
         let group = DispatchGroup()
-        var urls: [URL] = []
-        let lock = NSLock()
+        let collector = LockedURLCollector()
         for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
             group.enter()
             provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
                 defer { group.leave() }
                 if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
-                    lock.lock(); urls.append(url); lock.unlock()
+                    collector.append(url)
                 } else if let url = item as? URL {
-                    lock.lock(); urls.append(url); lock.unlock()
+                    collector.append(url)
                 }
             }
         }
         group.notify(queue: .main) {
-            if !urls.isEmpty {
-                state.importFiles(urls)
+            let collected = collector.snapshot()
+            if !collected.isEmpty {
+                state.importFiles(collected)
             }
         }
         return true

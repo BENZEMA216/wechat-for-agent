@@ -19,16 +19,19 @@ final class GlobalHotKeyManager {
 
     private var hotKeyRefs: [HotKeyAction: EventHotKeyRef] = [:]
     private var eventHandlerRef: EventHandlerRef?
-    private let onQuickPicker: @MainActor () -> Void
-    private let onInstantGrab: (@MainActor () -> Void)?
+    private let onQuickPicker: @MainActor @Sendable () -> Void
+    private let onInstantGrab: (@MainActor @Sendable () -> Void)?
 
     /// Legacy single-action initializer (`⌥⇧W` only).
-    init(onTrigger: @escaping @MainActor () -> Void) {
+    init(onTrigger: @escaping @MainActor @Sendable () -> Void) {
         self.onQuickPicker = onTrigger
         self.onInstantGrab = nil
     }
 
-    init(onQuickPicker: @escaping @MainActor () -> Void, onInstantGrab: @escaping @MainActor () -> Void) {
+    init(
+        onQuickPicker: @escaping @MainActor @Sendable () -> Void,
+        onInstantGrab: @escaping @MainActor @Sendable () -> Void
+    ) {
         self.onQuickPicker = onQuickPicker
         self.onInstantGrab = onInstantGrab
     }

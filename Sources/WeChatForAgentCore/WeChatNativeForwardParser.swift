@@ -75,6 +75,7 @@ public struct ParsedNativeForward: Equatable, Sendable {
         let generic: Set<String> = [
             "聊天记录", "微信聊天记录", "群聊的聊天记录", "合并转发的聊天记录", "的聊天记录", "群聊",
             "微信分批聊天记录", "微信会话", "剪贴板微信聊天", "chathistory", "chatrecord", "chatrecords",
+            "groupchathistory", "groupchat",
             "chat", "wechat", "wechathistory", "archive", "untitled", "export",
         ]
         return generic.contains(filtered)
@@ -108,13 +109,19 @@ public final class WeChatNativeForwardParser: @unchecked Sendable {
     static let maxLooseFileBytes: Int64 = 512 * 1024 * 1024
 
     private static let headerRE = try! NSRegularExpression(
-        pattern: #"(?m)^[·•・][ \t]*([^\n]+?)[ \t]*\n[ \t]*(\d{4})年(\d{1,2})月(\d{1,2})日[ \t]+(\d{1,2}):(\d{2})(?::(\d{2}))?[ \t]*(?:\n|$)"#
+        pattern: #"(?m)^[·•・][ \t]*([^\n]+?)[ \t]*\n[ \t]*(\d{4})(?:年(\d{1,2})月(\d{1,2})日|[-/](\d{1,2})[-/](\d{1,2}))[ \t]+(\d{1,2}):(\d{2})(?::(\d{2}))?[ \t]*(?:\n|$)"#
     )
     private static let groupStemRE = try! NSRegularExpression(
         pattern: #"^(?:群聊)?(?:「([^「」]+)」|\"([^\"]+)\"|“([^“”]+)”|'([^']+)')(?:的)?聊天记录$"#
     )
     private static let dmStemRE = try! NSRegularExpression(
         pattern: #"^(.+?)(?:和|与)(.+?)的聊天记录$"#
+    )
+    private static let enGroupStemRE = try! NSRegularExpression(
+        pattern: #"(?i)^group\s+chat(?:\s+history)?(?:\s+(?:of|for|with))?\s+(.+)$"#
+    )
+    private static let enDMStemRE = try! NSRegularExpression(
+        pattern: #"(?i)^chat\s+history\s+(?:with|for|of)\s+(.+)$"#
     )
     private static let imageExts: Set<String> = ["png", "jpg", "jpeg", "gif", "heic", "heif", "webp", "bmp", "tif", "tiff"]
     private static let fallbackTextExts: Set<String> = ["txt", "md", "json", "jsonl", "ndjson", "html", "htm", "csv"]
@@ -153,11 +160,13 @@ public final class WeChatNativeForwardParser: @unchecked Sendable {
                 return ns.substring(with: r)
             }
             let sender = TextSanitizer.sanitize(group(1) ?? "", as: .title)
+            let monthStr = group(3) ?? group(5) ?? ""
+            let dayStr = group(4) ?? group(6) ?? ""
             guard !sender.isEmpty,
-                  let year = Int(group(2) ?? ""), let month = Int(group(3) ?? ""), let day = Int(group(4) ?? ""),
-                  let hour = Int(group(5) ?? ""), let minute = Int(group(6) ?? "")
+                  let year = Int(group(2) ?? ""), let month = Int(monthStr), let day = Int(dayStr),
+                  let hour = Int(group(7) ?? ""), let minute = Int(group(8) ?? "")
             else { continue }
-            let second = Int(group(7) ?? "") ?? 0
+            let second = Int(group(9) ?? "") ?? 0
 
             let bodyStart = match.range.location + match.range.length
             let bodyEnd = idx + 1 < matches.count ? matches[idx + 1].range.location : ns.length
@@ -199,7 +208,8 @@ public final class WeChatNativeForwardParser: @unchecked Sendable {
         batchID: String,
         attachmentsRoot: URL,
         titleHint: String? = nil,
-        selfNames: [String] = []
+        selfNames: [String] = [],
+        redaction: RedactionOptions? = nil
     ) throws -> ParsedNativeForward {
         let safeBatchID = try Self.sanitizeBatchID(batchID)
         guard !fileURLs.isEmpty else { throw NativeForwardError.noContent }
@@ -336,9 +346,16 @@ public final class WeChatNativeForwardParser: @unchecked Sendable {
         // Phase 4: extract attachments atomically into a private batch directory.
         var attachments: [ExtractedForwardAttachment] = []
         if !pendingAttachments.isEmpty {
+            let dirTitle: String
+            if let redaction, redaction.enabled {
+                let dummy = ChatSessionDraft(title: title, isGroup: isGroup, source: .fileImport, messages: [])
+                dirTitle = PrivacyRedactor().redact(dummy, options: redaction).0.title
+            } else {
+                dirTitle = title
+            }
             let batchDir = try Self.preparePrivateBatchDirectory(
                 root: attachmentsRoot,
-                slug: TextSanitizer.safeFileSlug(for: title),
+                slug: TextSanitizer.safeFileSlug(for: dirTitle),
                 batchID: safeBatchID
             )
             do {
@@ -445,13 +462,18 @@ public final class WeChatNativeForwardParser: @unchecked Sendable {
         senders: [String],
         selfSet: Set<String>
     ) -> String {
-        if let hint = titleHint.map({ TextSanitizer.sanitize($0, as: .title) }), !hint.isEmpty {
-            return hint
-        }
+        // Explicit non-generic archive filenames always take precedence over fallback window hints
+        // so stale window titles or generic share labels cannot misfile a forwarded chat.
         for stem in stems {
             if let cleaned = cleanArchiveStem(stem, selfSet: selfSet), !ParsedNativeForward.isGenericTitle(cleaned) {
                 return cleaned
             }
+        }
+        if let hint = titleHint.map({ TextSanitizer.sanitize($0, as: .title) }),
+           !hint.isEmpty,
+           !ParsedNativeForward.isGenericTitle(hint)
+        {
+            return hint
         }
         for fallback in fallbackTitles {
             let cleaned = TextSanitizer.sanitize(fallback, as: .title)
@@ -463,6 +485,18 @@ public final class WeChatNativeForwardParser: @unchecked Sendable {
             if peers.count == 2 { return peers.joined(separator: "、") }
         }
         return ParsedNativeForward.genericTitle
+    }
+
+    private static func unquoteNickname(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pairs: [(Character, Character)] = [("「", "」"), ("\"", "\""), ("“", "”"), ("'", "'")]
+        for (open, close) in pairs {
+            if s.count >= 2, s.first == open, s.last == close {
+                s = String(s.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+                break
+            }
+        }
+        return s
     }
 
     private static func normalizeArchiveStem(_ rawStem: String) -> String {
@@ -479,10 +513,16 @@ public final class WeChatNativeForwardParser: @unchecked Sendable {
         }
         // Strip macOS Finder duplicate suffixes like " (1)" / " 2" at the end of exported archive names.
         if let range = stem.range(of: #"(?:\s*[（(]\d+[）)]|\s+\d+)$"#, options: .regularExpression),
-           stem.distance(from: stem.startIndex, to: range.lowerBound) >= 4,
-           String(stem[..<range.lowerBound]).hasSuffix("聊天记录")
+           stem.distance(from: stem.startIndex, to: range.lowerBound) >= 4
         {
-            stem = String(stem[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
+            let prefix = String(stem[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
+            let lowerPrefix = prefix.lowercased()
+            if prefix.hasSuffix("聊天记录")
+                || lowerPrefix.hasPrefix("chat history")
+                || lowerPrefix.hasPrefix("group chat")
+            {
+                stem = prefix
+            }
         }
         return stem
     }
@@ -490,12 +530,22 @@ public final class WeChatNativeForwardParser: @unchecked Sendable {
     private static func matchedGroupName(in normalizedStem: String) -> String? {
         let ns = normalizedStem as NSString
         let full = NSRange(location: 0, length: ns.length)
-        guard let m = groupStemRE.firstMatch(in: normalizedStem, range: full) else { return nil }
-        for idx in 1...4 {
-            let r = m.range(at: idx)
+        if let m = groupStemRE.firstMatch(in: normalizedStem, range: full) {
+            for idx in 1...4 {
+                let r = m.range(at: idx)
+                if r.location != NSNotFound {
+                    let candidate = ns.substring(with: r).trimmingCharacters(in: .whitespaces)
+                    if !candidate.isEmpty { return candidate }
+                }
+            }
+        }
+        if let m = enGroupStemRE.firstMatch(in: normalizedStem, range: full) {
+            let r = m.range(at: 1)
             if r.location != NSNotFound {
-                let candidate = ns.substring(with: r).trimmingCharacters(in: .whitespaces)
-                if !candidate.isEmpty { return candidate }
+                let candidate = unquoteNickname(ns.substring(with: r))
+                if !candidate.isEmpty, candidate.lowercased() != "history" {
+                    return candidate
+                }
             }
         }
         return nil
@@ -504,7 +554,10 @@ public final class WeChatNativeForwardParser: @unchecked Sendable {
     static func isGroupArchiveStem(_ rawStem: String) -> Bool {
         let stem = normalizeArchiveStem(rawStem)
         guard !stem.isEmpty else { return false }
-        if stem == "群聊的聊天记录" { return true }
+        let lower = stem.lowercased()
+        if stem == "群聊的聊天记录" || lower == "group chat" || lower == "group chat history" || lower.hasPrefix("group chat ") {
+            return true
+        }
         return matchedGroupName(in: stem) != nil
     }
 
@@ -516,15 +569,21 @@ public final class WeChatNativeForwardParser: @unchecked Sendable {
         }
         let ns = stem as NSString
         let full = NSRange(location: 0, length: ns.length)
+        if let m = enDMStemRE.firstMatch(in: stem, range: full) {
+            let candidate = unquoteNickname(ns.substring(with: m.range(at: 1)))
+            if !candidate.isEmpty {
+                return candidate
+            }
+        }
         if let m = dmStemRE.firstMatch(in: stem, range: full) {
-            let a = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespaces)
-            let b = ns.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespaces)
+            let a = unquoteNickname(ns.substring(with: m.range(at: 1)))
+            let b = unquoteNickname(ns.substring(with: m.range(at: 2)))
             if selfSet.contains(a.lowercased()) { return b }
             if selfSet.contains(b.lowercased()) { return a }
             return "\(a)和\(b)"
         }
         if stem.hasSuffix("的聊天记录"), stem.count > 5 {
-            return String(stem.dropLast(5)).trimmingCharacters(in: .whitespaces)
+            return unquoteNickname(String(stem.dropLast(5)))
         }
         return stem
     }

@@ -41,7 +41,24 @@ final class ScenePickerPanel: NSPanel {
 
     var onKeyAction: ((KeyAction) -> Void)?
 
-    private var localKeyMonitor: Any?
+    private final class KeyMonitorHolder: @unchecked Sendable {
+        var monitor: Any?
+
+        func remove() {
+            guard let m = monitor else { return }
+            monitor = nil
+            if Thread.isMainThread {
+                NSEvent.removeMonitor(m)
+            } else {
+                let box = MonitorBox(value: m)
+                DispatchQueue.main.async { NSEvent.removeMonitor(box.value) }
+            }
+        }
+
+        private struct MonitorBox: @unchecked Sendable { let value: Any }
+    }
+
+    private let keyMonitorHolder = KeyMonitorHolder()
 
     init(contentView: NSView) {
         super.init(
@@ -65,7 +82,7 @@ final class ScenePickerPanel: NSPanel {
     }
 
     deinit {
-        removeKeyMonitor()
+        keyMonitorHolder.remove()
     }
 
     override func orderOut(_ sender: Any?) {
@@ -94,7 +111,7 @@ final class ScenePickerPanel: NSPanel {
 
     func installKeyMonitor() {
         removeKeyMonitor()
-        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        keyMonitorHolder.monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, self.isVisible, event.window === self else {
                 return event
             }
@@ -130,10 +147,7 @@ final class ScenePickerPanel: NSPanel {
     }
 
     func removeKeyMonitor() {
-        if let monitor = localKeyMonitor {
-            NSEvent.removeMonitor(monitor)
-            localKeyMonitor = nil
-        }
+        keyMonitorHolder.remove()
     }
 
     private func positionUpperCenter(preferredScreen: NSScreen?) {

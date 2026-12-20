@@ -1,5 +1,5 @@
 import AppKit
-import ApplicationServices
+@preconcurrency import ApplicationServices
 import Foundation
 import WeChatForAgentCore
 
@@ -17,9 +17,38 @@ public struct NotificationCapturedMessage: Equatable, Sendable {
 /// never storm `@MainActor` and deallocation can never leave a dangling `refcon`.
 @MainActor
 public final class WeChatNotificationSensor {
-    private final class WeakBox {
+    private final class WeakBox: @unchecked Sendable {
         weak var sensor: WeChatNotificationSensor?
         init(_ sensor: WeChatNotificationSensor) { self.sensor = sensor }
+    }
+
+    private final class CleanupBag: @unchecked Sendable {
+        var observer: AXObserver?
+        var retainedBox: Unmanaged<WeakBox>?
+        var reattachTimer: Timer?
+
+        func invalidateAll() {
+            if Thread.isMainThread {
+                performCleanupOnMain()
+            } else {
+                DispatchQueue.main.async {
+                    self.performCleanupOnMain()
+                }
+            }
+        }
+
+        private func performCleanupOnMain() {
+            reattachTimer?.invalidate()
+            reattachTimer = nil
+            if let obs = observer {
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
+                observer = nil
+            }
+            if let box = retainedBox {
+                box.release()
+                retainedBox = nil
+            }
+        }
     }
 
     private static let uiNoise: Set<String> = [
@@ -34,9 +63,7 @@ public final class WeChatNotificationSensor {
         "note", "tip", "todo", "fixme", "error", "warn", "warning", "http", "https",
     ]
 
-    private var observer: AXObserver?
-    private var retainedBox: Unmanaged<WeakBox>?
-    private var reattachTimer: Timer?
+    private let cleanupBag = CleanupBag()
     private var debounceTask: Task<Void, Never>?
     private var ncPID: pid_t = 0
     private var recentDedupKeys: [String: Date] = [:]
@@ -48,12 +75,8 @@ public final class WeChatNotificationSensor {
     public init() {}
 
     deinit {
-        reattachTimer?.invalidate()
         debounceTask?.cancel()
-        if let obs = observer {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
-        }
-        retainedBox?.release()
+        cleanupBag.invalidateAll()
     }
 
     public var isRunning: Bool { started }
@@ -65,7 +88,7 @@ public final class WeChatNotificationSensor {
         }
         started = true
         attachIfNeeded()
-        reattachTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
+        cleanupBag.reattachTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.attachIfNeeded()
             }
@@ -74,21 +97,21 @@ public final class WeChatNotificationSensor {
 
     public func stop() {
         started = false
-        reattachTimer?.invalidate()
-        reattachTimer = nil
+        cleanupBag.reattachTimer?.invalidate()
+        cleanupBag.reattachTimer = nil
         debounceTask?.cancel()
         debounceTask = nil
         detachObserver()
     }
 
     private func detachObserver() {
-        if let obs = observer {
+        if let obs = cleanupBag.observer {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
-            observer = nil
+            cleanupBag.observer = nil
         }
-        if let box = retainedBox {
+        if let box = cleanupBag.retainedBox {
             box.release()
-            retainedBox = nil
+            cleanupBag.retainedBox = nil
         }
         ncPID = 0
     }
@@ -100,7 +123,7 @@ public final class WeChatNotificationSensor {
         guard let nc = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.notificationcenterui").first else {
             return
         }
-        if nc.processIdentifier == ncPID && observer != nil { return }
+        if nc.processIdentifier == ncPID && cleanupBag.observer != nil { return }
 
         detachObserver()
 
@@ -133,8 +156,8 @@ public final class WeChatNotificationSensor {
         }
 
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
-        observer = obs
-        retainedBox = box
+        cleanupBag.observer = obs
+        cleanupBag.retainedBox = box
         ncPID = pid
     }
 
