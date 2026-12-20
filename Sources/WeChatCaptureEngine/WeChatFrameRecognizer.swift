@@ -84,11 +84,57 @@ public final class WeChatFrameRecognizer: Sendable {
         public let isBotClipped: Bool
         public let hasRightAccent: Bool
         public let hasInteriorVLine: Bool
+        public let hasNestedNeutralZone: Bool
+        public let hasInteriorGreen: Bool
+        public let hasInteriorHDivider: Bool
+        public let hasInteriorLeftColor: Bool
         public let targetLuma: Int
         public let displayScale: Double
 
+        public init(
+            boxL: Int,
+            boxR: Int,
+            boxT: Int,
+            boxB: Int,
+            isTopClipped: Bool,
+            isBotClipped: Bool,
+            hasRightAccent: Bool,
+            hasInteriorVLine: Bool,
+            hasNestedNeutralZone: Bool = false,
+            hasInteriorGreen: Bool = false,
+            hasInteriorHDivider: Bool = false,
+            hasInteriorLeftColor: Bool = false,
+            targetLuma: Int,
+            displayScale: Double
+        ) {
+            self.boxL = boxL
+            self.boxR = boxR
+            self.boxT = boxT
+            self.boxB = boxB
+            self.isTopClipped = isTopClipped
+            self.isBotClipped = isBotClipped
+            self.hasRightAccent = hasRightAccent
+            self.hasInteriorVLine = hasInteriorVLine
+            self.hasNestedNeutralZone = hasNestedNeutralZone
+            self.hasInteriorGreen = hasInteriorGreen
+            self.hasInteriorHDivider = hasInteriorHDivider
+            self.hasInteriorLeftColor = hasInteriorLeftColor
+            self.targetLuma = targetLuma
+            self.displayScale = displayScale
+        }
+
+        public var widthPt: Double {
+            Double(max(0, boxR - boxL)) / max(1.0, displayScale)
+        }
+
         public var heightPt: Double {
             Double(max(0, boxB - boxT)) / max(1.0, displayScale)
+        }
+
+        /// Real macOS WeChat link, file, and merged-forward cards stay compact even at large font scaling
+        /// (measured ~299x181pt on zoomed WeChat 4.2.1; ~266x115pt at default font size).
+        public var isCardSized: Bool {
+            widthPt <= 340.0 && heightPt <= 225.0
         }
     }
 
@@ -143,7 +189,7 @@ public final class WeChatFrameRecognizer: Sendable {
         }
     }
 
-    public struct RGBABuffer {
+    public struct RGBABuffer: Sendable {
         public let width: Int
         public let height: Int
         public let bytes: [UInt8]
@@ -280,7 +326,24 @@ public final class WeChatFrameRecognizer: Sendable {
             classifySurfaceWithContainer(bbox: bbox).surface
         }
 
+        struct ContainerCacheKey: Hashable {
+            let boxL: Int
+            let boxR: Int
+            let boxT: Int
+            let boxB: Int
+            let isGreen: Bool
+            let targetLuma: Int
+        }
+
         public func classifySurfaceWithContainer(bbox: CGRect) -> (surface: SurfaceKind, container: ContainerMetrics?) {
+            var unusedCache: [ContainerCacheKey: ContainerMetrics?] = [:]
+            return classifySurfaceWithContainer(bbox: bbox, cache: &unusedCache)
+        }
+
+        func classifySurfaceWithContainer(
+            bbox: CGRect,
+            cache: inout [ContainerCacheKey: ContainerMetrics?]
+        ) -> (surface: SurfaceKind, container: ContainerMetrics?) {
             let leftPx = Int(bbox.minX * Double(width))
             let rightPx = Int(bbox.maxX * Double(width))
             let topPx = Int((1.0 - bbox.maxY) * Double(height))
@@ -342,7 +405,7 @@ public final class WeChatFrameRecognizer: Sendable {
             let greenHits = allSamples.filter(\.isGreen).count
             let greenThreshold = allSamples.count >= 6 ? 3 : 2
             if greenHits >= greenThreshold {
-                if let metrics = coherentBubbleContainer(bbox: bbox, isGreen: true, expectedLuma: nil) {
+                if let metrics = coherentBubbleContainer(bbox: bbox, isGreen: true, expectedLuma: nil, cache: &cache) {
                     return (.greenBubble, metrics)
                 }
                 return (.nonBubble, nil)
@@ -360,9 +423,9 @@ public final class WeChatFrameRecognizer: Sendable {
             let iqrSpread = q3 - q1
 
             // Link/article cards often have clean uniform bubble padding on one side and a colorful thumbnail
-            // on the opposite side; group sender labels sit right beside a colorful peer avatar on the left
-            // with pure uniform canvas on the right + top/bottom. Recover both cleanly without admitting photos.
-            if medChroma > 12 || iqrSpread > 18 {
+            // or neutral icon on the opposite side; group sender labels sit right beside a colorful peer avatar
+            // on the left with pure uniform canvas on the right + top/bottom. Match `iqrSpread > 12` to `fillTol = 7`.
+            if medChroma > 12 || iqrSpread > 12 {
                 for oneSide in [leftSamples, rightSamples] where oneSide.count == 3 {
                     let sLumas = oneSide.map(\.luma).sorted()
                     let sChromas = oneSide.map(\.chroma).sorted()
@@ -370,7 +433,7 @@ public final class WeChatFrameRecognizer: Sendable {
                     if sSpread <= 12, sChromas[1] <= 8, isPeerBubbleLuma(sLumas[1], chroma: sChromas[1]) {
                         let matchingVert = vertSamples.filter { $0.chroma <= 10 && abs($0.luma - sLumas[1]) <= 10 }.count
                         if matchingVert >= 2 {
-                            if let metrics = coherentBubbleContainer(bbox: bbox, isGreen: false, expectedLuma: sLumas[1]) {
+                            if let metrics = coherentBubbleContainer(bbox: bbox, isGreen: false, expectedLuma: sLumas[1], cache: &cache) {
                                 return (.peerBubble, metrics)
                             }
                             return (.nonBubble, nil)
@@ -398,7 +461,7 @@ public final class WeChatFrameRecognizer: Sendable {
             }
 
             guard isPeerBubbleLuma(medLuma, chroma: medChroma) else { return (.nonBubble, nil) }
-            if let metrics = coherentBubbleContainer(bbox: bbox, isGreen: false, expectedLuma: medLuma) {
+            if let metrics = coherentBubbleContainer(bbox: bbox, isGreen: false, expectedLuma: medLuma, cache: &cache) {
                 return (.peerBubble, metrics)
             }
             return (.nonBubble, nil)
@@ -432,7 +495,12 @@ public final class WeChatFrameRecognizer: Sendable {
         /// Expands outward from an OCR observation to its enclosing non-canvas rectangle and verifies that
         /// the container is a single uniform WeChat bubble (or clean link/file card) rather than a photo or
         /// light/dark screenshot thumbnail containing multiple UI colors/regions.
-        private func coherentBubbleContainer(bbox: CGRect, isGreen: Bool, expectedLuma: Int?) -> ContainerMetrics? {
+        private func coherentBubbleContainer(
+            bbox: CGRect,
+            isGreen: Bool,
+            expectedLuma: Int?,
+            cache: inout [ContainerCacheKey: ContainerMetrics?]
+        ) -> ContainerMetrics? {
             let lx = max(0, min(width - 1, Int(bbox.minX * Double(width))))
             let rx = max(0, min(width - 1, Int(bbox.maxX * Double(width))))
             let ty = max(0, min(height - 1, Int((1.0 - bbox.maxY) * Double(height))))
@@ -470,8 +538,8 @@ public final class WeChatFrameRecognizer: Sendable {
                 return tot > 0 && hits * 100 >= tot * 88
             }
 
-            let maxScanX = max(600, (width * 3) / 4)
-            let maxScanY = max(700, (height * 3) / 4)
+            let maxScanX = width
+            let maxScanY = height
             var boxL = lx, boxR = rx, boxT = ty, boxB = by
 
             // Pass 1: expand horizontally along the observation's own rows
@@ -552,13 +620,37 @@ public final class WeChatFrameRecognizer: Sendable {
                 return nil
             }
 
-            // Real WeChat self green bubbles sit on the right half (even with the right-side "聊天信息"
-            // drawer open, `relBoxRight` stays >= ~0.47; reject far-left green badges inside left-side photos).
+            // Real macOS WeChat bubbles & cards always anchor directly beside either the left peer-avatar gutter
+            // or the right self-avatar gutter (`detectPaneRight` already excludes an open right-side drawer).
+            // Reject green bubbles inside left-side screenshots and floating mid-pane bubbles inside same-theme
+            // WeChat-in-WeChat screenshots, while keeping enough headroom (145pt) for compact Retina popouts
+            // when callers omit `windowFrameSize`.
+            let paneWidthPt = Double(width) / max(1.0, displayScale)
+            let boxLeftPt = Double(boxL) / max(1.0, displayScale)
+            let boxRightInsetPt = Double(max(0, width - boxR)) / max(1.0, displayScale)
+            let maxGutterInsetPt = min(145.0, max(105.0, paneWidthPt * 0.26))
             if isGreen {
-                let relBoxRight = Double(boxR) / Double(max(1, width))
-                if relBoxRight < 0.45 {
+                if boxRightInsetPt > maxGutterInsetPt {
                     return nil
                 }
+            } else if paneWidthPt >= 360.0 {
+                if boxLeftPt > maxGutterInsetPt && boxRightInsetPt > maxGutterInsetPt {
+                    return nil
+                }
+            }
+
+            let isLightTheme = canvasLuma >= 180
+            let targetLuma = expectedLuma ?? (isLightTheme ? 238 : 46)
+            let cacheKey = ContainerCacheKey(
+                boxL: boxL >> 2,
+                boxR: boxR >> 2,
+                boxT: boxT >> 2,
+                boxB: boxB >> 2,
+                isGreen: isGreen,
+                targetLuma: targetLuma
+            )
+            if let cached = cache[cacheKey] {
+                return cached
             }
 
             // Sample a 10x10 interior grid inside the enclosing non-canvas box and check fill homogeneity.
@@ -573,8 +665,10 @@ public final class WeChatFrameRecognizer: Sendable {
 
             var pureFill = 0
             var fillOrInk = 0
-            let isLightTheme = canvasLuma >= 180
-            let targetLuma = expectedLuma ?? (isLightTheme ? 238 : 46)
+            // Keep single-tone fill tolerance tight (±7 luma) so multi-shade WeChat screenshots
+            // (e.g. iOS #EDEDED canvas + #FFFFFF inner bubbles, macOS #F5F5F5 + #FFFFFF, or Dark #191919 + #2C2C2C)
+            // never merge distinct background zones into one fake "pure fill".
+            let fillTol = 7
 
             for gy in 0..<10 {
                 let py = iT + (iB - iT) * gy / 9
@@ -598,15 +692,15 @@ public final class WeChatFrameRecognizer: Sendable {
                             fillOrInk += 1
                         }
                     } else {
-                        if chroma <= 10 && abs(luma - targetLuma) <= 14 {
+                        if chroma <= 10 && abs(luma - targetLuma) <= fillTol {
                             pureFill += 1
                             fillOrInk += 1
                         } else if isLightTheme {
-                            if (chroma <= 26 || isLinkBlue) && luma < targetLuma - 14 {
+                            if (chroma <= 26 || isLinkBlue) && luma < targetLuma - fillTol {
                                 fillOrInk += 1
                             }
                         } else {
-                            if (chroma <= 26 || isLinkBlue) && luma > targetLuma + 14 {
+                            if (chroma <= 26 || isLinkBlue) && luma > targetLuma + fillTol {
                                 fillOrInk += 1
                             }
                         }
@@ -636,7 +730,7 @@ public final class WeChatFrameRecognizer: Sendable {
                 }
                 let luma = (r + g + b) / 3
                 let chroma = max(r, max(g, b)) - min(r, min(g, b))
-                return chroma <= 10 && abs(luma - targetLuma) <= 14
+                return chroma <= 10 && abs(luma - targetLuma) <= fillTol
             }
 
             var perimeterPure = 0
@@ -670,35 +764,211 @@ public final class WeChatFrameRecognizer: Sendable {
             } else {
                 accepted = perimPct >= 60 && pureFill >= 48 && fillOrInk >= 78
             }
-            guard accepted else { return nil }
+            guard accepted else {
+                cache.updateValue(nil, forKey: cacheKey)
+                return nil
+            }
 
-            // Compute extra card vs screenshot signals for non-green containers (right-side colorful icon/thumb
-            // for link/file cards; long interior vertical border lines for B&W table/document screenshots).
+            // Compute extra card vs screenshot signals for non-green containers:
+            // - right-side colorful icon/thumb for compact link/file cards
+            // - interior vertical border lines (B&W document/table/Slack unfurl screenshots)
+            // - nested flat neutral sub-boxes at a distinct luminance (iOS/macOS WeChat-in-WeChat & UI screenshots)
+            // - embedded green bubble patches inside a non-green container
+            // - interior full-width horizontal chrome/header dividers
+            // - left-edge colorful avatar/thumbnail blocks (WeChat group / Slack screenshots)
             var hasRightAccent = false
             var hasInteriorVLine = false
-            if !isGreen && (boxR - boxL) >= Int((160.0 * displayScale).rounded()) && (boxB - boxT) >= Int((65.0 * displayScale).rounded()) {
-                let rX0 = boxL + ((boxR - boxL) * 68) / 100
-                let rX1 = max(rX0, boxR - Int((6.0 * displayScale).rounded()))
-                let rY0 = boxT + Int((10.0 * displayScale).rounded())
-                let rY1 = max(rY0, boxB - Int((10.0 * displayScale).rounded()))
-                let rStep = max(2, Int((3.0 * displayScale).rounded()))
-                var rightColorHits = 0
-                for y in stride(from: rY0, through: rY1, by: rStep) {
-                    let rowBase = y * width
-                    for x in stride(from: rX0, through: rX1, by: rStep) {
-                        let idx = (rowBase + x) * 4
-                        let r = Int(bytes[idx]), g = Int(bytes[idx + 1]), b = Int(bytes[idx + 2])
-                        if max(r, max(g, b)) - min(r, min(g, b)) >= 35 {
-                            rightColorHits += 1
-                            if rightColorHits >= 12 { hasRightAccent = true; break }
+            var hasNestedNeutralZone = false
+            var hasInteriorGreen = false
+            var hasInteriorHDivider = false
+            var hasInteriorLeftColor = false
+
+            let boxWPt = Double(max(0, boxR - boxL)) / max(1.0, displayScale)
+            let boxHPt = Double(max(0, boxB - boxT)) / max(1.0, displayScale)
+            let isCardSized = (boxWPt <= 340.0 && boxHPt <= 225.0)
+            let cardIconMinX = boxL + ((boxR - boxL) * 66) / 100
+            let cardIconMinY = boxT + ((boxB - boxT) * 16) / 100
+            let cardIconMaxY = boxT + ((boxB - boxT) * 86) / 100
+
+            if !isGreen && boxWPt >= 140.0 && boxHPt >= 65.0 {
+                if boxWPt >= 160.0 {
+                    let rX0 = boxL + ((boxR - boxL) * 68) / 100
+                    let rX1 = max(rX0, boxR - Int((6.0 * displayScale).rounded()))
+                    let rY0 = boxT + Int((10.0 * displayScale).rounded())
+                    let rY1 = max(rY0, boxB - Int((10.0 * displayScale).rounded()))
+                    let rStep = max(2, Int((3.0 * displayScale).rounded()))
+                    var rightColorHits = 0
+                    for y in stride(from: rY0, through: rY1, by: rStep) {
+                        let rowBase = y * width
+                        for x in stride(from: rX0, through: rX1, by: rStep) {
+                            let idx = (rowBase + x) * 4
+                            let r = Int(bytes[idx]), g = Int(bytes[idx + 1]), b = Int(bytes[idx + 2])
+                            if max(r, max(g, b)) - min(r, min(g, b)) >= 35 {
+                                rightColorHits += 1
+                                if rightColorHits >= 12 { hasRightAccent = true; break }
+                            }
                         }
+                        if hasRightAccent { break }
                     }
-                    if hasRightAccent { break }
                 }
 
-                // Detect interior vertical border lines (>= 42pt tall, flanked by uniform fill on both sides)
-                // which occur in B&W document/table screenshots but NEVER in WeChat text bubbles or link/file cards.
-                if !hasRightAccent && (boxB - boxT) >= Int((95.0 * displayScale).rounded()) {
+                // 1) Embedded green bubble patch inside a non-green container (>= 36pt horizontal green run),
+                // excluding only the compact lower-right thumbnail zone on card-sized link/file cards.
+                if boxHPt >= 80.0 {
+                    let gMinRun = Int((36.0 * displayScale).rounded())
+                    let gStepX = max(1, Int((2.0 * displayScale).rounded()))
+                    let gStepY = max(2, Int((4.0 * displayScale).rounded()))
+                    let gLoX = min(boxR, boxL + Int((4.0 * displayScale).rounded()))
+                    let gHiX = max(gLoX, boxR - Int((4.0 * displayScale).rounded()))
+                    let gLoY = min(boxB, boxT + Int((4.0 * displayScale).rounded()))
+                    let gHiY = max(gLoY, boxB - Int((4.0 * displayScale).rounded()))
+                    outerG: for y in stride(from: gLoY, through: gHiY, by: gStepY) {
+                        let rowBase = y * width
+                        var run = 0
+                        for x in stride(from: gLoX, through: gHiX, by: gStepX) {
+                            if isCardSized && x >= cardIconMinX && y >= cardIconMinY && y <= cardIconMaxY {
+                                run = 0
+                                continue
+                            }
+                            let idx = (rowBase + x) * 4
+                            if Self.isGreenPixel(r: Int(bytes[idx]), g: Int(bytes[idx + 1]), b: Int(bytes[idx + 2])) {
+                                run += gStepX
+                                if run >= gMinRun {
+                                    hasInteriorGreen = true
+                                    break outerG
+                                }
+                            } else {
+                                run = 0
+                            }
+                        }
+                    }
+                }
+
+                // 2) Nested broad flat neutral sub-box (>= 28pt x 12pt) at a distinct luminance (|luma - targetLuma| >= 9):
+                // catches WeChat-in-WeChat inner bubbles (#FFFFFF on #EDEDED/#F5F5F5, #2C2C2C on #191919),
+                // screenshot header/input bars, and Slack/Web embedded cards without ever matching crisp text strokes.
+                if !hasInteriorGreen && boxWPt >= 150.0 && boxHPt >= 85.0 {
+                    let patchW = Int((28.0 * displayScale).rounded())
+                    let patchH = Int((12.0 * displayScale).rounded())
+                    let nStepX = max(4, Int((10.0 * displayScale).rounded()))
+                    let nStepY = max(4, Int((8.0 * displayScale).rounded()))
+                    let nLoX = boxL + Int((6.0 * displayScale).rounded())
+                    let nHiX = boxR - Int((6.0 * displayScale).rounded()) - patchW
+                    let nLoY = boxT + Int((6.0 * displayScale).rounded())
+                    let nHiY = boxB - Int((6.0 * displayScale).rounded()) - patchH
+                    if nHiX >= nLoX && nHiY >= nLoY {
+                        outerN: for y in stride(from: nLoY, through: nHiY, by: nStepY) {
+                            for x in stride(from: nLoX, through: nHiX, by: nStepX) {
+                                if isCardSized && (x + patchW) >= cardIconMinX && y <= cardIconMaxY && (y + patchH) >= cardIconMinY {
+                                    continue
+                                }
+                                var minL = 255
+                                var maxL = 0
+                                var sumL = 0
+                                var neutralOK = true
+                                for sy in 0..<3 {
+                                    let py = y + (patchH * sy) / 2
+                                    let rowBase = py * width
+                                    for sx in 0..<4 {
+                                        let px = x + (patchW * sx) / 3
+                                        let idx = (rowBase + px) * 4
+                                        let r = Int(bytes[idx]), g = Int(bytes[idx + 1]), b = Int(bytes[idx + 2])
+                                        if max(r, max(g, b)) - min(r, min(g, b)) > 12 {
+                                            neutralOK = false
+                                            break
+                                        }
+                                        let lum = (r + g + b) / 3
+                                        if lum < minL { minL = lum }
+                                        if lum > maxL { maxL = lum }
+                                        sumL += lum
+                                    }
+                                    if !neutralOK || (maxL - minL) > 4 { break }
+                                }
+                                if neutralOK && (maxL - minL) <= 4 {
+                                    let meanL = sumL / 12
+                                    if abs(meanL - targetLuma) >= 9 {
+                                        hasNestedNeutralZone = true
+                                        break outerN
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3) Interior full-width horizontal chrome/header divider line (>= 86% of container width,
+                //    AND extending into the outer bubble padding margins where typed `────` text cannot reach):
+                //    real link/file/forward cards place their footer hairline within ~50pt of `boxB` (anchor
+                //    exclusion from `boxB` so top-clipped real cards are never dropped!).
+                if !hasInteriorGreen && !hasNestedNeutralZone && boxWPt >= 160.0 && boxHPt >= 95.0 {
+                    let hMarginX = Int((3.0 * displayScale).rounded())
+                    let hLoX = min(boxR, boxL + hMarginX)
+                    let hHiX = max(hLoX, boxR - hMarginX)
+                    let hSpan = hHiX - hLoX
+                    let offY = max(2, Int((3.0 * displayScale).rounded()))
+                    let hLoY = boxT + Int((14.0 * displayScale).rounded())
+                    let cardFooterGuardY = boxB - Int((52.0 * displayScale).rounded())
+                    let hHiY = isCardSized
+                        ? min(boxB - offY - 1, min(cardFooterGuardY, boxT + ((boxB - boxT) * 62) / 100))
+                        : (boxB - Int((14.0 * displayScale).rounded()))
+                    if hSpan >= Int((100.0 * displayScale).rounded()) && hHiY > hLoY {
+                        let sampleN = 28
+                        var cVals = [Int](repeating: 0, count: sampleN)
+                        let edgeMarginX = Int((6.0 * displayScale).rounded())
+                        let leftEdgeX = min(boxR, boxL + edgeMarginX)
+                        let rightEdgeX = max(boxL, boxR - edgeMarginX)
+                        for y in hLoY...hHiY {
+                            guard y - offY >= boxT, y + offY <= boxB else { continue }
+                            let rowBase = y * width
+                            let upBase = (y - offY) * width
+                            let dnBase = (y + offY) * width
+                            // Verify the divider extends into both outer padding margins (excluding typed `────` text rules)
+                            let lci = (rowBase + leftEdgeX) * 4, lui = (upBase + leftEdgeX) * 4, ldi = (dnBase + leftEdgeX) * 4
+                            let rci = (rowBase + rightEdgeX) * 4, rui = (upBase + rightEdgeX) * 4, rdi = (dnBase + rightEdgeX) * 4
+                            let lcL = (Int(bytes[lci]) + Int(bytes[lci + 1]) + Int(bytes[lci + 2])) / 3
+                            let luL = (Int(bytes[lui]) + Int(bytes[lui + 1]) + Int(bytes[lui + 2])) / 3
+                            let ldL = (Int(bytes[ldi]) + Int(bytes[ldi + 1]) + Int(bytes[ldi + 2])) / 3
+                            let rcL = (Int(bytes[rci]) + Int(bytes[rci + 1]) + Int(bytes[rci + 2])) / 3
+                            let ruL = (Int(bytes[rui]) + Int(bytes[rui + 1]) + Int(bytes[rui + 2])) / 3
+                            let rdL = (Int(bytes[rdi]) + Int(bytes[rdi + 1]) + Int(bytes[rdi + 2])) / 3
+                            let leftIsEdge = (abs(lcL - luL) >= 5 && abs(lcL - ldL) >= 5) || abs(luL - ldL) >= 9
+                            let rightIsEdge = (abs(rcL - ruL) >= 5 && abs(rcL - rdL) >= 5) || abs(ruL - rdL) >= 9
+                            guard leftIsEdge && rightIsEdge else { continue }
+
+                            var hairlineHits = 0
+                            var stepHits = 0
+                            for s in 0..<sampleN {
+                                let x = hLoX + (hSpan * s) / max(1, sampleN - 1)
+                                let ci = (rowBase + x) * 4
+                                let ui = (upBase + x) * 4
+                                let di = (dnBase + x) * 4
+                                let cL = (Int(bytes[ci]) + Int(bytes[ci + 1]) + Int(bytes[ci + 2])) / 3
+                                let uL = (Int(bytes[ui]) + Int(bytes[ui + 1]) + Int(bytes[ui + 2])) / 3
+                                let dL = (Int(bytes[di]) + Int(bytes[di + 1]) + Int(bytes[di + 2])) / 3
+                                cVals[s] = cL
+                                if abs(cL - uL) >= 5 && abs(cL - dL) >= 5 {
+                                    hairlineHits += 1
+                                } else if abs(uL - dL) >= 9 && (abs(cL - uL) <= 2 || abs(cL - dL) <= 2) {
+                                    stepHits += 1
+                                }
+                            }
+                            cVals.sort()
+                            let medC = cVals[sampleN / 2]
+                            var uniformC = 0
+                            for v in cVals where abs(v - medC) <= 3 { uniformC += 1 }
+                            if uniformC * 100 >= sampleN * 88 && (hairlineHits + stepHits) * 100 >= sampleN * 86 {
+                                hasInteriorHDivider = true
+                                break
+                            }
+                        }
+                    }
+                }
+
+                // 4) Interior vertical border lines (>= 42pt tall, flanked by uniform fill on both sides):
+                // occurs in B&W document/table screenshots and Slack URL unfurl bars; never exempted on tall non-card boxes.
+                if !hasInteriorGreen && !hasNestedNeutralZone && !hasInteriorHDivider
+                    && (!hasRightAccent || !isCardSized) && boxHPt >= 95.0
+                {
                     let vMarginX = Int((6.0 * displayScale).rounded())
                     let vMarginY = Int((10.0 * displayScale).rounded())
                     let vLoX = min(boxR, boxL + vMarginX)
@@ -731,9 +1001,47 @@ public final class WeChatFrameRecognizer: Sendable {
                         }
                     }
                 }
+
+                // 5) Left-edge colorful avatar/thumbnail blocks (Slack & WeChat group screenshots):
+                // excludes compact card footers (e.g. small 14pt Xiaohongshu badge at card bottom) and link-blue ink.
+                if !hasInteriorGreen && !hasNestedNeutralZone && !hasInteriorHDivider && !hasInteriorVLine
+                    && boxWPt >= 160.0 && boxHPt >= 90.0
+                {
+                    let avSize = Int((20.0 * displayScale).rounded())
+                    let lLoX = boxL + Int((4.0 * displayScale).rounded())
+                    let lHiX = min(boxR - avSize, boxL + Int((50.0 * displayScale).rounded()) - avSize)
+                    let lLoY = boxT + Int((6.0 * displayScale).rounded())
+                    let lHiY = (isCardSized ? (boxB - Int((36.0 * displayScale).rounded())) : (boxB - Int((6.0 * displayScale).rounded()))) - avSize
+                    let stepA = max(3, Int((6.0 * displayScale).rounded()))
+                    if lHiX >= lLoX && lHiY >= lLoY {
+                        outerA: for y in stride(from: lLoY, through: lHiY, by: stepA) {
+                            for x in stride(from: lLoX, through: lHiX, by: stepA) {
+                                var colorHits = 0
+                                for sy in 0..<4 {
+                                    let py = y + (avSize * sy) / 3
+                                    let rowBase = py * width
+                                    for sx in 0..<4 {
+                                        let px = x + (avSize * sx) / 3
+                                        let idx = (rowBase + px) * 4
+                                        let r = Int(bytes[idx]), g = Int(bytes[idx + 1]), b = Int(bytes[idx + 2])
+                                        let chroma = max(r, max(g, b)) - min(r, min(g, b))
+                                        let isLinkBlue = (b >= g && b > r + 12 && r < 140)
+                                        if chroma >= 38 && !isLinkBlue {
+                                            colorHits += 1
+                                        }
+                                    }
+                                }
+                                if colorHits >= 9 {
+                                    hasInteriorLeftColor = true
+                                    break outerA
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
-            return ContainerMetrics(
+            let result = ContainerMetrics(
                 boxL: boxL,
                 boxR: boxR,
                 boxT: boxT,
@@ -742,9 +1050,15 @@ public final class WeChatFrameRecognizer: Sendable {
                 isBotClipped: isBotClipped,
                 hasRightAccent: hasRightAccent,
                 hasInteriorVLine: hasInteriorVLine,
+                hasNestedNeutralZone: hasNestedNeutralZone,
+                hasInteriorGreen: hasInteriorGreen,
+                hasInteriorHDivider: hasInteriorHDivider,
+                hasInteriorLeftColor: hasInteriorLeftColor,
                 targetLuma: targetLuma,
                 displayScale: displayScale
             )
+            cache[cacheKey] = result
+            return result
         }
 
         public func isGreenBubble(bbox: CGRect) -> Bool {
@@ -904,12 +1218,25 @@ public final class WeChatFrameRecognizer: Sendable {
             paneRight: resolvedPaneRight,
             logicalHeightHint: windowFrameSize.map { Double($0.height) }
         )
-        let headerResult = try detectHeaderTitleResult(
+        let headerResult: HeaderTitleResult
+        let primaryHeader = try detectHeaderTitleResult(
             cgImage: cgImage,
             paneLeft: paneLeft,
             paneRight: resolvedPaneRight,
             headerBottom: resolvedHeaderBottom
         )
+        if case .empty = primaryHeader, paneLeft >= 0.08, paneLeft + 0.008 < resolvedPaneRight - 0.15 {
+            // If `detectPaneLeft` landed a few pixels inside the sidebar border, step ~8-10pt right
+            // past any residual dark sidebar hairline and retry header OCR once.
+            headerResult = try detectHeaderTitleResult(
+                cgImage: cgImage,
+                paneLeft: paneLeft + 0.008,
+                paneRight: resolvedPaneRight,
+                headerBottom: resolvedHeaderBottom
+            )
+        } else {
+            headerResult = primaryHeader
+        }
         // If OCR explicitly detected a non-chat page header (e.g. "服务通知", "订阅号消息", "微信支付", "朋友圈"),
         // abort immediately instead of falling back to an untitled placeholder!
         if case .rejectedNonChat = headerResult {
@@ -1227,7 +1554,11 @@ public final class WeChatFrameRecognizer: Sendable {
             var sameAsRow = 0
             var bothSideHairline = 0
             var sharpStepEdge = 0
+            var outerLeftHairline = 0
+            var outerRightHairline = 0
+            var outerSharp1Px = 0
             let prevBase = (row - 1) * sampleW
+            let nextBase = (row + 1) * sampleW
             let aboveBase = (row - stepY) * sampleW
             let belowBase = (row + stepY) * sampleW
             for i in 0..<colCount {
@@ -1235,15 +1566,29 @@ public final class WeChatFrameRecognizer: Sendable {
                 let here = Int(gray[base + c])
                 if abs(here - med) <= 3 { sameAsRow += 1 }
                 let prev1 = Int(gray[prevBase + c])
+                let next1 = Int(gray[nextBase + c])
                 let above = Int(gray[aboveBase + c])
                 let below = Int(gray[belowBase + c])
-                if abs(here - above) >= 4 && abs(here - below) >= 4 {
+                let isBoth = abs(here - above) >= 4 && abs(here - below) >= 4
+                if isBoth {
                     bothSideHairline += 1
+                    if i < 6 { outerLeftHairline += 1 }
+                    if i >= colCount - 6 { outerRightHairline += 1 }
+                    if (i < 6 || i >= colCount - 6) && (abs(here - prev1) >= 4 || abs(here - next1) >= 4) {
+                        outerSharp1Px += 1
+                    }
                 } else if abs(here - prev1) >= 4 && abs(above - below) >= 5 {
                     sharpStepEdge += 1
                 }
             }
-            if sameAsRow * 100 >= colCount * 92 && (bothSideHairline + sharpStepEdge) * 100 >= colCount * 86 {
+            let edgeHits = bothSideHairline + sharpStepEdge
+            // Fallback for dark-mode hairlines partially masked by a bottom-clipped dark bubble/screenshot:
+            // require BOTH outer avatar gutters (where no bubble can sit) to be sharp 1-2px hairlines,
+            // preventing any 4pt flat canvas gap between a wide bubble and quote chip from false-triggering!
+            let isMaskedOuterHairline = sameAsRow * 100 >= colCount * 96
+                && bothSideHairline * 100 >= colCount * 58
+                && outerLeftHairline >= 4 && outerRightHairline >= 4 && outerSharp1Px >= 6
+            if (sameAsRow * 100 >= colCount * 92 && edgeHits * 100 >= colCount * 86) || isMaskedOuterHairline {
                 return Double(row) / Double(sampleH)
             }
         }
@@ -1345,6 +1690,7 @@ public final class WeChatFrameRecognizer: Sendable {
         let req = VNRecognizeTextRequest { r, e in
             if let e { errOut = e; return }
             guard let results = r.results as? [VNRecognizedTextObservation] else { return }
+            var containerCache: [RGBABuffer.ContainerCacheKey: ContainerMetrics?] = [:]
             for o in results {
                 guard let top = o.topCandidates(1).first else { continue }
                 let txt = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1356,7 +1702,7 @@ public final class WeChatFrameRecognizer: Sendable {
                     width: local.width * area.width,
                     height: local.height * area.height
                 )
-                let classified = rgba?.classifySurfaceWithContainer(bbox: local)
+                let classified = rgba?.classifySurfaceWithContainer(bbox: local, cache: &containerCache)
                 let surface = classified?.surface ?? .unknown
                 out.append(ObsItem(
                     text: txt,
@@ -1540,6 +1886,44 @@ public final class WeChatFrameRecognizer: Sendable {
             logicalHeightPt = 800.0
         }
 
+        // Estimate the chat's actual body text line height (`refBodyLinePt`) using the MEDIAN of crisp,
+        // unclipped, emoji-free verified bubble observations so neither a single tall emoji/title outlier nor
+        // a multi-line small-print screenshot can skew the reference body font size.
+        let refBodyLinePt: Double = {
+            guard hasSurfaceInfo else { return 0.0 }
+            let edgePad = 10.0 / max(400.0, logicalHeightPt)
+            var primarySamples: [Double] = []
+            var fallbackSamples: [Double] = []
+            for raw in observations {
+                guard raw.surface == .greenBubble || raw.surface == .peerBubble else { continue }
+                guard raw.confidence >= 0.50 else { continue }
+                guard raw.y > inputFloor + edgePad && (raw.y + raw.h) < chatTopY - edgePad else { continue }
+                let hasEmoji = raw.text.unicodeScalars.contains {
+                    (0x1F300...0x1FAFF).contains($0.value) || ($0.value >= 0x2600 && $0.properties.isEmoji)
+                }
+                guard !hasEmoji else { continue }
+                let pt = raw.h * logicalHeightPt
+                guard pt >= 13.0 && pt <= 36.0 else { continue }
+                if let c = raw.container, !raw.isGreen {
+                    if c.hasNestedNeutralZone || c.hasInteriorGreen || c.hasInteriorHDivider || c.hasInteriorVLine {
+                        continue
+                    }
+                    if c.heightPt <= 95.0 {
+                        primarySamples.append(pt)
+                    } else {
+                        fallbackSamples.append(pt)
+                    }
+                } else {
+                    primarySamples.append(pt)
+                }
+            }
+            var chosen = primarySamples.isEmpty ? fallbackSamples : primarySamples
+            guard !chosen.isEmpty else { return 0.0 }
+            chosen.sort()
+            let median = chosen[chosen.count / 2]
+            return min(36.0, max(14.0, median))
+        }()
+
         var skippedMediaBands = Set<Int>()
         var chatObs: [ObsItem] = []
         for raw in observations {
@@ -1573,6 +1957,21 @@ public final class WeChatFrameRecognizer: Sendable {
                     skippedMediaBands.insert(Int((cleaned.y * 12.0).rounded()))
                     continue
                 }
+                // Drop individual lines physically sliced in half right against the top/bottom viewport clip mask
+                // (e.g. half-cut CJK characters reading as gibberish or tiny "00" slivers), while the enclosing
+                // container's `isTopClipped` / `isBotClipped` still marks the bubble clipped for TimelineStitcher.
+                if hasSurfaceInfo, cleaned.surface == .greenBubble || cleaned.surface == .peerBubble {
+                    let topGapPt = max(0.0, chatTopY - (cleaned.y + cleaned.h)) * logicalHeightPt
+                    let botGapPt = max(0.0, cleaned.y - inputFloor) * logicalHeightPt
+                    let flushEdge = (topGapPt <= 2.5 || botGapPt <= 2.5)
+                    let nearEdge = (topGapPt <= 6.0 || botGapPt <= 6.0)
+                    let shorterThanBody = refBodyLinePt >= 15.0 && linePt < refBodyLinePt * 0.88
+                    let isEdgeSlicedGlyphs = (flushEdge && (cleaned.confidence <= 0.55 || cleaned.text.count <= 3 || shorterThanBody))
+                        || (nearEdge && cleaned.confidence <= 0.35 && shorterThanBody)
+                    if isEdgeSlicedGlyphs {
+                        continue
+                    }
+                }
                 chatObs.append(cleaned)
             }
         }
@@ -1605,12 +2004,31 @@ public final class WeChatFrameRecognizer: Sendable {
                    prev.isGreen == ob.isGreen,
                    prev.surface == ob.surface
                 {
+                    // Drop tiny low-confidence app-icon micro-text strictly inside compact non-green cards
+                    // directly left of a full-size footer label (e.g. 10pt logo "小红书" beside 23pt "小红书"),
+                    // never touching green bubbles or normal prose prefixes like "no 我不同意".
+                    let gapX = ob.x - (prev.x + prev.w)
+                    let prevPt = prev.h * logicalHeightPt
+                    if !prev.isGreen && (prev.container?.isCardSized ?? false)
+                        && gapX <= 0.025
+                        && ob.confidence >= 0.70
+                        && prev.h < ob.h * 0.62 && prev.w <= ob.w * 0.70 && prev.confidence <= 0.50
+                        && (prev.text == ob.text || (prevPt <= 12.0 && prev.text.count <= 3))
+                    {
+                        var replacement = ob
+                        if replacement.container == nil { replacement.container = prev.container }
+                        rowLines[rowLines.count - 1] = replacement
+                        continue
+                    }
+                    let prevLen = max(1, prev.text.count)
+                    let obLen = max(1, ob.text.count)
                     prev.text = "\(prev.text) \(ob.text)".trimmingCharacters(in: .whitespaces)
                     let minY = min(prev.y, ob.y)
                     let maxY = max(prev.y + prev.h, ob.y + ob.h)
                     prev.w = max(prev.w, (ob.x + ob.w) - prev.x)
                     prev.y = minY
                     prev.h = maxY - minY
+                    prev.confidence = (prev.confidence * Float(prevLen) + ob.confidence * Float(obLen)) / Float(prevLen + obLen)
                     if prev.container == nil { prev.container = ob.container }
                     rowLines[rowLines.count - 1] = prev
                 } else {
@@ -1624,15 +2042,20 @@ public final class WeChatFrameRecognizer: Sendable {
             var side: BubbleSide
             var senderLabel: String?
             var lines: [String]
+            var lineHeightsPt: [Double]
+            var confidences: [Float]
             var yTop: Double
             var yBottom: Double
             var lastBox: CGRect
             var isGreen: Bool
+            var isQuoteChip: Bool
             var maxRelWidth: Double
             var maxLinePt: Double
             var minRelLeft: Double
             var maxRelRight: Double
             var container: ContainerMetrics?
+            var anyTopClipped: Bool = false
+            var anyBotClipped: Bool = false
             var timeLabel: String?
         }
 
@@ -1697,25 +2120,46 @@ public final class WeChatFrameRecognizer: Sendable {
                 continue
             }
 
-            // Self-sent messages are either WeChat green, right-aligned (using the enclosing bubble/card box when
-            // available so self-sent link/file cards with a right-side thumbnail stay .selfUser even in narrow panes,
-            // and handling wide right-aligned quote chips cleanly without flipping wide peer bubbles), or left-aligned
-            // wrapped lines starting past pane midpoint (relLeft >= 0.48).
+            // Self-sent messages are either WeChat green or right-anchored.
+            // When `rgba` + `container` are available, decide side strictly from the enclosing container's
+            // left vs right gutter anchor so a single long line inside a peer bubble/card on a compact pane
+            // can NEVER flip to `.selfUser` and shatter one bubble/card into alternating speakers!
             let boxRelLeft: Double
             let boxRelRight: Double
+            var side: BubbleSide
             if let rgba, let c = ln.container, rgba.width > 0 {
                 boxRelLeft = Double(c.boxL) / Double(rgba.width)
                 boxRelRight = Double(c.boxR) / Double(rgba.width)
+                if ln.isGreen {
+                    side = .selfUser
+                } else {
+                    let paneWidthPt = Double(rgba.width) / max(1.0, c.displayScale)
+                    let boxLeftPt = Double(c.boxL) / max(1.0, c.displayScale)
+                    let boxRightInsetPt = Double(max(0, rgba.width - c.boxR)) / max(1.0, c.displayScale)
+                    let maxRightGutterPt = min(122.0, max(92.0, paneWidthPt * 0.25))
+                    let containerRightAnchored: Bool
+                    if paneWidthPt >= 360.0 {
+                        // Real non-green self cards/quotes stop at the right self-avatar gutter (>= 44pt inset)
+                        // and start further right than peer bubbles (> max(76pt, boxRightInsetPt + 12pt)),
+                        // preserving symmetric peer/self alignment even on compact 460pt panes (e.g. 310pt self card at 84pt).
+                        containerRightAnchored = boxRightInsetPt >= 44.0
+                            && boxRightInsetPt <= maxRightGutterPt
+                            && boxLeftPt > max(76.0, boxRightInsetPt + 12.0)
+                    } else {
+                        containerRightAnchored = boxRelRight >= 0.80 && (boxRelLeft >= 0.30 || (1.0 - boxRelRight) < (boxRelLeft - 0.03))
+                    }
+                    side = containerRightAnchored ? .selfUser : .peer
+                }
             } else {
                 boxRelLeft = relLeft
                 boxRelRight = relRight
+                let isRightAnchored = relRight >= 0.80 && (relLeft >= 0.30 || (1.0 - relRight) < (relLeft - 0.03))
+                side = (ln.isGreen || isRightAnchored || relLeft >= 0.48) ? .selfUser : .peer
             }
-            let isRightAnchored = (boxRelRight >= 0.80 && (boxRelLeft >= 0.30 || (1.0 - boxRelRight) < (boxRelLeft - 0.03)))
-                || (relRight >= 0.80 && (relLeft >= 0.30 || (1.0 - relRight) < (relLeft - 0.03)))
-            var side: BubbleSide = (ln.isGreen || isRightAnchored || relLeft >= 0.48) ? .selfUser : .peer
 
             // Standalone shrunk mini-bubbles (< 33pt unclipped container height) inside same-theme WeChat-in-WeChat
             // screenshots are rejected unless they are genuine quoted-reply chips tucked directly beneath a full-size bubble!
+            var isQuoteChip = false
             if hasSurfaceInfo, let c = ln.container, !c.isTopClipped && !c.isBotClipped && c.heightPt < 33.0 {
                 let yTopNow = ln.y + ln.h
                 if let prev = working.last {
@@ -1730,6 +2174,7 @@ public final class WeChatFrameRecognizer: Sendable {
                     let alignedWithPrev = (prev.side == .peer && abs(boxRelLeft - prev.minRelLeft) <= 0.12)
                         || (prev.side == .selfUser && (abs(boxRelRight - prev.maxRelRight) <= 0.12 || boxRelRight >= 0.80))
                     if sameContainer || (prevHeightPt >= 33.0 && containerGapPt >= -4.0 && containerGapPt <= 16.0 && alignedWithPrev) {
+                        isQuoteChip = true
                         // Valid quote chip directly beneath parent bubble — inherit selfUser if parent is selfUser
                         if prev.side == .selfUser && boxRelRight >= 0.78 {
                             side = .selfUser
@@ -1764,14 +2209,25 @@ public final class WeChatFrameRecognizer: Sendable {
             let minGap = -min(0.008, ln.h * 0.35)
             let lineBox = CGRect(x: ln.x, y: ln.y, width: ln.w, height: ln.h)
 
+            let sameContainerAsPrev: Bool = {
+                guard let prev = working.last, let pc = prev.container, let c = ln.container else { return false }
+                return abs(pc.boxL - c.boxL) <= 6
+                    && abs(pc.boxR - c.boxR) <= 6
+                    && abs(pc.boxT - c.boxT) <= 6
+                    && abs(pc.boxB - c.boxB) <= 6
+            }()
+            let effectiveMaxGap = sameContainerAsPrev ? max(0.12, ln.h * 6.0) : maxGap
+
             if var prev = working.last, prev.side == side, prev.isGreen == ln.isGreen,
                prev.timeLabel == currentTimeDivider,
                pendingSender == nil,
                (prev.yBottom - yTop) >= minGap,
-               (prev.yBottom - yTop) <= maxGap,
+               (prev.yBottom - yTop) <= effectiveMaxGap,
                !(rgba?.hasBubbleGap(prevBox: prev.lastBox, nextBox: lineBox, isGreen: ln.isGreen) ?? false)
             {
                 prev.lines.append(txt)
+                prev.lineHeightsPt.append(linePt)
+                prev.confidences.append(ln.confidence)
                 prev.yBottom = min(prev.yBottom, ln.y)
                 prev.lastBox = lineBox
                 prev.maxRelWidth = max(prev.maxRelWidth, relWidth)
@@ -1779,6 +2235,8 @@ public final class WeChatFrameRecognizer: Sendable {
                 prev.minRelLeft = min(prev.minRelLeft, relLeft)
                 prev.maxRelRight = max(prev.maxRelRight, relRight)
                 if prev.container == nil { prev.container = ln.container }
+                if ln.container?.isTopClipped == true { prev.anyTopClipped = true }
+                if ln.container?.isBotClipped == true { prev.anyBotClipped = true }
                 working[working.count - 1] = prev
             } else {
                 var senderLbl: String? = nil
@@ -1791,8 +2249,9 @@ public final class WeChatFrameRecognizer: Sendable {
                         let pBox = CGRect(x: paneLeft, y: p.y, width: paneWidth * 0.25, height: 0.02)
                         working.append(WorkingBubble(
                             side: .peer, senderLabel: nil, lines: [p.text],
+                            lineHeightsPt: [14.0], confidences: [1.0],
                             yTop: p.y + 0.02, yBottom: p.y, lastBox: pBox,
-                            isGreen: false, maxRelWidth: 0.25, maxLinePt: 14.0,
+                            isGreen: false, isQuoteChip: false, maxRelWidth: 0.25, maxLinePt: 14.0,
                             minRelLeft: 0.0, maxRelRight: 0.25, container: nil,
                             timeLabel: currentTimeDivider
                         ))
@@ -1801,9 +2260,12 @@ public final class WeChatFrameRecognizer: Sendable {
                 }
                 working.append(WorkingBubble(
                     side: side, senderLabel: senderLbl, lines: [txt],
+                    lineHeightsPt: [linePt], confidences: [ln.confidence],
                     yTop: yTop, yBottom: ln.y, lastBox: lineBox,
-                    isGreen: ln.isGreen, maxRelWidth: relWidth, maxLinePt: linePt,
+                    isGreen: ln.isGreen, isQuoteChip: isQuoteChip, maxRelWidth: relWidth, maxLinePt: linePt,
                     minRelLeft: relLeft, maxRelRight: relRight, container: ln.container,
+                    anyTopClipped: ln.container?.isTopClipped ?? false,
+                    anyBotClipped: ln.container?.isBotClipped ?? false,
                     timeLabel: currentTimeDivider
                 ))
             }
@@ -1813,8 +2275,9 @@ public final class WeChatFrameRecognizer: Sendable {
             let pBox = CGRect(x: paneLeft, y: p.y, width: paneWidth * 0.25, height: 0.02)
             working.append(WorkingBubble(
                 side: .peer, senderLabel: nil, lines: [p.text],
+                lineHeightsPt: [14.0], confidences: [1.0],
                 yTop: p.y + 0.02, yBottom: p.y, lastBox: pBox,
-                isGreen: false, maxRelWidth: 0.25, maxLinePt: 14.0,
+                isGreen: false, isQuoteChip: false, maxRelWidth: 0.25, maxLinePt: 14.0,
                 minRelLeft: 0.0, maxRelRight: 0.25, container: nil,
                 timeLabel: currentTimeDivider
             ))
@@ -1838,41 +2301,108 @@ public final class WeChatFrameRecognizer: Sendable {
         let topClipThreshold = chatTopY - clipMarginNorm
         let bottomClipThreshold = inputFloor + clipMarginNorm
 
-        let bubbles: [CapturedBubble] = working.compactMap { b in
+        func looksLikeForwardCard(_ lines: [String]) -> Bool {
+            if let first = lines.first?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                let lower = first.lowercased()
+                if first.hasSuffix("聊天记录") || lower.hasSuffix("chat history") || lower.hasPrefix("chat history") {
+                    return true
+                }
+            }
+            if let last = lines.last?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                let lower = last.lowercased()
+                if last == "聊天记录" || lower == "chat history" {
+                    return true
+                }
+            }
+            return false
+        }
+
+        // Pass 1: filter non-bubble media, stickers, and structural screenshots BEFORE computing `peerColumnLeftPt`
+        // so an unaligned sticker/screenshot can never poison the peer-column alignment baseline.
+        var surviving: [(bubble: WorkingBubble, body: String)] = []
+        surviving.reserveCapacity(working.count)
+        for b in working {
             let body = b.lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !body.isEmpty,
                   !TextSanitizer.isSystemOrStickerNoise(body),
                   !(body.contains("撤回了一条消息") && body.hasSuffix("重新编辑")),
                   OCRQuality.accepts(body) else {
-                return nil
+                continue
             }
 
-            // Container-level media/sticker/screenshot guards (only for non-green containers with RGBA metrics):
-            // 1) Monochrome B&W graphic stickers (e.g. Panda-head): tall container (>= 85pt) where >= 38pt above
-            //    the first OCR line is non-text illustration.
-            // 2) Dark/light terminal or window screenshots: saturated traffic-light/chrome dots strictly above
-            //    the first OCR line in the top-left corner, OR interior straight vertical border lines (>= 42pt),
-            //    OR tall (>= 110pt) uniform small-print (<= 12.6pt) container without card accent/chat-history header.
             if let rgba, let c = b.container, !b.isGreen {
                 let firstLocalYTop = (b.yTop - Double(rgba.area.minY)) / max(1e-6, Double(rgba.area.height))
                 let firstTextTopPx = max(0, min(rgba.height - 1, Int((1.0 - firstLocalYTop) * Double(rgba.height))))
                 let topGraphicOffsetPt = Double(firstTextTopPx - c.boxT) / max(1.0, c.displayScale)
+                let sortedHeights = b.lineHeightsPt.sorted()
+                let medianLinePt = sortedHeights.isEmpty ? b.maxLinePt : sortedHeights[sortedHeights.count / 2]
+                let avgConf = b.confidences.isEmpty ? Float(1.0) : (b.confidences.reduce(0, +) / Float(b.confidences.count))
+                let isLegitCompactCard = c.isCardSized && (c.hasRightAccent || looksLikeForwardCard(b.lines))
+                let hasTallGlyphs = body.unicodeScalars.contains { s in
+                    s.value >= 0x2E80 || CharacterSet.uppercaseLetters.contains(s)
+                }
 
                 if !c.isTopClipped && c.heightPt >= 85.0 && topGraphicOffsetPt >= 38.0 {
                     skippedMediaBands.insert(Int((b.yBottom * 12.0).rounded()))
-                    return nil
+                    continue
                 }
                 if !c.isTopClipped && rgba.hasTopLeftChromeAboveText(container: c, firstTextTopPx: firstTextTopPx) {
                     skippedMediaBands.insert(Int((b.yBottom * 12.0).rounded()))
-                    return nil
+                    continue
                 }
-                if c.hasInteriorVLine {
+                if c.hasNestedNeutralZone || c.hasInteriorGreen || c.hasInteriorHDivider || c.hasInteriorVLine {
                     skippedMediaBands.insert(Int((b.yBottom * 12.0).rounded()))
-                    return nil
+                    continue
                 }
-                if !c.isTopClipped && !c.isBotClipped && !c.hasRightAccent
-                    && c.heightPt >= 110.0 && b.maxLinePt <= 12.6 && !body.contains("聊天记录")
+                if c.hasInteriorLeftColor && !isLegitCompactCard
+                    && (b.maxLinePt <= 12.6 || (refBodyLinePt >= 16.0 && medianLinePt <= refBodyLinePt * 0.74))
                 {
+                    skippedMediaBands.insert(Int((b.yBottom * 12.0).rounded()))
+                    continue
+                }
+                if !isLegitCompactCard && ((c.heightPt >= 110.0 && !c.isTopClipped && !c.isBotClipped) || c.heightPt >= 130.0) {
+                    let isAbsoluteSmallPrint = b.maxLinePt <= 12.6
+                    let isRelativeSmallPrint = refBodyLinePt >= 16.0
+                        && medianLinePt <= refBodyLinePt * 0.74
+                        && !(c.isCardSized && b.maxLinePt >= refBodyLinePt * 0.76)
+                    let isBlurryMultiLineScreenshot = b.lines.count >= 4 && avgConf <= 0.58
+                        && medianLinePt <= max(14.0, refBodyLinePt * 0.78)
+                    if isAbsoluteSmallPrint || isRelativeSmallPrint || isBlurryMultiLineScreenshot {
+                        skippedMediaBands.insert(Int((b.yBottom * 12.0).rounded()))
+                        continue
+                    }
+                }
+                if !b.isQuoteChip && !isLegitCompactCard && hasTallGlyphs
+                    && refBodyLinePt >= 16.0 && b.maxLinePt < refBodyLinePt * 0.68
+                {
+                    skippedMediaBands.insert(Int((b.yBottom * 12.0).rounded()))
+                    continue
+                }
+            }
+            surviving.append((b, body))
+        }
+
+        // Pass 2: compute median peer-gutter column from verified surviving peer bubbles (52..95pt) and drop
+        // indented inner bubbles (>= +18pt past the peer column) inside same-theme peer screenshots.
+        let peerColumnLeftPt: Double? = {
+            guard hasSurfaceInfo else { return nil }
+            var lefts = surviving.compactMap { item -> Double? in
+                let b = item.bubble
+                guard b.side == .peer, !b.isGreen, !b.isQuoteChip, let c = b.container else { return nil }
+                let lp = Double(c.boxL) / max(1.0, c.displayScale)
+                return (lp >= 52.0 && lp <= 95.0) ? lp : nil
+            }
+            guard !lefts.isEmpty else { return nil }
+            lefts.sort()
+            return lefts[lefts.count / 2]
+        }()
+
+        let bubbles: [CapturedBubble] = surviving.compactMap { item in
+            let b = item.bubble
+            let body = item.body
+            if let c = b.container, b.side == .peer, !b.isGreen, !b.isQuoteChip, let colL = peerColumnLeftPt {
+                let boxLeftPt = Double(c.boxL) / max(1.0, c.displayScale)
+                if boxLeftPt >= colL + 18.0 {
                     skippedMediaBands.insert(Int((b.yBottom * 12.0).rounded()))
                     return nil
                 }
@@ -1884,8 +2414,8 @@ public final class WeChatFrameRecognizer: Sendable {
                 text: body,
                 timeLabel: b.timeLabel,
                 isGreen: b.isGreen,
-                isTopClipped: b.yTop >= topClipThreshold,
-                isBottomClipped: b.yBottom <= bottomClipThreshold
+                isTopClipped: b.yTop >= topClipThreshold || b.anyTopClipped || (b.container?.isTopClipped ?? false),
+                isBottomClipped: b.yBottom <= bottomClipThreshold || b.anyBotClipped || (b.container?.isBotClipped ?? false)
             )
         }
         return (bubbles, skippedMediaBands.count)

@@ -597,7 +597,64 @@ public final class TimelineStitcher {
                 return true
             }
         }
+
+        // Sliding-window line overlap for >1-viewport-tall bubbles split across consecutive scroll frames
+        if slidingLineOverlap(upper: a, lower: b) != nil || slidingLineOverlap(upper: b, lower: a) != nil {
+            return true
+        }
         return false
+    }
+
+    /// Detects a sliding-window line-level overlap when a single tall bubble (> 1 viewport) is scrolled
+    /// partially across two frames: suffix of `upper` matches prefix of `lower`.
+    private func slidingLineOverlap(upper: Entry, lower: Entry) -> Int? {
+        guard !upper.isGapMarker && !lower.isGapMarker else { return nil }
+        guard upper.bubble.side == lower.bubble.side else { return nil }
+        // Physically, for two scrolled slices of one >1-viewport bubble to extend past each other,
+        // `upper` must be missing lines below AND `lower` must be missing lines above.
+        guard upper.bubble.isBottomClipped && lower.bubble.isTopClipped else { return nil }
+
+        let uLines = upper.bubble.text.split(separator: "\n").map(String.init).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        let lLines = lower.bubble.text.split(separator: "\n").map(String.init).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        guard !uLines.isEmpty, !lLines.isEmpty, max(uLines.count, lLines.count) >= 2 else { return nil }
+
+        let uNorms = uLines.map(TextSanitizer.normalizeForDedup)
+        let lNorms = lLines.map(TextSanitizer.normalizeForDedup)
+
+        func digitsOnly(_ s: String) -> String {
+            String(s.unicodeScalars.filter { CharacterSet.decimalDigits.contains($0) })
+        }
+
+        func linesMatch(_ a: String, _ b: String) -> Bool {
+            guard !a.isEmpty && !b.isEmpty else { return false }
+            if a == b { return true }
+            // Never fuzzy-match two lines whose digits differ (e.g. numbered items "第4行" vs "第7行" or timestamps).
+            if min(a.count, b.count) >= 10 && digitsOnly(a) == digitsOnly(b) {
+                return diceBigramSimilarity(a, b) >= 0.86
+            }
+            return false
+        }
+
+        let maxK = min(uLines.count, lLines.count)
+        for k in stride(from: maxK, through: 1, by: -1) {
+            var ok = true
+            var matchedChars = 0
+            for i in 0..<k {
+                let ua = uNorms[uLines.count - k + i]
+                let lb = lNorms[i]
+                if !linesMatch(ua, lb) {
+                    ok = false
+                    break
+                }
+                matchedChars += min(ua.count, lb.count)
+            }
+            if ok {
+                if (k >= 2 && matchedChars >= 14) || (k == 1 && matchedChars >= 20) {
+                    return k
+                }
+            }
+        }
+        return nil
     }
 
     private func upgradeSlice(entriesStart: Int, frame: [Entry], frameStart: Int, count: Int) -> Int {
@@ -612,15 +669,67 @@ public final class TimelineStitcher {
             var merged = existing
             var changed = false
 
-            // Prefer unclipped bubble, or longer text when clipping state is equal.
-            if (existingClipped && !candidateClipped && candidate.norm.count >= existing.norm.count)
-                || (existingClipped == candidateClipped && candidate.bubble.text.count > existing.bubble.text.count + 1)
-            {
+            // Prefer unclipped superset, or stitch sliding-window multi-line overlaps across >1-viewport-tall
+            // bubbles BEFORE simple length-replacement so partial scroll slices combine without losing either end!
+            if existingClipped && !candidateClipped && candidate.norm.count >= existing.norm.count {
                 merged.bubble.text = candidate.bubble.text
                 merged.bubble.isTopClipped = candidate.bubble.isTopClipped
                 merged.bubble.isBottomClipped = candidate.bubble.isBottomClipped
                 merged.norm = candidate.norm
                 changed = true
+            } else if existingClipped && candidateClipped && !existing.norm.contains(candidate.norm) {
+                let kPrepend = slidingLineOverlap(upper: candidate, lower: existing)
+                let kAppend = slidingLineOverlap(upper: existing, lower: candidate)
+                let pickPrepend: Bool = {
+                    switch (kPrepend, kAppend) {
+                    case let (.some(p), .some(a)): return p >= a
+                    case (.some, .none): return true
+                    default: return false
+                    }
+                }()
+                if pickPrepend, let k = kPrepend {
+                    let uLines = candidate.bubble.text.split(separator: "\n").map(String.init).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+                    let lLines = existing.bubble.text.split(separator: "\n").map(String.init).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+                    if k < uLines.count {
+                        let stitched = (Array(uLines.dropLast(k)) + lLines).joined(separator: "\n")
+                        merged.bubble.text = stitched
+                        merged.bubble.isTopClipped = candidate.bubble.isTopClipped
+                        merged.norm = TextSanitizer.normalizeForDedup(stitched)
+                        changed = true
+                    }
+                } else if let k = kAppend {
+                    let uLines = existing.bubble.text.split(separator: "\n").map(String.init).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+                    let lLines = candidate.bubble.text.split(separator: "\n").map(String.init).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+                    if k < lLines.count {
+                        let stitched = (uLines + Array(lLines.dropFirst(k))).joined(separator: "\n")
+                        merged.bubble.text = stitched
+                        merged.bubble.isBottomClipped = candidate.bubble.isBottomClipped
+                        merged.norm = TextSanitizer.normalizeForDedup(stitched)
+                        changed = true
+                    }
+                }
+            }
+
+            if !changed {
+                let samePerEndClipping = existing.bubble.isTopClipped == candidate.bubble.isTopClipped
+                    && existing.bubble.isBottomClipped == candidate.bubble.isBottomClipped
+                if samePerEndClipping && candidate.bubble.text.count > existing.bubble.text.count + 1 {
+                    merged.bubble.text = candidate.bubble.text
+                    merged.bubble.isTopClipped = candidate.bubble.isTopClipped
+                    merged.bubble.isBottomClipped = candidate.bubble.isBottomClipped
+                    merged.norm = candidate.norm
+                    changed = true
+                } else if existingClipped
+                    && candidate.norm.count > existing.norm.count
+                    && candidate.norm.contains(existing.norm)
+                {
+                    // Strict superset upgrade: only drop clip flags that either slice has proven unclipped.
+                    merged.bubble.text = candidate.bubble.text
+                    merged.bubble.isTopClipped = existing.bubble.isTopClipped && candidate.bubble.isTopClipped
+                    merged.bubble.isBottomClipped = existing.bubble.isBottomClipped && candidate.bubble.isBottomClipped
+                    merged.norm = candidate.norm
+                    changed = true
+                }
             }
             if merged.bubble.senderLabel == nil, let label = candidate.bubble.senderLabel {
                 merged.bubble.senderLabel = label
