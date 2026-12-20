@@ -2,13 +2,13 @@
 
 > **用微信原生转发或贴窗胶囊，把微信聊天记录一键交给 Codex / Claude Code，之后在 Agent 里毫秒级查询这些记录。** 100% 本地原生 macOS 应用，只读，不破解微信，不联网，**无需依赖 Raw Memory 即可独立使用**。
 
-v0.5.1：深度修复 macOS 微信 4.2.1 视觉识别精度——通过气泡表面材质分类彻底过滤聊天里的图片/截图缩略图、贴纸与非聊天页面噪点（消除 `群成员: 订单已覽線。` 类误识别），完整适配微信 4.2.1 亮/暗色气泡与 `9/8 17:57` 时间线，精准识别标题栏与输入框分割线，并支持 1 人自建群 `(1)` 去伪 `群成员`。
+v0.5.2：新增外包容器均质性检测，连**聊天里发出的亮色模式截图（哪怕含浅灰/绿色 UI 区域）也 100% 过滤零泄漏**，同时保留带图标链接卡片与蓝色超链接气泡；支持纯表情昵称联系人（如 `🐧`）一键复制且严格隔离防串档。
 
 ---
 
 ## 快速安装（30 秒上手 · macOS 14+ Apple Silicon）
 
-1. **下载安装包**：打开 [**Latest Release (v0.5.1)**](https://github.com/BENZEMA216/wechat-for-agent/releases/latest)，下载 `WeChat-for-Agent-v0.5.1.dmg`。
+1. **下载安装包**：打开 [**Latest Release (v0.5.2)**](https://github.com/BENZEMA216/wechat-for-agent/releases/latest)，下载 `WeChat-for-Agent-v0.5.2.dmg`。
 2. **拖入应用程序**：双击 DMG，把 `WeChat for Agent.app` 拖进 `/Applications`（建议只保留这一份，避免系统共享菜单出现重复项）。
 3. **首次打开（开源免费版未购苹果公证证书）**：在终端执行一行解除下载隔离标记，然后双击打开即可：
    ```bash

@@ -598,4 +598,238 @@ final class WeChatFrameRecognizerTests: XCTestCase {
         XCTAssertTrue(TextSanitizer.isPlausibleChatTitle("rawmemory.app (6)", fromOCR: true))
         XCTAssertTrue(TextSanitizer.isPlausibleChatTitle("AI.dev", fromOCR: false))
     }
+
+    func testLightModeMultiColorScreenshotInsideChatIsFilteredOnBothSidesWhilePreservingLinkCard() throws {
+        // Synthesizes a light-mode UI screenshot (with a light-gray header, green banner, mint gradient,
+        // dark sub-panel, and gray footer — mimicking a screenshot of WeChat/QuickPicker sent in chat)
+        // embedded both left-aligned and right-aligned inside a WeChat 4.2.1 Light Mode chat.
+        for rightAlignThumb in [false, true] {
+            let scale: CGFloat = 2
+            let logW: CGFloat = 1200, logH: CGFloat = 860
+            let sidebarW: CGFloat = 300, headerH: CGFloat = 66, inputH: CGFloat = 180
+            let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: Int(logW * scale), pixelsHigh: Int(logH * scale),
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+            )!
+            rep.size = NSSize(width: logW, height: logH)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)!
+            func topRect(_ x: CGFloat, _ yTop: CGFloat, _ w: CGFloat, _ h: CGFloat) -> NSRect {
+                NSRect(x: x, y: logH - yTop - h, width: w, height: h)
+            }
+
+            MockTheme.wechat421Light.sidebarBG.setFill()
+            topRect(0, 0, sidebarW, logH).fill()
+            MockTheme.wechat421Light.canvasBG.setFill()
+            topRect(sidebarW, 0, logW - sidebarW, logH).fill()
+            MockTheme.wechat421Light.headerLine.setFill()
+            topRect(sidebarW, headerH, logW - sidebarW, 1.5).fill()
+            MockTheme.wechat421Light.inputLine.setFill()
+            topRect(sidebarW, logH - inputH, logW - sidebarW, 1.5).fill()
+            ("联调测试" as NSString).draw(in: topRect(sidebarW + 16, 22, 200, 26), withAttributes: [
+                .font: NSFont.systemFont(ofSize: 16, weight: .semibold),
+                .foregroundColor: MockTheme.wechat421Light.headerText,
+            ])
+
+            let paneX = sidebarW, paneW = logW - sidebarW
+            var y = headerH + 18
+            let bodyFont = NSFont.systemFont(ofSize: 14.5)
+
+            func drawSelf(_ text: String) {
+                let attrs: [NSAttributedString.Key: Any] = [.font: bodyFont, .foregroundColor: MockTheme.wechat421Light.selfText]
+                let sz = (text as NSString).size(withAttributes: attrs)
+                let bW = sz.width + 28, bH = sz.height + 20
+                let bx = paneX + paneW - 66 - bW
+                MockTheme.wechat421Light.selfBubbleBG.setFill()
+                NSBezierPath(roundedRect: topRect(bx, y, bW, bH), xRadius: 6, yRadius: 6).fill()
+                (text as NSString).draw(in: topRect(bx + 14, y + 10, sz.width + 4, sz.height + 2), withAttributes: attrs)
+                y += bH + 14
+            }
+            func drawPeer(_ text: String) {
+                let attrs: [NSAttributedString.Key: Any] = [.font: bodyFont, .foregroundColor: MockTheme.wechat421Light.peerText]
+                let sz = (text as NSString).size(withAttributes: attrs)
+                let bW = sz.width + 28, bH = sz.height + 20
+                let bx = paneX + 66
+                MockTheme.wechat421Light.peerBubbleBG.setFill()
+                NSBezierPath(roundedRect: topRect(bx, y, bW, bH), xRadius: 6, yRadius: 6).fill()
+                (text as NSString).draw(in: topRect(bx + 14, y + 10, sz.width + 4, sz.height + 2), withAttributes: attrs)
+                y += bH + 14
+            }
+
+            drawSelf("在线吗")
+            drawPeer("在的请说")
+
+            // Legitimate #FFFFFF link card with a colorful 42x42 icon on the right (MUST be preserved!)
+            NSColor.white.setFill()
+            NSBezierPath(roundedRect: topRect(paneX + 66, y, 250, 74), xRadius: 6, yRadius: 6).fill()
+            ("技术方案评审文档标题" as NSString).draw(
+                in: topRect(paneX + 80, y + 12, 175, 22),
+                withAttributes: [.font: NSFont.systemFont(ofSize: 13.5), .foregroundColor: NSColor.black]
+            )
+            ("点击查看详细接口设计" as NSString).draw(
+                in: topRect(paneX + 80, y + 38, 175, 20),
+                withAttributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.darkGray]
+            )
+            NSColor(srgbRed: 0.2, green: 0.5, blue: 0.9, alpha: 1).setFill()
+            NSBezierPath(roundedRect: topRect(paneX + 66 + 196, y + 20, 42, 42), xRadius: 4, yRadius: 4).fill()
+            y += 88
+
+            // Synthetic light-mode multi-color UI screenshot thumbnail (MUST be 100% filtered out!)
+            let thumbW: CGFloat = 280, thumbH: CGFloat = 195
+            let thumbX = rightAlignThumb ? (paneX + paneW - 66 - thumbW) : (paneX + 66)
+            // Outer light gray frame
+            NSColor(srgbRed: 236 / 255.0, green: 237 / 255.0, blue: 239 / 255.0, alpha: 1).setFill()
+            NSBezierPath(roundedRect: topRect(thumbX, y, thumbW, thumbH), xRadius: 6, yRadius: 6).fill()
+            // Top search bar inside screenshot (light gray)
+            ("搜索微信会话 50条 100条" as NSString).draw(
+                in: topRect(thumbX + 12, y + 10, 220, 16),
+                withAttributes: [.font: NSFont.systemFont(ofSize: 10), .foregroundColor: NSColor.darkGray]
+            )
+            // Bright green selected row inside screenshot (would previously fool isGreenBubble!)
+            NSColor(srgbRed: 22 / 255.0, green: 160 / 255.0, blue: 98 / 255.0, alpha: 1).setFill()
+            NSBezierPath(roundedRect: topRect(thumbX + 10, y + 36, thumbW - 20, 38), xRadius: 4, yRadius: 4).fill()
+            ("群成员: 截图里的伪消息" as NSString).draw(
+                in: topRect(thumbX + 20, y + 46, 210, 16),
+                withAttributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.white]
+            )
+            // Mint-tinted lower panel + nested light-green mini bubble + dark corner box
+            NSColor(srgbRed: 210 / 255.0, green: 238 / 255.0, blue: 218 / 255.0, alpha: 1).setFill()
+            topRect(thumbX + 10, y + 82, 160, 72).fill()
+            NSColor(srgbRed: 30 / 255.0, green: 32 / 255.0, blue: 38 / 255.0, alpha: 1).setFill()
+            topRect(thumbX + 178, y + 82, 92, 34).fill()
+            MockTheme.wechat421Light.selfBubbleBG.setFill()
+            NSBezierPath(roundedRect: topRect(thumbX + 178, y + 122, 92, 30), xRadius: 4, yRadius: 4).fill()
+            ("缩略图绿气泡" as NSString).draw(
+                in: topRect(thumbX + 184, y + 130, 80, 14),
+                withAttributes: [.font: NSFont.systemFont(ofSize: 10), .foregroundColor: NSColor.black]
+            )
+            // Light gray footer inside screenshot (#EEEEF0-like!)
+            NSColor(srgbRed: 238 / 255.0, green: 238 / 255.0, blue: 240 / 255.0, alpha: 1).setFill()
+            topRect(thumbX + 8, y + 162, thumbW - 16, 26).fill()
+            ("截图底部状态栏文字" as NSString).draw(
+                in: topRect(thumbX + 16, y + 168, 180, 14),
+                withAttributes: [.font: NSFont.systemFont(ofSize: 10), .foregroundColor: NSColor.darkGray]
+            )
+            y += thumbH + 14
+
+            drawPeer("这张截图不应该被识别成文字")
+            NSGraphicsContext.restoreGraphicsState()
+
+            let cg = rep.cgImage!
+            let rec = WeChatFrameRecognizer()
+            let geo = rec.inspectGeometryAndHash(cgImage: cg, windowFrameWidth: logW, windowFrameHeight: logH, windowTitle: "微信")
+            let frame = try XCTUnwrap(rec.recognizeFrame(
+                cgImage: cg,
+                paneLeft: geo.paneLeft,
+                headerBottom: geo.headerBottom,
+                inputFloor: geo.inputFloor,
+                frameHash: geo.frameHash,
+                windowTitleHint: nil,
+                fallbackSessionTitle: nil,
+                windowFrameSize: CGSize(width: logW, height: logH)
+            ))
+
+            let joined = frame.bubbles.map(\.text).joined(separator: "\n")
+            XCTAssertFalse(joined.contains("截图里的伪消息"), "rightAlign=\(rightAlignThumb) leaked green banner from screenshot: \(joined)")
+            XCTAssertFalse(joined.contains("缩略图绿气泡"), "rightAlign=\(rightAlignThumb) leaked nested green bubble from screenshot: \(joined)")
+            XCTAssertFalse(joined.contains("截图底部状态栏"), "rightAlign=\(rightAlignThumb) leaked light-gray footer from screenshot: \(joined)")
+            XCTAssertFalse(joined.contains("搜索微信会话"), "rightAlign=\(rightAlignThumb) leaked header from screenshot: \(joined)")
+            XCTAssertEqual(frame.bubbles.count, 4, "rightAlign=\(rightAlignThumb) expected 3 text bubbles + 1 link card, got: \(frame.bubbles)")
+            XCTAssertTrue(joined.contains("技术方案评审文档标题"), "Legitimate link card must still be preserved")
+            XCTAssertTrue(joined.contains("这张截图不应该被识别成文字"))
+        }
+    }
+
+    func testEmojiOnlyHeaderUsesExplicitFallbackTitle() throws {
+        // Simulates a DM with a pure-emoji contact where Vision OCR returns 0 header observations.
+        let img = renderWeChatWindow(
+            title: "",
+            theme: .wechat421Light,
+            items: [
+                .peerBubble(sender: nil, text: "纯表情昵称联系人也能正常抓取"),
+                .selfBubble("确认可以正常复制"),
+            ]
+        )
+        let rec = WeChatFrameRecognizer()
+        let geo = rec.inspectGeometryAndHash(cgImage: img, windowFrameWidth: 1200, windowFrameHeight: 800, windowTitle: "微信")
+        // Passive scan (no fallback title) skips untitled frame cleanly
+        XCTAssertNil(try rec.recognizeFrame(cgImage: img, paneLeft: geo.paneLeft, headerBottom: geo.headerBottom, inputFloor: geo.inputFloor, frameHash: geo.frameHash))
+        // Explicit grab (with fallback title) captures all messages cleanly
+        let explicit = try XCTUnwrap(rec.recognizeFrame(
+            cgImage: img,
+            paneLeft: geo.paneLeft,
+            headerBottom: geo.headerBottom,
+            inputFloor: geo.inputFloor,
+            frameHash: geo.frameHash,
+            fallbackSessionTitle: "当前微信会话"
+        ))
+        XCTAssertEqual(explicit.title, "当前微信会话")
+        XCTAssertTrue(explicit.usedFallbackTitle)
+        XCTAssertEqual(explicit.bubbles.count, 2)
+
+        // Explicit non-chat headers (e.g. "服务通知") must NEVER fall back to "当前微信会话"
+        let nonChat = renderWeChatWindow(
+            title: "服务通知",
+            theme: .wechat421Light,
+            items: [.peerBubble(sender: nil, text: "支付成功通知")]
+        )
+        let ncGeo = rec.inspectGeometryAndHash(cgImage: nonChat, windowFrameWidth: 1200, windowFrameHeight: 800, windowTitle: "微信")
+        XCTAssertNil(try rec.recognizeFrame(
+            cgImage: nonChat,
+            paneLeft: ncGeo.paneLeft,
+            headerBottom: ncGeo.headerBottom,
+            inputFloor: ncGeo.inputFloor,
+            frameHash: ncGeo.frameHash,
+            fallbackSessionTitle: "当前微信会话"
+        ))
+
+        // Blue hyperlink bubbles (#576B95 in Light Mode) must pass `isCoherentBubbleContainer` cleanly
+        let scale: CGFloat = 2
+        let logW: CGFloat = 1000, logH: CGFloat = 650
+        let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: Int(logW * scale), pixelsHigh: Int(logH * scale),
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        )!
+        rep.size = NSSize(width: logW, height: logH)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)!
+        func topRect(_ x: CGFloat, _ yTop: CGFloat, _ w: CGFloat, _ h: CGFloat) -> NSRect {
+            NSRect(x: x, y: logH - yTop - h, width: w, height: h)
+        }
+        MockTheme.wechat421Light.canvasBG.setFill()
+        topRect(0, 0, logW, logH).fill()
+        MockTheme.wechat421Light.headerLine.setFill()
+        topRect(0, 64, logW, 1.5).fill()
+        MockTheme.wechat421Light.inputLine.setFill()
+        topRect(0, logH - 150, logW, 1.5).fill()
+        ("链接测试" as NSString).draw(in: topRect(20, 22, 160, 24), withAttributes: [
+            .font: NSFont.systemFont(ofSize: 16, weight: .semibold),
+            .foregroundColor: MockTheme.wechat421Light.headerText,
+        ])
+        let linkBlue = NSColor(srgbRed: 87 / 255.0, green: 107 / 255.0, blue: 149 / 255.0, alpha: 1)
+        MockTheme.wechat421Light.peerBubbleBG.setFill()
+        NSBezierPath(roundedRect: topRect(66, 92, 310, 42), xRadius: 6, yRadius: 6).fill()
+        ("https://github.com/example/repo" as NSString).draw(
+            in: topRect(80, 102, 280, 22),
+            withAttributes: [.font: NSFont.systemFont(ofSize: 14.5), .foregroundColor: linkBlue]
+        )
+        MockTheme.wechat421Light.selfBubbleBG.setFill()
+        NSBezierPath(roundedRect: topRect(logW - 66 - 310, 154, 310, 42), xRadius: 6, yRadius: 6).fill()
+        ("https://docs.example.org/guide" as NSString).draw(
+            in: topRect(logW - 66 - 296, 164, 280, 22),
+            withAttributes: [.font: NSFont.systemFont(ofSize: 14.5), .foregroundColor: linkBlue]
+        )
+        NSGraphicsContext.restoreGraphicsState()
+
+        let linkCG = rep.cgImage!
+        let lGeo = rec.inspectGeometryAndHash(cgImage: linkCG, windowFrameWidth: logW, windowFrameHeight: logH, windowTitle: "链接测试")
+        let lFrame = try XCTUnwrap(rec.recognizeFrame(
+            cgImage: linkCG, paneLeft: lGeo.paneLeft, headerBottom: lGeo.headerBottom,
+            inputFloor: lGeo.inputFloor, frameHash: lGeo.frameHash, windowTitleHint: "链接测试",
+            windowFrameSize: CGSize(width: logW, height: logH)
+        ))
+        XCTAssertEqual(lFrame.bubbles.count, 2, "Blue hyperlink bubbles in both peer and green self bubbles must be preserved: \(lFrame.bubbles)")
+    }
 }

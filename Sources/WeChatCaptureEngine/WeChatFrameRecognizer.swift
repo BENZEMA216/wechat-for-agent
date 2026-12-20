@@ -12,6 +12,25 @@ public struct RecognizedChatFrame: Sendable {
     public let paneLeft: Double
     public let inputFloor: Double
     public let frameHash: String
+    public let usedFallbackTitle: Bool
+
+    public init(
+        title: String,
+        isGroup: Bool,
+        bubbles: [CapturedBubble],
+        paneLeft: Double,
+        inputFloor: Double,
+        frameHash: String,
+        usedFallbackTitle: Bool = false
+    ) {
+        self.title = title
+        self.isGroup = isGroup
+        self.bubbles = bubbles
+        self.paneLeft = paneLeft
+        self.inputFloor = inputFloor
+        self.frameHash = frameHash
+        self.usedFallbackTitle = usedFallbackTitle
+    }
 }
 
 /// Pure in-memory Apple Vision + ScreenCaptureKit recognizer for macOS WeChat 4.x chat windows.
@@ -251,7 +270,7 @@ public final class WeChatFrameRecognizer: Sendable {
             let greenHits = allSamples.filter(\.isGreen).count
             let greenThreshold = allSamples.count >= 6 ? 3 : 2
             if greenHits >= greenThreshold {
-                return .greenBubble
+                return isCoherentBubbleContainer(bbox: bbox, isGreen: true, expectedLuma: nil) ? .greenBubble : .nonBubble
             }
 
             // Prefer left/right side probes so tightly packed multi-line bubbles never get skewed by
@@ -276,7 +295,7 @@ public final class WeChatFrameRecognizer: Sendable {
                     if sSpread <= 12, sChromas[1] <= 14, isPeerBubbleLuma(sLumas[1], chroma: sChromas[1]) {
                         let matchingVert = vertSamples.filter { $0.chroma <= 16 && abs($0.luma - sLumas[1]) <= 10 }.count
                         if matchingVert >= 2 {
-                            return .peerBubble
+                            return isCoherentBubbleContainer(bbox: bbox, isGreen: false, expectedLuma: sLumas[1]) ? .peerBubble : .nonBubble
                         }
                     }
                 }
@@ -300,7 +319,190 @@ public final class WeChatFrameRecognizer: Sendable {
                 return .canvas
             }
 
-            return isPeerBubbleLuma(medLuma, chroma: medChroma) ? .peerBubble : .nonBubble
+            guard isPeerBubbleLuma(medLuma, chroma: medChroma) else { return .nonBubble }
+            return isCoherentBubbleContainer(bbox: bbox, isGreen: false, expectedLuma: medLuma) ? .peerBubble : .nonBubble
+        }
+
+        /// Expands outward from an OCR observation to its enclosing non-canvas rectangle and verifies that
+        /// the container is a single uniform WeChat bubble (or clean link/file card) rather than a photo or
+        /// light/dark screenshot thumbnail containing multiple UI colors/regions.
+        private func isCoherentBubbleContainer(bbox: CGRect, isGreen: Bool, expectedLuma: Int?) -> Bool {
+            let lx = max(0, min(width - 1, Int(bbox.minX * Double(width))))
+            let rx = max(0, min(width - 1, Int(bbox.maxX * Double(width))))
+            let ty = max(0, min(height - 1, Int((1.0 - bbox.maxY) * Double(height))))
+            let by = max(0, min(height - 1, Int((1.0 - bbox.minY) * Double(height))))
+            guard rx > lx, by > ty else { return true }
+
+            @inline(__always)
+            func isCanvasPixel(_ x: Int, _ y: Int) -> Bool {
+                let i = (y * width + x) * 4
+                let r = Int(bytes[i]), g = Int(bytes[i + 1]), b = Int(bytes[i + 2])
+                return max(r, max(g, b)) - min(r, min(g, b)) <= 12 && abs((r + g + b) / 3 - canvasLuma) <= 3
+            }
+
+            func rowIsCanvas(_ y: Int, _ x0: Int, _ x1: Int) -> Bool {
+                let lo = max(0, min(width - 1, x0))
+                let hi = max(lo, min(width - 1, x1))
+                let step = max(1, (hi - lo) / 16)
+                var hits = 0, tot = 0
+                for x in stride(from: lo, through: hi, by: step) {
+                    if isCanvasPixel(x, y) { hits += 1 }
+                    tot += 1
+                }
+                return tot > 0 && hits * 100 >= tot * 88
+            }
+
+            func colIsCanvas(_ x: Int, _ y0: Int, _ y1: Int) -> Bool {
+                let lo = max(0, min(height - 1, y0))
+                let hi = max(lo, min(height - 1, y1))
+                let step = max(1, (hi - lo) / 16)
+                var hits = 0, tot = 0
+                for y in stride(from: lo, through: hi, by: step) {
+                    if isCanvasPixel(x, y) { hits += 1 }
+                    tot += 1
+                }
+                return tot > 0 && hits * 100 >= tot * 88
+            }
+
+            let maxScanX = max(600, (width * 3) / 4)
+            let maxScanY = max(700, (height * 3) / 4)
+            var boxL = lx, boxR = rx, boxT = ty, boxB = by
+
+            // Pass 1: expand horizontally along the observation's own rows
+            var streak = 0
+            for x in stride(from: lx, through: max(0, lx - maxScanX), by: -2) {
+                if colIsCanvas(x, ty, by) {
+                    streak += 1
+                    if streak >= 2 { boxL = min(lx, x + 4); break }
+                } else {
+                    streak = 0
+                    boxL = x
+                }
+            }
+            streak = 0
+            for x in stride(from: rx, through: min(width - 1, rx + maxScanX), by: 2) {
+                if colIsCanvas(x, ty, by) {
+                    streak += 1
+                    if streak >= 2 { boxR = max(rx, x - 4); break }
+                } else {
+                    streak = 0
+                    boxR = x
+                }
+            }
+
+            // Pass 2: expand vertically across [boxL...boxR] (step 1 on 1x displays so tight 2-3px gaps above
+            // quote chips are never bridged).
+            let stepY = height < 1200 ? 1 : 2
+            streak = 0
+            for y in stride(from: ty, through: max(0, ty - maxScanY), by: -stepY) {
+                if rowIsCanvas(y, boxL, boxR) {
+                    streak += 1
+                    if streak >= 2 { boxT = min(ty, y + stepY * 2); break }
+                } else {
+                    streak = 0
+                    boxT = y
+                }
+            }
+            streak = 0
+            for y in stride(from: by, through: min(height - 1, by + maxScanY), by: stepY) {
+                if rowIsCanvas(y, boxL, boxR) {
+                    streak += 1
+                    if streak >= 2 { boxB = max(by, y - stepY * 2); break }
+                } else {
+                    streak = 0
+                    boxB = y
+                }
+            }
+
+            // Pass 3: refine horizontal bounds across the full vertical span [boxT...boxB]
+            streak = 0
+            for x in stride(from: boxL, through: max(0, boxL - maxScanX), by: -2) {
+                if colIsCanvas(x, boxT, boxB) {
+                    streak += 1
+                    if streak >= 2 { boxL = min(lx, x + 4); break }
+                } else {
+                    streak = 0
+                    boxL = x
+                }
+            }
+            streak = 0
+            for x in stride(from: boxR, through: min(width - 1, boxR + maxScanX), by: 2) {
+                if colIsCanvas(x, boxT, boxB) {
+                    streak += 1
+                    if streak >= 2 { boxR = max(rx, x - 4); break }
+                } else {
+                    streak = 0
+                    boxR = x
+                }
+            }
+
+            // Real WeChat self green bubbles sit on the right half (even with the right-side "聊天信息"
+            // drawer open, `relBoxRight` stays >= ~0.47; reject far-left green badges inside left-side photos).
+            if isGreen {
+                let relBoxRight = Double(boxR) / Double(max(1, width))
+                if relBoxRight < 0.45 {
+                    return false
+                }
+            }
+
+            // Sample a 10x10 interior grid inside the enclosing non-canvas box and check fill homogeneity.
+            // Inset slightly more on the right edge of green bubbles so a ~10px Retina pointer tail does not skew col 9.
+            let insetL = min(6, max(1, (boxR - boxL) / 10))
+            let insetR = isGreen ? min(14, max(4, (boxR - boxL) / 8)) : insetL
+            let insetY = min(6, max(1, (boxB - boxT) / 10))
+            let iL = min(boxR, boxL + insetL)
+            let iR = max(iL, boxR - insetR)
+            let iT = min(boxB, boxT + insetY)
+            let iB = max(iT, boxB - insetY)
+
+            var pureFill = 0
+            var fillOrInk = 0
+            let isLightTheme = canvasLuma >= 180
+            let targetLuma = expectedLuma ?? (isLightTheme ? 238 : 46)
+
+            for gy in 0..<10 {
+                let py = iT + (iB - iT) * gy / 9
+                let rowBase = py * width
+                for gx in 0..<10 {
+                    let px = iL + (iR - iL) * gx / 9
+                    let idx = (rowBase + px) * 4
+                    let r = Int(bytes[idx]), g = Int(bytes[idx + 1]), b = Int(bytes[idx + 2])
+                    let luma = (r + g + b) / 3
+                    let chroma = max(r, max(g, b)) - min(r, min(g, b))
+                    let isLinkBlue = (b >= g && b > r + 12)
+
+                    if isGreen {
+                        if Self.isGreenPixel(r: r, g: g, b: b) {
+                            pureFill += 1
+                            fillOrInk += 1
+                        } else if (g >= r - 8 && g >= b - 8 && luma <= 165)
+                            || (chroma <= 22 && (luma <= 115 || (!isLightTheme && luma >= 175)))
+                            || isLinkBlue
+                        {
+                            fillOrInk += 1
+                        }
+                    } else {
+                        if chroma <= 18 && abs(luma - targetLuma) <= 14 {
+                            pureFill += 1
+                            fillOrInk += 1
+                        } else if isLightTheme {
+                            if (chroma <= 26 || isLinkBlue) && luma < targetLuma - 14 {
+                                fillOrInk += 1
+                            }
+                        } else {
+                            if (chroma <= 26 || isLinkBlue) && luma > targetLuma + 14 {
+                                fillOrInk += 1
+                            }
+                        }
+                    }
+                }
+            }
+
+            if isGreen {
+                return pureFill >= 52 && fillOrInk >= 80
+            } else {
+                return pureFill >= 48 && fillOrInk >= 78
+            }
         }
 
         public func isGreenBubble(bbox: CGRect) -> Bool {
@@ -447,18 +649,45 @@ public final class WeChatFrameRecognizer: Sendable {
             paneLeft: paneLeft,
             logicalHeightHint: windowFrameSize.map { Double($0.height) }
         )
-        let rawHeader = try detectHeaderTitle(cgImage: cgImage, paneLeft: paneLeft, headerBottom: resolvedHeaderBottom)
-        let titleCandidate = rawHeader ?? windowTitleHint ?? fallbackSessionTitle
+        let headerResult = try detectHeaderTitleResult(cgImage: cgImage, paneLeft: paneLeft, headerBottom: resolvedHeaderBottom)
+        // If OCR explicitly detected a non-chat page header (e.g. "服务通知", "订阅号消息", "朋友圈"),
+        // abort immediately instead of falling back to an untitled placeholder!
+        if case .rejectedNonChat = headerResult {
+            return nil
+        }
+        let rawHeader: String?
+        if case .found(let h) = headerResult {
+            rawHeader = h
+        } else {
+            rawHeader = nil
+        }
+
+        let usedFallback: Bool
+        let titleCandidate: String?
+        if let rawHeader {
+            titleCandidate = rawHeader
+            usedFallback = false
+        } else if let hint = windowTitleHint,
+                  TextSanitizer.isPlausibleChatTitle(TextSanitizer.singleLine(TextSanitizer.sanitize(hint, as: .ocrTitle)), fromOCR: false)
+        {
+            titleCandidate = hint
+            usedFallback = false
+        } else if let fallbackSessionTitle {
+            titleCandidate = fallbackSessionTitle
+            usedFallback = true
+        } else {
+            return nil
+        }
         guard let selectedRaw = titleCandidate else { return nil }
         let sanitizedRaw = TextSanitizer.singleLine(TextSanitizer.sanitize(selectedRaw, as: .ocrTitle))
         let displayTitle = TextSanitizer.displayTitle(sanitizedRaw)
         guard !displayTitle.isEmpty,
-              TextSanitizer.isPlausibleChatTitle(sanitizedRaw, fromOCR: rawHeader != nil) || fallbackSessionTitle != nil else {
+              usedFallback || TextSanitizer.isPlausibleChatTitle(sanitizedRaw, fromOCR: rawHeader != nil) else {
             return nil
         }
         // Strip icon artifacts before matching "(N)" so a trailing muted-bell dot never hides group membership;
         // require N >= 2 so 1-person self-note groups like "todo (1)" never fabricate "群成员:" sender labels.
-        let isGroup = Self.groupMemberCount(from: sanitizedRaw).map { $0 >= 2 } ?? false
+        let isGroup = usedFallback ? false : (Self.groupMemberCount(from: sanitizedRaw).map { $0 >= 2 } ?? false)
 
         let chatTopY = max(inputFloor + 0.15, min(0.955, 1.0 - resolvedHeaderBottom - 0.002))
         let area = CGRect(x: paneLeft, y: inputFloor, width: 1.0 - paneLeft, height: chatTopY - inputFloor)
@@ -480,7 +709,8 @@ public final class WeChatFrameRecognizer: Sendable {
             bubbles: bubbles,
             paneLeft: paneLeft,
             inputFloor: inputFloor,
-            frameHash: frameHash
+            frameHash: frameHash,
+            usedFallbackTitle: usedFallback
         )
     }
 
@@ -762,7 +992,37 @@ public final class WeChatFrameRecognizer: Sendable {
         return (out, rgba)
     }
 
-    private func detectHeaderTitle(cgImage: CGImage, paneLeft: Double, headerBottom: Double) throws -> String? {
+    /// Computes a lightweight pixel hash of the header-title region to detect chat switches even for
+    /// pure-emoji contacts where OCR returns no text.
+    public func computeHeaderHash(cgImage: CGImage, paneLeft: Double, headerBottom: Double) -> String {
+        let paneW = max(0.2, 1.0 - paneLeft)
+        let x = Int(Double(cgImage.width) * paneLeft)
+        let w = max(1, Int(Double(cgImage.width) * paneW * 0.45))
+        let h = max(1, Int(Double(cgImage.height) * min(0.18, max(0.04, headerBottom - 0.002))))
+        guard x + w <= cgImage.width, h <= cgImage.height,
+              let crop = cgImage.cropping(to: CGRect(x: x, y: 0, width: w, height: h)),
+              let ctx = CGContext(
+                  data: nil, width: 64, height: 16, bitsPerComponent: 8, bytesPerRow: 64,
+                  space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue
+              ),
+              let bytes = ctx.data else {
+            return ""
+        }
+        ctx.interpolationQuality = .low
+        ctx.draw(crop, in: CGRect(x: 0, y: 0, width: 64, height: 16))
+        let digest = withExtendedLifetime(ctx) {
+            SHA256.hash(data: UnsafeRawBufferPointer(start: bytes, count: 64 * 16))
+        }
+        return digest.prefix(12).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private enum HeaderTitleResult {
+        case found(String)
+        case empty
+        case rejectedNonChat
+    }
+
+    private func detectHeaderTitleResult(cgImage: CGImage, paneLeft: Double, headerBottom: Double) throws -> HeaderTitleResult {
         let paneW = max(0.2, 1.0 - paneLeft)
         let clampedHeaderBottom = min(0.18, max(0.04, headerBottom - 0.002))
         let rect = CGRect(
@@ -771,7 +1031,7 @@ public final class WeChatFrameRecognizer: Sendable {
             width: max(1, Int(Double(cgImage.width) * paneW * 0.72)),
             height: max(1, Int(Double(cgImage.height) * clampedHeaderBottom))
         )
-        guard let cropped = cgImage.cropping(to: rect) else { return nil }
+        guard let cropped = cgImage.cropping(to: rect) else { return .empty }
         let (obs, _) = try runVisionOCRWithBuffer(on: cropped, probeGreen: false)
         // Sort strictly by (x, -y) (strict weak ordering!) before clustering horizontal rows,
         // then rank row groups by vertical proximity to the header centerline.
@@ -803,15 +1063,18 @@ public final class WeChatFrameRecognizer: Sendable {
             return (a.first?.x ?? 1.0) < (b.first?.x ?? 1.0)
         }
 
+        var sawExplicitNonChatTitle = false
         for group in groups {
             guard let first = group.first, first.x <= 0.32 else { continue }
             let fragments = group.compactMap { $0.cleaned(header: true)?.text }
             guard fragments.count == group.count else { continue }
             let joined = fragments.joined(separator: " ")
-            guard TextSanitizer.isPlausibleChatTitle(joined, fromOCR: true) else { continue }
-            return joined
+            if TextSanitizer.isPlausibleChatTitle(joined, fromOCR: true) {
+                return .found(joined)
+            }
+            sawExplicitNonChatTitle = true
         }
-        return nil
+        return sawExplicitNonChatTitle ? .rejectedNonChat : .empty
     }
 
     public func buildBubbles(

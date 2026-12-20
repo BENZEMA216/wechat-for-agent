@@ -452,21 +452,34 @@ final class AppState: ObservableObject {
             }
 
             self.collector.refreshCurrentWeChatWindowTitle()
-            let title = Self.meaningfulTitle(backfill?.title)
-                ?? preTitle
-                ?? Self.meaningfulTitle(self.collector.currentWeChatWindowTitle)
-                ?? Self.meaningfulTitle(CaptureBoundary.findWeChatChatWindow(requireFrontmost: false)?.title)
+            let usedFallbackTitle = backfill?.usedFallbackTitle ?? false
+            let title: String?
+            if usedFallbackTitle, let backfillTitle = backfill?.title {
+                title = backfillTitle
+            } else {
+                title = Self.meaningfulTitle(backfill?.title)
+                    ?? preTitle
+                    ?? Self.meaningfulTitle(self.collector.currentWeChatWindowTitle)
+                    ?? Self.meaningfulTitle(CaptureBoundary.findWeChatChatWindow(requireFrontmost: false)?.title)
+            }
 
             guard let title else {
                 self.showNoCurrentChatToast()
                 return
             }
 
-            let (summary, stored) = await Task.detached(priority: .userInitiated) { () -> (ExportedChatSummary?, [ChatMessage]) in
-                guard let found = repo.findSession(matchingTitle: title, settings: snapshot) else { return (nil, []) }
-                let msgs = repo.loadMessages(for: found, settings: snapshot, scope: .all)
-                return (found, msgs)
-            }.value
+            // Ephemeral fallback captures (e.g. pure-emoji contact headers with no OCR text) MUST NEVER
+            // read or merge with an on-disk archive so distinct untitled contacts cannot mix.
+            let (summary, stored): (ExportedChatSummary?, [ChatMessage])
+            if usedFallbackTitle {
+                (summary, stored) = (nil, [])
+            } else {
+                (summary, stored) = await Task.detached(priority: .userInitiated) { () -> (ExportedChatSummary?, [ChatMessage]) in
+                    guard let found = repo.findSession(matchingTitle: title, settings: snapshot) else { return (nil, []) }
+                    let msgs = repo.loadMessages(for: found, settings: snapshot, scope: .all)
+                    return (found, msgs)
+                }.value
+            }
 
             let mergedAll = Self.mergeMessages(
                 stored: stored,
@@ -481,10 +494,29 @@ final class AppState: ObservableObject {
             let displayTitle = summary?.title ?? title
             let addedFresh = mergedAll.count > stored.count
 
-            // Persist so the copied clipboard always carries a real, durable `@file` address.
+            // Persist named chats so the copied clipboard carries a durable `@file` address;
+            // keep untitled fallback captures clipboard-only (unless the user explicitly asked for `@file`).
             var savedFileURL: URL? = nil
-            if let summary, summary.origin == .localArchive, !addedFresh,
-               FileManager.default.fileExists(atPath: summary.fileURL.path) {
+            if usedFallbackTitle {
+                if asFileRef {
+                    let draft = ChatSessionDraft(
+                        title: displayTitle,
+                        isGroup: false,
+                        source: .ambientOCR,
+                        messages: finalMessages
+                    )
+                    savedFileURL = try? await self.archiveCoordinator.exportExplicit(
+                        draft: draft,
+                        to: snapshot.exportDirectoryURL,
+                        redaction: snapshot.defaultRedaction,
+                        mergeExisting: false,
+                        pushRawMemory: false,
+                        rawMemoryEndpoint: snapshot.rawMemoryEndpoint
+                    ).summary.fileURL
+                }
+            } else if let summary, summary.origin == .localArchive, !addedFresh,
+               FileManager.default.fileExists(atPath: summary.fileURL.path),
+               (!snapshot.defaultRedaction.enabled || summary.redacted) {
                 savedFileURL = summary.fileURL
             } else if !self.isExcludedTitle(displayTitle) {
                 let draft = ChatSessionDraft(
@@ -1253,7 +1285,7 @@ final class AppState: ObservableObject {
 
     nonisolated private static func meaningfulTitle(_ raw: String?) -> String? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
-        if trimmed == "微信" || trimmed.lowercased() == "wechat" { return nil }
+        if trimmed == "微信" || trimmed.lowercased() == "wechat" || trimmed == "当前微信会话" { return nil }
         return trimmed
     }
 

@@ -31,19 +31,22 @@ public struct GrabBackfillResult: Sendable {
     public let messages: [ChatMessage]
     public let stopReason: GrabBackfillStopReason
     public let scrolledSteps: Int
+    public let usedFallbackTitle: Bool
 
     public init(
         title: String,
         isGroup: Bool,
         messages: [ChatMessage],
         stopReason: GrabBackfillStopReason,
-        scrolledSteps: Int
+        scrolledSteps: Int,
+        usedFallbackTitle: Bool = false
     ) {
         self.title = title
         self.isGroup = isGroup
         self.messages = messages
         self.stopReason = stopReason
         self.scrolledSteps = scrolledSteps
+        self.usedFallbackTitle = usedFallbackTitle
     }
 }
 
@@ -256,7 +259,7 @@ public final class AmbientWeChatCollector: ObservableObject {
 
     nonisolated private static func meaningfulTitle(_ raw: String?) -> String? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
-        if trimmed == "微信" || trimmed.lowercased() == "wechat" { return nil }
+        if trimmed == "微信" || trimmed.lowercased() == "wechat" || trimmed == "当前微信会话" { return nil }
         return trimmed
     }
 
@@ -390,15 +393,20 @@ public final class AmbientWeChatCollector: ObservableObject {
         let windowID = initialWin.windowID
         let recognizerRef = recognizer
 
-        func captureOneFrame(fallbackTitle: String?) async -> (frame: RecognizedChatFrame, geo: (paneLeft: Double, headerBottom: Double, inputFloor: Double, frameHash: String), winFrame: CGRect)? {
+        func captureOneFrame(fallbackTitle: String?) async -> (frame: RecognizedChatFrame, geo: (paneLeft: Double, headerBottom: Double, inputFloor: Double, frameHash: String, headerHash: String), winFrame: CGRect)? {
             guard CaptureBoundary.sessionAvailable() else { return nil }
             guard let captured = try? await recognizerRef.captureWindowImage(windowID: windowID) else { return nil }
-            let result = try? await Task.detached(priority: .userInitiated) { () throws -> (RecognizedChatFrame, Double, Double, Double, String)? in
+            let result = try? await Task.detached(priority: .userInitiated) { () throws -> (RecognizedChatFrame, Double, Double, Double, String, String)? in
                 let geo = recognizerRef.inspectGeometryAndHash(
                     cgImage: captured.image,
                     windowFrameWidth: captured.windowFrame.width,
                     windowFrameHeight: captured.windowFrame.height,
                     windowTitle: captured.windowTitle
+                )
+                let headerHash = recognizerRef.computeHeaderHash(
+                    cgImage: captured.image,
+                    paneLeft: geo.paneLeft,
+                    headerBottom: geo.headerBottom
                 )
                 let titleHint = Self.meaningfulTitle(captured.windowTitle)
                 guard let frame = try recognizerRef.recognizeFrame(
@@ -413,32 +421,39 @@ public final class AmbientWeChatCollector: ObservableObject {
                 ) else {
                     return nil
                 }
-                return (frame, geo.paneLeft, geo.headerBottom, geo.inputFloor, geo.frameHash)
+                return (frame, geo.paneLeft, geo.headerBottom, geo.inputFloor, geo.frameHash, headerHash)
             }.value
             guard let result else { return nil }
-            return (result.0, (result.1, result.2, result.3, result.4), captured.windowFrame)
+            return (result.0, (result.1, result.2, result.3, result.4, result.5), captured.windowFrame)
         }
 
-        guard let first = await captureOneFrame(fallbackTitle: nil), !first.frame.bubbles.isEmpty else {
+        guard let first = await captureOneFrame(fallbackTitle: "当前微信会话"), !first.frame.bubbles.isEmpty else {
             return nil
         }
 
+        let usedFallbackTitle = first.frame.usedFallbackTitle
         let targetTitle = first.frame.title
         let targetSlug = TextSanitizer.safeFileSlug(for: targetTitle).lowercased()
+        let initialHeaderHash = first.geo.headerHash
         let isGroup = first.frame.isGroup
         lastFrameHashes[windowID] = first.geo.frameHash
-        currentWeChatWindowTitle = Self.meaningfulTitle(targetTitle) ?? currentWeChatWindowTitle
+        if !usedFallbackTitle {
+            currentWeChatWindowTitle = Self.meaningfulTitle(targetTitle) ?? currentWeChatWindowTitle
+        }
 
-        // Resolve stored history for the ACTUAL recognized chat title so switching chats never
-        // reuses a previous chat's message count to skip upward backfill.
+        // Resolve stored history ONLY for real named chats; ephemeral fallback captures (e.g. pure-emoji
+        // contacts whose header OCR is empty) must NEVER merge with another untitled contact's archive!
         let resolvedStoredMessages: [ChatMessage]
-        if let storedMessagesProvider {
+        if usedFallbackTitle {
+            resolvedStoredMessages = []
+        } else if let storedMessagesProvider {
             resolvedStoredMessages = await storedMessagesProvider(targetTitle)
         } else {
             resolvedStoredMessages = existingStoredMessages
         }
 
-        let stitcher = sessionStitcher(forTitle: targetTitle)
+        // Use an isolated ephemeral stitcher for untitled/emoji-only contacts so distinct contacts never mix.
+        let stitcher = usedFallbackTitle ? TimelineStitcher() : sessionStitcher(forTitle: targetTitle)
         let firstCaptureTime = Date()
         let firstBubbles = first.frame.bubbles.map { bubble -> CapturedBubble in
             var copy = bubble
@@ -526,9 +541,13 @@ public final class AmbientWeChatCollector: ObservableObject {
                     lastWinFrame = next.winFrame
                     lastGeo = next.geo
 
-                    // Guard against user switching chats mid-scroll.
+                    // Guard against user switching chats mid-scroll (both by title slug and by header-crop hash
+                    // for pure-emoji contacts where OCR returns no header text).
                     let nextSlug = TextSanitizer.safeFileSlug(for: next.frame.title).lowercased()
-                    if !nextSlug.isEmpty && nextSlug != targetSlug {
+                    if (!nextSlug.isEmpty && nextSlug != targetSlug)
+                        || (next.frame.usedFallbackTitle && !initialHeaderHash.isEmpty && !next.geo.headerHash.isEmpty && next.geo.headerHash != initialHeaderHash)
+                        || (usedFallbackTitle != next.frame.usedFallbackTitle)
+                    {
                         stopReason = .windowLost
                         break
                     }
@@ -576,7 +595,7 @@ public final class AmbientWeChatCollector: ObservableObject {
         }
 
         let settings = settingsProvider()
-        if !currentDraft.messages.isEmpty, settings.allowsAmbientCapture(forTitle: targetTitle) {
+        if !usedFallbackTitle, !currentDraft.messages.isEmpty, settings.allowsAmbientCapture(forTitle: targetTitle) {
             let coord = coordinator
             let expectedEpoch = await coord.currentEpoch(forTitle: currentDraft.title)
             if let result = await coord.persistAmbient(draft: currentDraft, expectedEpoch: expectedEpoch, settings: settings) {
@@ -596,7 +615,8 @@ public final class AmbientWeChatCollector: ObservableObject {
             isGroup: isGroup,
             messages: currentDraft.messages,
             stopReason: stopReason,
-            scrolledSteps: scrolledSteps
+            scrolledSteps: scrolledSteps,
+            usedFallbackTitle: usedFallbackTitle
         )
     }
 
@@ -638,7 +658,7 @@ public final class AmbientWeChatCollector: ObservableObject {
                     inputFloor: geo.inputFloor,
                     frameHash: geo.frameHash,
                     windowTitleHint: titleHint,
-                    fallbackSessionTitle: nil,
+                    fallbackSessionTitle: "当前微信会话",
                     windowFrameSize: captured.windowFrame.size
                 )
             }.value
@@ -655,7 +675,7 @@ public final class AmbientWeChatCollector: ObservableObject {
             return copy
         }
 
-        let stitcher = sessionStitcher(forTitle: frame.title)
+        let stitcher = frame.usedFallbackTitle ? TimelineStitcher() : sessionStitcher(forTitle: frame.title)
         let report = stitcher.ingestFrame(
             title: frame.title,
             isGroup: frame.isGroup,
@@ -664,11 +684,13 @@ public final class AmbientWeChatCollector: ObservableObject {
         )
         let draft = stitcher.buildDraft(source: .ambientOCR, fallbackTitle: frame.title)
         guard !draft.messages.isEmpty else { return nil }
-        currentWeChatWindowTitle = Self.meaningfulTitle(frame.title) ?? currentWeChatWindowTitle
+        if !frame.usedFallbackTitle {
+            currentWeChatWindowTitle = Self.meaningfulTitle(frame.title) ?? currentWeChatWindowTitle
+        }
 
         var added = report.addedCount
         let settings = settingsProvider()
-        if settings.allowsAmbientCapture(forTitle: frame.title) {
+        if !frame.usedFallbackTitle, settings.allowsAmbientCapture(forTitle: frame.title) {
             let coord = coordinator
             let expectedEpoch = await coord.currentEpoch(forTitle: draft.title)
             if let result = await coord.persistAmbient(draft: draft, expectedEpoch: expectedEpoch, settings: settings) {
