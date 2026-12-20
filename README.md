@@ -2,13 +2,13 @@
 
 > **用微信原生转发或贴窗胶囊，把微信聊天记录一键交给 Codex / Claude Code，之后在 Agent 里毫秒级查询这些记录。** 100% 本地原生 macOS 应用，只读，不破解微信，不联网，**无需依赖 Raw Memory 即可独立使用**。
 
-v0.5.4：全链路深度 QA 安全与稳定性加固（**136/136 自动化测试 + Swift 6 Strict Concurrency 零警告**）：修复超宽屏与右侧「聊天信息」抽屉几何识别、断层历史不短路回滚补全与时间线拼接；全面封堵脱敏模式下 `@文件` / CLI `--redact --json` / 附件目录路径的 PII 泄漏并扩展 JWT / Bearer / E.164 国际手机号与损坏配置 fail-closed 保护；加固 `⌘C` 符号链接防护、ZIP 中文文件名与防炸弹流式解压、英文/带引号原生转发与 `.appex` 内存安全。
+v0.5.5：权限体验与系统设置导航全面升级（**144/144 自动化测试 + Swift 6 Strict Concurrency 零警告**）：授予「屏幕录制」后立即消除贴窗条橙色误告警三角（可选「辅助功能」改由 `···` 菜单 / 主面板 / 设置页引导），AppState 与贴窗条实时权限单一事实源同步零冲突；修复 macOS 13–26 系统设置已打开时切换 `录屏` / `辅助功能` 卡死在同一页的问题（先回主安全页再跳目标子页 + 取消 AX 弹窗抢占）；新增一键「重启 App 生效」与「在访达中显示 App」及覆盖升级 `-`/`+` 重加指引。
 
 ---
 
 ## 快速安装（30 秒上手 · macOS 14+ Apple Silicon）
 
-1. **下载安装包**：打开 [**Latest Release (v0.5.4)**](https://github.com/BENZEMA216/wechat-for-agent/releases/latest)，下载 `WeChat-for-Agent-v0.5.4.dmg`。
+1. **下载安装包**：打开 [**Latest Release (v0.5.5)**](https://github.com/BENZEMA216/wechat-for-agent/releases/latest)，下载 `WeChat-for-Agent-v0.5.5.dmg`。
 2. **拖入应用程序**：双击 DMG，把 `WeChat for Agent.app` 拖进 `/Applications`（建议只保留这一份，避免系统共享菜单出现重复项）。
 3. **首次打开（开源免费版未购苹果公证证书）**：在终端执行一行解除下载隔离标记，然后双击打开即可：
    ```bash

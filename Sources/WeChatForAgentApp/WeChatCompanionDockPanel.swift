@@ -43,6 +43,10 @@ final class WeChatCompanionDockViewModel: ObservableObject {
     var onRequestScreenRecordingPermission: (() -> Void)?
     /// Opens macOS Accessibility permission prompt & System Settings.
     var onRequestAccessibilityPermission: (() -> Void)?
+    /// Relaunches the app bundle so newly granted macOS TCC permissions take effect.
+    var onRelaunchApp: (() -> Void)?
+    /// Reveals the running `.app` bundle in Finder for `-` / drag-in re-authorization after upgrades.
+    var onRevealAppInFinder: (() -> Void)?
     var onOpenQuickPicker: (() -> Void)?
     var onOpenMainPopover: (() -> Void)?
     /// Called after the user picks "关闭贴窗条"; the dock has already set `isEnabled = false` and hidden itself.
@@ -119,6 +123,8 @@ final class WeChatCompanionDockController {
     /// Optional live chat-title source (e.g. `collector.currentWeChatWindowTitle`). When nil, the dock
     /// falls back to the CoreGraphics window title (ignoring the generic "微信"/"WeChat").
     var titleProvider: (() -> String?)?
+    /// Fired when live permission polling observes a transition (or when WeChat becomes active) so `AppState` stays in sync.
+    var onPermissionsChanged: (() -> Void)?
 
     private static let offsetXKey = "WeChatCompanionDock.offsetX"
     private static let offsetYKey = "WeChatCompanionDock.offsetY"
@@ -320,8 +326,7 @@ final class WeChatCompanionDockController {
             hideAndStopTracking()
             return
         }
-        viewModel.hasScreenRecordingPermission = CaptureBoundary.hasScreenCapturePermission()
-        viewModel.hasAccessibilityPermission = CaptureBoundary.hasAccessibilityPermission()
+        pollPermissions(forceNotify: true)
         startTrackingIfNeeded()
         if forceReposition { lastWeChatFrame = nil }
         trackTick()
@@ -352,19 +357,29 @@ final class WeChatCompanionDockController {
         teardown.stopTimer()
     }
 
+    private func pollPermissions(forceNotify: Bool) {
+        let screenOK = CaptureBoundary.hasScreenCapturePermission()
+        let axOK = CaptureBoundary.hasAccessibilityPermission()
+        var changed = false
+        if viewModel.hasScreenRecordingPermission != screenOK {
+            viewModel.hasScreenRecordingPermission = screenOK
+            changed = true
+        }
+        if viewModel.hasAccessibilityPermission != axOK {
+            viewModel.hasAccessibilityPermission = axOK
+            changed = true
+        }
+        if changed || forceNotify {
+            onPermissionsChanged?()
+        }
+    }
+
     private func trackTick() {
         guard isStarted, viewModel.isEnabled, weChatIsFrontmost else {
             hideAndStopTracking()
             return
         }
-        let screenOK = CaptureBoundary.hasScreenCapturePermission()
-        if viewModel.hasScreenRecordingPermission != screenOK {
-            viewModel.hasScreenRecordingPermission = screenOK
-        }
-        let axOK = CaptureBoundary.hasAccessibilityPermission()
-        if viewModel.hasAccessibilityPermission != axOK {
-            viewModel.hasAccessibilityPermission = axOK
-        }
+        pollPermissions(forceNotify: false)
         guard let win = CaptureBoundary.findWeChatChatWindow(requireFrontmost: true) else {
             // Minimized / hidden / only non-chat WeChat windows on screen.
             lastWeChatFrame = nil
@@ -488,6 +503,7 @@ private enum DockMenu {
     enum Entry {
         case action(String, String?, () -> Void)
         case checkedAction(String, Bool, () -> Void)
+        case info(String, String?)
         case separator
     }
 
@@ -519,6 +535,13 @@ private enum DockMenu {
                 item.target = handler
                 item.representedObject = handler
                 item.state = isSelected ? .on : .off
+                menu.addItem(item)
+            case let .info(title, symbol):
+                let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+                item.isEnabled = false
+                if let symbol {
+                    item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+                }
                 menu.addItem(item)
             }
         }
@@ -681,9 +704,16 @@ struct WeChatCompanionDockView: View {
 
     // MARK: Empty State
 
+    private var permissionStatus: PermissionStatus {
+        PermissionStatus(
+            hasScreenRecording: model.hasScreenRecordingPermission,
+            hasAccessibility: model.hasAccessibilityPermission
+        )
+    }
+
     private var emptyContent: some View {
         HStack(spacing: 6) {
-            if !model.hasScreenRecordingPermission || !model.hasAccessibilityPermission {
+            if DockPermissionPolicy.shouldShowWarningTriangle(for: permissionStatus) {
                 DockWarningPermissionButton(help: permissionWarningHelp) {
                     handlePermissionWarningClick()
                 }
@@ -695,7 +725,10 @@ struct WeChatCompanionDockView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .help(model.currentChatTitle)
-            } else if model.hasScreenRecordingPermission && model.hasAccessibilityPermission {
+            } else if DockPermissionPolicy.shouldShowIdleChatIcon(
+                for: permissionStatus,
+                hasShortChatTitle: false
+            ) {
                 Image(systemName: "text.bubble")
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(Color.secondary)
@@ -788,18 +821,12 @@ struct WeChatCompanionDockView: View {
                     .action("复制当前会话 @路径", "at", { model.onGrabCurrentChatAsFileRef?() }),
                     .action("打开主面板", "menubar.rectangle", { model.onOpenMainPopover?() }),
                 ]
-                if !model.hasScreenRecordingPermission || !model.hasAccessibilityPermission {
+                let permissionEntries = mapPermissionMenuItems(
+                    DockPermissionPolicy.moreMenuPermissionItems(for: permissionStatus)
+                )
+                if !permissionEntries.isEmpty {
                     items.append(.separator)
-                    if !model.hasScreenRecordingPermission {
-                        items.append(.action("开启「屏幕录制」权限…", "lock.shield", {
-                            model.onRequestScreenRecordingPermission?()
-                        }))
-                    }
-                    if !model.hasAccessibilityPermission {
-                        items.append(.action("开启「辅助功能」权限…", "bell.badge", {
-                            model.onRequestAccessibilityPermission?()
-                        }))
-                    }
+                    items.append(contentsOf: permissionEntries)
                 }
                 items.append(contentsOf: [
                     .separator,
@@ -816,29 +843,37 @@ struct WeChatCompanionDockView: View {
     }
 
     private var permissionWarningHelp: String {
-        if !model.hasScreenRecordingPermission && !model.hasAccessibilityPermission {
-            return "点击开启「屏幕录制」与「辅助功能」权限（自动向上滚屏抓齐 50 条 / 7 天）"
-        }
-        if !model.hasScreenRecordingPermission {
-            return "未开启「屏幕录制」权限，点击立即前往系统设置授权"
-        }
-        return "未开启「辅助功能」权限（无法自动向上滚屏补齐），点击立即前往系统设置授权"
+        DockPermissionPolicy.warningTooltip(for: permissionStatus)
     }
 
     private func handlePermissionWarningClick() {
-        if !model.hasScreenRecordingPermission && !model.hasAccessibilityPermission {
-            DockMenu.popUp([
-                .action("开启「屏幕录制」权限（抓当前屏）", "lock.shield", {
-                    model.onRequestScreenRecordingPermission?()
-                }),
-                .action("开启「辅助功能」权限（自动上滚抓齐 50 条/7 天）", "arrow.up.and.down.text.horizontal", {
-                    model.onRequestAccessibilityPermission?()
-                }),
-            ])
-        } else if !model.hasScreenRecordingPermission {
-            model.onRequestScreenRecordingPermission?()
-        } else {
-            model.onRequestAccessibilityPermission?()
+        let entries = mapPermissionMenuItems(
+            DockPermissionPolicy.warningMenuItems(for: permissionStatus)
+        )
+        DockMenu.popUp(entries)
+    }
+
+    private func mapPermissionMenuItems(_ items: [PermissionMenuItem]) -> [DockMenu.Entry] {
+        items.map { item in
+            switch item {
+            case .separator:
+                return .separator
+            case let .info(title, symbol):
+                return .info(title, symbol)
+            case let .action(title, symbol, action):
+                return .action(title, symbol) {
+                    switch action {
+                    case .openScreenRecordingSettings:
+                        model.onRequestScreenRecordingPermission?()
+                    case .openAccessibilitySettings:
+                        model.onRequestAccessibilityPermission?()
+                    case .relaunchApp:
+                        model.onRelaunchApp?()
+                    case .revealAppInFinder:
+                        model.onRevealAppInFinder?()
+                    }
+                }
+            }
         }
     }
 

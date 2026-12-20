@@ -79,6 +79,7 @@ final class AppState: ObservableObject {
     private let skillInstaller = AgentSkillInstaller()
     private var toastTask: Task<Void, Never>?
     private var overlayTask: Task<Void, Never>?
+    private var settingsNavigationTask: Task<Void, Never>?
     private var chatsRefreshGeneration: UInt64 = 0
     private var watcherAttachmentsDirectory: URL?
     /// Last title auto-filled into `collectedTitleDraft`, so user edits are never overwritten by new batches.
@@ -147,9 +148,29 @@ final class AppState: ObservableObject {
 
     // MARK: - State Refresh
 
+    /// Single source of truth for macOS Screen Recording & Accessibility permissions across
+    /// AppState, MainPopoverView, SettingsWindow, and WeChatCompanionDockPanel.
+    @discardableResult
+    func refreshPermissions(notifyDock: Bool = true) -> PermissionStatus {
+        let screenOK = CaptureBoundary.hasScreenCapturePermission()
+        let axOK = CaptureBoundary.hasAccessibilityPermission()
+        var changed = false
+        if hasScreenRecordingPermission != screenOK {
+            hasScreenRecordingPermission = screenOK
+            changed = true
+        }
+        if hasAccessibilityPermission != axOK {
+            hasAccessibilityPermission = axOK
+            changed = true
+        }
+        if notifyDock && changed {
+            onDockStateChanged?()
+        }
+        return PermissionStatus(hasScreenRecording: screenOK, hasAccessibility: axOK)
+    }
+
     func refreshAllState() {
-        hasScreenRecordingPermission = CaptureBoundary.hasScreenCapturePermission()
-        hasAccessibilityPermission = CaptureBoundary.hasAccessibilityPermission()
+        refreshPermissions(notifyDock: false)
         refreshSkillAndCLIStatus()
         refreshClipboardDetection()
         refreshExportedChatsAsync()
@@ -466,7 +487,7 @@ final class AppState: ObservableObject {
                 ?? Self.meaningfulTitle(CaptureBoundary.findWeChatChatWindow(requireFrontmost: false)?.title)
 
             var backfill: GrabBackfillResult? = nil
-            if CaptureBoundary.hasScreenCapturePermission() {
+            if self.refreshPermissions().hasScreenRecording {
                 backfill = await self.collector.captureCurrentSessionToScope(
                     scope: snapshot.quickCopyScope,
                     storedMessagesProvider: { recognizedTitle in
@@ -622,7 +643,7 @@ final class AppState: ObservableObject {
             switch stopReason {
             case .missingAccessibility:
                 toastTitle = "已复制 \(finalMessages.count) 条（仅当前屏）· 未满 \(scope.shortLabel)"
-                toastSubtitle = "点左侧橙色图标开启「辅助功能」即可自动向上补滚抓齐"
+                toastSubtitle = "点贴窗条右侧「···」或设置页开启「辅助功能」即可自动向上补滚抓齐"
             case .reachedTop where !AmbientWeChatCollector.isScopeSatisfied(scope: scope, messages: mergedAll):
                 toastTitle = "已复制「\(displayTitle)」全部 \(finalMessages.count) 条（已到顶部）"
                 toastSubtitle = defaultSub
@@ -651,9 +672,13 @@ final class AppState: ObservableObject {
     }
 
     private func showNoCurrentChatToast() {
+        let perms = refreshPermissions()
+        let subtitle = perms.hasScreenRecording
+            ? "可在微信里多选消息按 ⌘C，或先点开一个微信聊天窗口后重试"
+            : "可在微信里多选消息按 ⌘C，或点贴窗条左侧橙色图标开启「屏幕录制」权限"
         showOverlayFlash(
             title: "未获取到当前会话记录",
-            subtitle: "可在微信里多选消息按 ⌘C，或点左上角橙色图标开启录屏权限",
+            subtitle: subtitle,
             isError: false,
             durationSeconds: 2.8
         )
@@ -1237,39 +1262,111 @@ final class AppState: ObservableObject {
 
     func openScreenRecordingSettings() {
         let granted = CaptureBoundary.requestScreenCapturePermission()
+        refreshPermissions()
         if granted {
-            hasScreenRecordingPermission = true
-            onDockStateChanged?()
             showOverlayFlash(title: "已获得「屏幕录制」权限", subtitle: "可直接点击「复制当前会话」自动抓屏", isError: false)
             return
         }
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-            NSWorkspace.shared.open(url)
-        }
+        openSystemSettingsPane(.screenCapture)
         showOverlayFlash(
             title: "已打开「屏幕录制」权限设置",
-            subtitle: "开启 WeChat for Agent 开关后返回微信即生效",
+            subtitle: "开启 WeChat for Agent 后请点菜单「重启 App 生效」；覆盖升级若无效请先点「-」删旧再「+」重加",
             isError: false,
-            durationSeconds: 3.0
+            durationSeconds: 4.0
         )
     }
 
     func openAccessibilitySettings() {
-        let granted = CaptureBoundary.requestAccessibilityPermission(prompt: true)
+        // Use `prompt: false` so macOS's modal AX dialog never races with System Settings navigation.
+        let granted = CaptureBoundary.requestAccessibilityPermission(prompt: false)
+        refreshPermissions()
         if granted {
-            hasAccessibilityPermission = true
-            onDockStateChanged?()
             showOverlayFlash(title: "已获得「辅助功能」权限", subtitle: "点击「复制当前会话」不够条数时将自动上滚补抓", isError: false)
             return
         }
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(url)
-        }
+        openSystemSettingsPane(.accessibility)
         showOverlayFlash(
             title: "已打开「辅助功能」权限设置",
-            subtitle: "开启 WeChat for Agent 后，即可自动向上滚屏抓齐 50 条 / 7 天",
+            subtitle: "若系统设置停在录屏页，请点左上角返回 → 辅助功能；覆盖升级请先「-」删旧再「+」重加",
             isError: false,
-            durationSeconds: 3.0
+            durationSeconds: 4.0
+        )
+    }
+
+    /// Reliably switches macOS System Settings between sibling Privacy panes even when System Settings is already open.
+    private func openSystemSettingsPane(_ pane: SystemSettingsPrivacyPane) {
+        settingsNavigationTask?.cancel()
+        settingsNavigationTask = nil
+
+        let isRunning = !NSRunningApplication.runningApplications(
+            withBundleIdentifier: SystemSettingsNavigator.systemSettingsBundleID
+        ).isEmpty
+        let steps = SystemSettingsNavigator.navigationSteps(for: pane, isSystemSettingsRunning: isRunning)
+        guard let first = steps.first else { return }
+
+        if first.delayMilliseconds == 0 {
+            NSWorkspace.shared.open(first.url)
+        }
+        let remaining = first.delayMilliseconds == 0 ? Array(steps.dropFirst()) : steps
+        guard !remaining.isEmpty else { return }
+
+        settingsNavigationTask = Task { @MainActor [weak self] in
+            for step in remaining {
+                if step.delayMilliseconds > 0 {
+                    do {
+                        try await Task.sleep(nanoseconds: step.delayMilliseconds * 1_000_000)
+                    } catch {
+                        return
+                    }
+                }
+                guard !Task.isCancelled else { return }
+                NSWorkspace.shared.open(step.url)
+            }
+            self?.settingsNavigationTask = nil
+        }
+    }
+
+    /// Safely relaunches the running `.app` bundle so newly granted macOS TCC permissions take effect.
+    func relaunchApp() {
+        guard let plan = AppRelaunchPlan.make(bundleURL: Bundle.main.bundleURL),
+              FileManager.default.fileExists(atPath: plan.bundleURL.path) else {
+            showOverlayFlash(
+                title: "当前非 .app 安装包模式",
+                subtitle: "请从 /Applications 打开 WeChat for Agent.app 后重试",
+                isError: true,
+                durationSeconds: 3.0
+            )
+            return
+        }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: plan.executablePath)
+        process.arguments = plan.arguments
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            showOverlayFlash(
+                title: "重启 App 失败",
+                subtitle: error.localizedDescription,
+                isError: true,
+                durationSeconds: 3.0
+            )
+            return
+        }
+        NSApp.terminate(nil)
+    }
+
+    /// Reveals the running `.app` bundle in Finder so the user can remove (`-`) and drag-reauthorize after upgrades.
+    func revealAppInFinder() {
+        let targetURL = Bundle.main.bundleURL
+        NSWorkspace.shared.activateFileViewerSelecting([targetURL])
+        showOverlayFlash(
+            title: "已在访达中定位 \(targetURL.lastPathComponent)",
+            subtitle: "覆盖升级后若权限无效，请先在系统设置点「-」删旧再将此 App 拖入",
+            isError: false,
+            durationSeconds: 4.0
         )
     }
 

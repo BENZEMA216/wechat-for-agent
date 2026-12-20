@@ -52,6 +52,10 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
         )
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        appState.refreshPermissions()
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         openPopover()
         return true
@@ -224,6 +228,9 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
         dockController.titleProvider = { [weak self] in
             self?.appState.collector.currentWeChatWindowTitle
         }
+        dockController.onPermissionsChanged = { [weak self] in
+            self?.appState.refreshPermissions(notifyDock: false)
+        }
 
         let vm = dockController.viewModel
         vm.onCopyBasket = { [weak self] in self?.appState.copyBasketToClipboard() }
@@ -241,6 +248,12 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
         }
         vm.onRequestAccessibilityPermission = { [weak self] in
             self?.appState.openAccessibilitySettings()
+        }
+        vm.onRelaunchApp = { [weak self] in
+            self?.appState.relaunchApp()
+        }
+        vm.onRevealAppInFinder = { [weak self] in
+            self?.appState.revealAppInFinder()
         }
         vm.onOpenQuickPicker = { [weak self] in self?.openQuickPicker() }
         vm.onOpenMainPopover = { [weak self] in self?.openPopover() }
@@ -291,20 +304,21 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
         dockController.start()
     }
 
-    /// Mirrors AppState into the dock view model, assigning only changed values to avoid redundant redraws.
+    /// Mirrors AppState into the dock view model, refreshing live permissions first so AppState and dock never fight over stale booleans.
     private func syncDockViewModel() {
         let vm = dockController.viewModel
         let s = appState
+        let perms = s.refreshPermissions(notifyDock: false)
         if vm.basketMessageCount != s.basketMessageCount { vm.basketMessageCount = s.basketMessageCount }
         if vm.basketAttachmentCount != s.basketAttachmentCount { vm.basketAttachmentCount = s.basketAttachmentCount }
         if vm.basketTitle != s.basketTitle { vm.basketTitle = s.basketTitle }
         if vm.isGrabbing != s.isGrabbingCurrentChat { vm.isGrabbing = s.isGrabbingCurrentChat }
         if vm.grabProgressLabel != s.grabProgressLabel { vm.grabProgressLabel = s.grabProgressLabel }
-        if vm.hasScreenRecordingPermission != s.hasScreenRecordingPermission {
-            vm.hasScreenRecordingPermission = s.hasScreenRecordingPermission
+        if vm.hasScreenRecordingPermission != perms.hasScreenRecording {
+            vm.hasScreenRecordingPermission = perms.hasScreenRecording
         }
-        if vm.hasAccessibilityPermission != s.hasAccessibilityPermission {
-            vm.hasAccessibilityPermission = s.hasAccessibilityPermission
+        if vm.hasAccessibilityPermission != perms.hasAccessibility {
+            vm.hasAccessibilityPermission = perms.hasAccessibility
         }
         let chatCount = s.exportedChats.count
         if vm.unifiedChatCount != chatCount { vm.unifiedChatCount = chatCount }
@@ -510,6 +524,8 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
 
     private func openSettingsWindow() {
         popover.performClose(nil)
+        appState.refreshAllState()
+        appState.refreshShareSlotStatusesAsync()
         if settingsWindow == nil {
             let controller = NSHostingController(rootView: SettingsView(state: appState))
             let win = NSWindow(contentViewController: controller)

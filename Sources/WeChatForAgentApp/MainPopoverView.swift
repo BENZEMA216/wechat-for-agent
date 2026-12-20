@@ -383,20 +383,34 @@ struct MainPopoverView: View {
                 .controlSize(.small)
             }
 
-            if state.settings.ambientEnabled,
-               !state.hasScreenRecordingPermission || !state.hasAccessibilityPermission {
-                HStack(spacing: 6) {
-                    if !state.hasScreenRecordingPermission {
-                        permissionPill("录屏 · 浏览自动收录", symbol: "lock.shield", tint: .orange) {
-                            state.openScreenRecordingSettings()
+            if !state.hasScreenRecordingPermission || !state.hasAccessibilityPermission {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        if !state.hasScreenRecordingPermission {
+                            permissionPill("录屏 · 抓当前屏", symbol: "lock.shield", tint: .orange) {
+                                state.openScreenRecordingSettings()
+                            }
                         }
-                    }
-                    if !state.hasAccessibilityPermission {
-                        permissionPill("辅助功能 · 通知收录", symbol: "bell.badge", tint: .secondary) {
-                            state.openAccessibilitySettings()
+                        if !state.hasAccessibilityPermission {
+                            permissionPill("辅助功能 · 自动上滚", symbol: "arrow.up.and.down.text.horizontal", tint: .secondary) {
+                                state.openAccessibilitySettings()
+                            }
                         }
+                        Spacer(minLength: 0)
                     }
-                    Spacer(minLength: 0)
+                    HStack(spacing: 6) {
+                        permissionPill("重启生效", symbol: "arrow.clockwise", tint: Palette.greenDeep) {
+                            state.relaunchApp()
+                        }
+                        permissionPill("在访达中显示", symbol: "folder", tint: .secondary) {
+                            state.revealAppInFinder()
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    Text("已开启开关仍提示请点「重启生效」；覆盖升级若无效请先点「-」删旧再拖入")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 

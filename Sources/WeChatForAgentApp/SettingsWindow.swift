@@ -565,6 +565,15 @@ struct SettingsView: View {
                 Spacer()
                 Button("打开系统设置") { state.openAccessibilitySettings() }
             }
+            HStack(alignment: .center, spacing: 8) {
+                Text("已开启开关但仍提示？点「重启生效」；覆盖升级若无效，请先在系统设置点「-」删旧再点「+」重加或从访达拖入。")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                Button("在访达中显示") { state.revealAppInFinder() }
+                Button("重启生效") { state.relaunchApp() }
+            }
             HStack {
                 Text("全局快捷键：⌥⇧C 复制当前会话 / 发送篮 · ⌥⇧W 速选会话")
                     .font(.system(size: 11))
