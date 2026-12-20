@@ -832,4 +832,207 @@ final class WeChatFrameRecognizerTests: XCTestCase {
         ))
         XCTAssertEqual(lFrame.bubbles.count, 2, "Blue hyperlink bubbles in both peer and green self bubbles must be preserved: \(lFrame.bubbles)")
     }
+
+    func testRichMediaEdgeCasesEmojiBubblesTextStickersBWScreenshotWeChatInWeChatLinkAndFileCards() throws {
+        // Tests ALL 4 user-requested visual edge cases in one realistic WeChat 4.2.1 Light Mode chat:
+        // 1) Short bubbles with colorful emojis ("好👍", "收到🔥") -> MUST be preserved
+        // 2) Text-bearing stickers (colorful cartoon meme + transparent-bg big bold text sticker) -> MUST NOT leak or become fake sender
+        // 3) Monochrome B&W document/terminal screenshot + same-theme WeChat-in-WeChat shrunk screenshot -> MUST NOT leak
+        // 4) Full web link card (title + desc + thumbnail + bottom divider + source) & file attachment card (PDF + size + red icon) -> MUST be preserved as 1 merged bubble each!
+        let scale: CGFloat = 2
+        let logW: CGFloat = 1200, logH: CGFloat = 1180
+        let sidebarW: CGFloat = 300, headerH: CGFloat = 66, inputH: CGFloat = 160
+        let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: Int(logW * scale), pixelsHigh: Int(logH * scale),
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        )!
+        rep.size = NSSize(width: logW, height: logH)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)!
+        func topRect(_ x: CGFloat, _ yTop: CGFloat, _ w: CGFloat, _ h: CGFloat) -> NSRect {
+            NSRect(x: x, y: logH - yTop - h, width: w, height: h)
+        }
+
+        MockTheme.wechat421Light.sidebarBG.setFill()
+        topRect(0, 0, sidebarW, logH).fill()
+        MockTheme.wechat421Light.canvasBG.setFill()
+        topRect(sidebarW, 0, logW - sidebarW, logH).fill()
+        MockTheme.wechat421Light.headerLine.setFill()
+        topRect(sidebarW, headerH, logW - sidebarW, 1.5).fill()
+        MockTheme.wechat421Light.inputLine.setFill()
+        topRect(sidebarW, logH - inputH, logW - sidebarW, 1.5).fill()
+        ("综合边缘测试群 (6)" as NSString).draw(in: topRect(sidebarW + 16, 22, 260, 26), withAttributes: [
+            .font: NSFont.systemFont(ofSize: 16, weight: .semibold),
+            .foregroundColor: MockTheme.wechat421Light.headerText,
+        ])
+
+        let paneX = sidebarW, paneW = logW - sidebarW
+        var y = headerH + 18
+        let bodyFont = NSFont.systemFont(ofSize: 14.5)
+
+        // (1) Short bubbles with colorful emojis (self green + peer gray)
+        do {
+            let txt = "收到👍"
+            let attrs: [NSAttributedString.Key: Any] = [.font: bodyFont, .foregroundColor: MockTheme.wechat421Light.selfText]
+            let sz = (txt as NSString).size(withAttributes: attrs)
+            let bW = sz.width + 26, bH = sz.height + 18
+            let bx = paneX + paneW - 66 - bW
+            MockTheme.wechat421Light.selfBubbleBG.setFill()
+            NSBezierPath(roundedRect: topRect(bx, y, bW, bH), xRadius: 6, yRadius: 6).fill()
+            (txt as NSString).draw(in: topRect(bx + 13, y + 9, sz.width + 6, sz.height + 2), withAttributes: attrs)
+            y += bH + 14
+        }
+        do {
+            let txt = "太棒了🔥"
+            let attrs: [NSAttributedString.Key: Any] = [.font: bodyFont, .foregroundColor: MockTheme.wechat421Light.peerText]
+            let sz = (txt as NSString).size(withAttributes: attrs)
+            let bW = sz.width + 26, bH = sz.height + 18
+            let bx = paneX + 66
+            MockTheme.wechat421Light.peerBubbleBG.setFill()
+            NSBezierPath(roundedRect: topRect(bx, y, bW, bH), xRadius: 6, yRadius: 6).fill()
+            (txt as NSString).draw(in: topRect(bx + 13, y + 9, sz.width + 6, sz.height + 2), withAttributes: attrs)
+            y += bH + 16
+        }
+
+        // (2a) Colorful cartoon meme sticker with baked-in text ("马上改！") -> MUST be filtered out!
+        do {
+            let sx = paneX + 66, sW: CGFloat = 128, sH: CGFloat = 120
+            NSColor(srgbRed: 255 / 255.0, green: 243 / 255.0, blue: 196 / 255.0, alpha: 1).setFill()
+            NSBezierPath(roundedRect: topRect(sx, y, sW, sH), xRadius: 12, yRadius: 12).fill()
+            NSColor(srgbRed: 235 / 255.0, green: 120 / 255.0, blue: 60 / 255.0, alpha: 1).setFill()
+            NSBezierPath(ovalIn: topRect(sx + 28, y + 10, 72, 62)).fill()
+            ("马上改！" as NSString).draw(
+                in: topRect(sx + 22, y + 78, 90, 28),
+                withAttributes: [.font: NSFont.boldSystemFont(ofSize: 20), .foregroundColor: NSColor.black]
+            )
+            y += sH + 16
+        }
+
+        // (2b) Transparent-background big bold meme sticker text ("冲鸭") directly on #FAFAFA canvas right above a peer bubble
+        // -> MUST NOT become the next peer bubble's senderLabel!
+        do {
+            ("冲鸭" as NSString).draw(
+                in: topRect(paneX + 74, y, 100, 38),
+                withAttributes: [.font: NSFont.boldSystemFont(ofSize: 28), .foregroundColor: NSColor(srgbRed: 30/255, green: 30/255, blue: 30/255, alpha: 1)]
+            )
+            y += 46
+        }
+
+        // (3a) Full Web Link Card (#FFFFFF card with bold title, 2-line gray desc, colorful 46x46 thumbnail, bottom hairline & source)
+        do {
+            let cx = paneX + 66, cW: CGFloat = 270, cH: CGFloat = 112
+            NSColor.white.setFill()
+            NSBezierPath(roundedRect: topRect(cx, y, cW, cH), xRadius: 6, yRadius: 6).fill()
+            ("深度解析多智能体架构实践" as NSString).draw(
+                in: topRect(cx + 14, y + 12, 240, 22),
+                withAttributes: [.font: NSFont.systemFont(ofSize: 14, weight: .medium), .foregroundColor: NSColor.black]
+            )
+            ("总结生产环境落地的关键经验与踩坑" as NSString).draw(
+                in: topRect(cx + 14, y + 40, 186, 20),
+                withAttributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.darkGray]
+            )
+            NSColor(srgbRed: 0.16, green: 0.56, blue: 0.88, alpha: 1).setFill()
+            NSBezierPath(roundedRect: topRect(cx + cW - 60, y + 36, 46, 46), xRadius: 4, yRadius: 4).fill()
+            NSColor(srgbRed: 238/255, green: 238/255, blue: 238/255, alpha: 1).setFill()
+            topRect(cx + 12, y + 86, cW - 24, 1).fill()
+            ("工程技术博客" as NSString).draw(
+                in: topRect(cx + 14, y + 91, 140, 16),
+                withAttributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.gray]
+            )
+            y += cH + 16
+        }
+
+        // (3b) File Attachment Card (#FFFFFF card with filename, file size, and red PDF icon on right)
+        do {
+            let cx = paneX + 66, cW: CGFloat = 266, cH: CGFloat = 86
+            NSColor.white.setFill()
+            NSBezierPath(roundedRect: topRect(cx, y, cW, cH), xRadius: 6, yRadius: 6).fill()
+            ("Q4产品架构评审方案.pdf" as NSString).draw(
+                in: topRect(cx + 14, y + 14, 186, 22),
+                withAttributes: [.font: NSFont.systemFont(ofSize: 14), .foregroundColor: NSColor.black]
+            )
+            ("2.4 MB" as NSString).draw(
+                in: topRect(cx + 14, y + 44, 100, 18),
+                withAttributes: [.font: NSFont.systemFont(ofSize: 11.5), .foregroundColor: NSColor.gray]
+            )
+            NSColor(srgbRed: 0.86, green: 0.22, blue: 0.20, alpha: 1).setFill()
+            NSBezierPath(roundedRect: topRect(cx + cW - 56, y + 18, 42, 48), xRadius: 4, yRadius: 4).fill()
+            y += cH + 16
+        }
+
+        // (4a) Monochrome B&W document/terminal screenshot (white page + dark gray topbar & sidebar -> MUST be filtered!)
+        do {
+            let mx = paneX + 66, mW: CGFloat = 270, mH: CGFloat = 156
+            NSColor.white.setFill()
+            NSBezierPath(roundedRect: topRect(mx, y, mW, mH), xRadius: 6, yRadius: 6).fill()
+            // Dark gray topbar + dark gray left sidebar (monochrome low chroma!)
+            NSColor(srgbRed: 34/255, green: 34/255, blue: 36/255, alpha: 1).setFill()
+            topRect(mx, y, mW, 34).fill()
+            NSColor(srgbRed: 48/255, green: 48/255, blue: 50/255, alpha: 1).setFill()
+            topRect(mx, y + 34, 72, mH - 34).fill()
+            ("黑白截图里的文档正文" as NSString).draw(
+                in: topRect(mx + 84, y + 58, 170, 18),
+                withAttributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.black]
+            )
+            ("黑白截图第二行噪点" as NSString).draw(
+                in: topRect(mx + 84, y + 90, 170, 18),
+                withAttributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.black]
+            )
+            y += mH + 16
+        }
+
+        // (4b) Same-theme WeChat-in-WeChat screenshot (inner #FAFAFA canvas + tiny shrunk 7pt mini bubbles -> MUST be filtered!)
+        do {
+            let wx = paneX + paneW - 66 - 250, wW: CGFloat = 250, wH: CGFloat = 115
+            // Subtle light border around inner WeChat screenshot
+            MockTheme.wechat421Light.canvasBG.setFill()
+            topRect(wx, y, wW, wH).fill()
+            NSColor(srgbRed: 222/255, green: 222/255, blue: 224/255, alpha: 1).setStroke()
+            NSBezierPath(roundedRect: topRect(wx, y, wW, wH), xRadius: 4, yRadius: 4).stroke()
+            // Shrunk mini peer bubble (7pt font) & mini green bubble (7pt font) inside the screenshot
+            MockTheme.wechat421Light.peerBubbleBG.setFill()
+            NSBezierPath(roundedRect: topRect(wx + 18, y + 16, 130, 22), xRadius: 3, yRadius: 3).fill()
+            ("套娃截图里的对方文字" as NSString).draw(
+                in: topRect(wx + 24, y + 20, 120, 14),
+                withAttributes: [.font: NSFont.systemFont(ofSize: 7.5), .foregroundColor: NSColor.black]
+            )
+            MockTheme.wechat421Light.selfBubbleBG.setFill()
+            NSBezierPath(roundedRect: topRect(wx + wW - 140, y + 52, 122, 22), xRadius: 3, yRadius: 3).fill()
+            ("套娃截图里的绿色文字" as NSString).draw(
+                in: topRect(wx + wW - 134, y + 56, 112, 14),
+                withAttributes: [.font: NSFont.systemFont(ofSize: 7.5), .foregroundColor: NSColor.black]
+            )
+            y += wH + 16
+        }
+
+        NSGraphicsContext.restoreGraphicsState()
+
+        let cg = rep.cgImage!
+        let rec = WeChatFrameRecognizer()
+        let geo = rec.inspectGeometryAndHash(cgImage: cg, windowFrameWidth: logW, windowFrameHeight: logH, windowTitle: "微信")
+        let frame = try XCTUnwrap(rec.recognizeFrame(
+            cgImage: cg, paneLeft: geo.paneLeft, headerBottom: geo.headerBottom,
+            inputFloor: geo.inputFloor, frameHash: geo.frameHash,
+            windowFrameSize: CGSize(width: logW, height: logH)
+        ))
+
+        let joined = frame.bubbles.map(\.text).joined(separator: "\n")
+        // Verify real bubbles + emoji bubbles + web link card + file card are ALL preserved!
+        XCTAssertTrue(joined.contains("收到"), "Short green emoji bubble must be preserved: \(joined)")
+        XCTAssertTrue(joined.contains("太棒了"), "Short peer emoji bubble must be preserved: \(joined)")
+        XCTAssertTrue(joined.contains("深度解析多智能体架构实践"), "Web link card title must be preserved: \(joined)")
+        XCTAssertTrue(joined.contains("工程技术博客"), "Web link card source footer must be preserved: \(joined)")
+        XCTAssertTrue(joined.contains("Q4产品架构评审方案.pdf"), "File attachment card filename must be preserved: \(joined)")
+        XCTAssertTrue(joined.contains("2.4 MB"), "File attachment card size must be preserved: \(joined)")
+        // Verify meme stickers + monochrome B&W screenshot + WeChat-in-WeChat shrunk screenshot did NOT leak!
+        XCTAssertFalse(joined.contains("马上改"), "Cartoon text sticker must not leak: \(joined)")
+        XCTAssertFalse(joined.contains("冲鸭"), "Transparent bold meme sticker must not leak: \(joined)")
+        XCTAssertFalse(frame.bubbles.contains { $0.senderLabel == "冲鸭" }, "Transparent bold meme sticker must NEVER become a fake senderLabel")
+        XCTAssertFalse(joined.contains("黑白截图"), "Monochrome B&W screenshot with dark sidebar/topbar must not leak: \(joined)")
+        XCTAssertFalse(joined.contains("套娃截图"), "Same-theme WeChat-in-WeChat shrunk mini-bubbles must not leak: \(joined)")
+        // Expected exactly 4 clean bubbles: 2 emoji bubbles + 1 merged link card + 1 merged file card!
+        XCTAssertEqual(frame.bubbles.count, 4, "Expected 4 merged bubbles (2 emoji + 1 link card + 1 file card), got: \(frame.bubbles.map { "[\($0.side)|\($0.senderLabel ?? "-")] \($0.text)" })")
+        XCTAssertGreaterThan(frame.skippedMediaCount, 0, "Should record skipped image/sticker regions for subtle UI guidance")
+    }
 }

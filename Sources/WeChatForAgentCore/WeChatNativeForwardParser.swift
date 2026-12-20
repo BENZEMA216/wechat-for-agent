@@ -111,7 +111,7 @@ public final class WeChatNativeForwardParser: @unchecked Sendable {
         pattern: #"(?m)^[·•・][ \t]*([^\n]+?)[ \t]*\n[ \t]*(\d{4})年(\d{1,2})月(\d{1,2})日[ \t]+(\d{1,2}):(\d{2})(?::(\d{2}))?[ \t]*(?:\n|$)"#
     )
     private static let groupStemRE = try! NSRegularExpression(
-        pattern: #"^(?:群聊)?[「\"“'](.+?)[」\"”'](?:的)?聊天记录$"#
+        pattern: #"^(?:群聊)?(?:「([^「」]+)」|\"([^\"]+)\"|“([^“”]+)”|'([^']+)')(?:的)?聊天记录$"#
     )
     private static let dmStemRE = try! NSRegularExpression(
         pattern: #"^(.+?)(?:和|与)(.+?)的聊天记录$"#
@@ -321,7 +321,8 @@ public final class WeChatNativeForwardParser: @unchecked Sendable {
             let name = msg.sender.trimmingCharacters(in: .whitespacesAndNewlines)
             if !name.isEmpty, !distinctSenders.contains(name) { distinctSenders.append(name) }
         }
-        let isGroup = distinctSenders.count > 2 || fallbackGroup
+        let stemIndicatesGroup = stemTitles.contains { Self.isGroupArchiveStem($0) }
+        let isGroup = distinctSenders.count > 2 || fallbackGroup || stemIndicatesGroup
         let title = Self.inferTitle(
             titleHint: titleHint,
             stems: stemTitles,
@@ -464,12 +465,11 @@ public final class WeChatNativeForwardParser: @unchecked Sendable {
         return ParsedNativeForward.genericTitle
     }
 
-    static func cleanArchiveStem(_ rawStem: String, selfSet: Set<String>) -> String? {
+    private static func normalizeArchiveStem(_ rawStem: String) -> String {
         var stem = TextSanitizer.sanitize(rawStem, as: .title)
         // Strip ShareInbox staging prefix ("001-", "002-", ...) if present.
         if stem.count > 4 {
-            let prefix4 = stem.prefix(4)
-            let chars = Array(prefix4)
+            let chars = Array(stem.prefix(4))
             if chars[0].isASCII && chars[0].isNumber &&
                chars[1].isASCII && chars[1].isNumber &&
                chars[2].isASCII && chars[2].isNumber &&
@@ -477,12 +477,45 @@ public final class WeChatNativeForwardParser: @unchecked Sendable {
                 stem = String(stem.dropFirst(4)).trimmingCharacters(in: .whitespaces)
             }
         }
+        // Strip macOS Finder duplicate suffixes like " (1)" / " 2" at the end of exported archive names.
+        if let range = stem.range(of: #"(?:\s*[（(]\d+[）)]|\s+\d+)$"#, options: .regularExpression),
+           stem.distance(from: stem.startIndex, to: range.lowerBound) >= 4,
+           String(stem[..<range.lowerBound]).hasSuffix("聊天记录")
+        {
+            stem = String(stem[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
+        }
+        return stem
+    }
+
+    private static func matchedGroupName(in normalizedStem: String) -> String? {
+        let ns = normalizedStem as NSString
+        let full = NSRange(location: 0, length: ns.length)
+        guard let m = groupStemRE.firstMatch(in: normalizedStem, range: full) else { return nil }
+        for idx in 1...4 {
+            let r = m.range(at: idx)
+            if r.location != NSNotFound {
+                let candidate = ns.substring(with: r).trimmingCharacters(in: .whitespaces)
+                if !candidate.isEmpty { return candidate }
+            }
+        }
+        return nil
+    }
+
+    static func isGroupArchiveStem(_ rawStem: String) -> Bool {
+        let stem = normalizeArchiveStem(rawStem)
+        guard !stem.isEmpty else { return false }
+        if stem == "群聊的聊天记录" { return true }
+        return matchedGroupName(in: stem) != nil
+    }
+
+    static func cleanArchiveStem(_ rawStem: String, selfSet: Set<String>) -> String? {
+        let stem = normalizeArchiveStem(rawStem)
         guard !stem.isEmpty else { return nil }
+        if let groupName = matchedGroupName(in: stem) {
+            return groupName
+        }
         let ns = stem as NSString
         let full = NSRange(location: 0, length: ns.length)
-        if let m = groupStemRE.firstMatch(in: stem, range: full) {
-            return ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespaces)
-        }
         if let m = dmStemRE.firstMatch(in: stem, range: full) {
             let a = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespaces)
             let b = ns.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespaces)

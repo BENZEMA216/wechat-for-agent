@@ -475,6 +475,95 @@ final class CaptureBasketTests: XCTestCase {
         XCTAssertEqual(watcher.basketMessageCount, 1)
     }
 
+    @MainActor
+    func testWatcherCapturesGIFStickerJPEGPhotoWebLinkCardURLAndPDFFileAttachment() throws {
+        let fm = FileManager.default
+        let attachDir = fm.temporaryDirectory.appendingPathComponent("wfa-rich-edge-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: attachDir) }
+
+        let pbName = NSPasteboard.Name("wfa.rich.edge.\(UUID().uuidString)")
+        let pb = NSPasteboard(name: pbName)
+        defer { pb.releaseGlobally() }
+
+        let watcher = WeChatClipboardWatcher(pasteboard: pb)
+        watcher.start(attachmentsDirectory: attachDir, selfNamesProvider: { [] })
+        defer { watcher.stop() }
+
+        // 1. Animated / text-bearing GIF sticker copied in WeChat (`com.compuserve.gif`)
+        let gifBytes = Data([
+            0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00,
+            0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+            0x01, 0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3B,
+        ])
+        pb.clearContents()
+        pb.setData(gifBytes, forType: NSPasteboard.PasteboardType("com.compuserve.gif"))
+        XCTAssertTrue(watcher.pollPasteboardIfChanged(inferredWindowTitle: "产品群", now: referenceDate))
+        XCTAssertEqual(watcher.basketAttachmentCount, 1)
+        let gifAtt = try XCTUnwrap(watcher.basket.allAttachments.last)
+        XCTAssertTrue(gifAtt.isImage)
+        XCTAssertEqual(gifAtt.fileURL.pathExtension, "gif")
+
+        // 2. JPEG screenshot/photo copied via `public.jpeg`
+        let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 2, pixelsHigh: 2, bitsPerSample: 8,
+            samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        )!
+        let jpegBytes = try XCTUnwrap(rep.representation(using: .jpeg, properties: [:]))
+        pb.clearContents()
+        pb.setData(jpegBytes, forType: NSPasteboard.PasteboardType("public.jpeg"))
+        XCTAssertTrue(watcher.pollPasteboardIfChanged(inferredWindowTitle: "产品群", now: referenceDate.addingTimeInterval(5)))
+        XCTAssertEqual(watcher.basketAttachmentCount, 2)
+        XCTAssertEqual(watcher.basket.allAttachments.last?.fileURL.pathExtension, "jpg")
+
+        // 3. Web link card copy where `.string` only carries the card title while `.html` has `<head><link>` boilerplate AND `<a href="https://...">`
+        pb.clearContents()
+        let linkItem = NSPasteboardItem()
+        linkItem.setString("深入理解 Agent 上下文工程", forType: .string)
+        linkItem.setString(#"<html><head><link rel="stylesheet" href="https://cdn.example.invalid/app.css"></head><body><div data-href="https://bad.example.invalid"><a href="https://example.org/posts/context-engineering">深入理解 Agent 上下文工程</a></div></body></html>"#, forType: .html)
+        pb.writeObjects([linkItem])
+        XCTAssertTrue(watcher.pollPasteboardIfChanged(inferredWindowTitle: "产品群", now: referenceDate.addingTimeInterval(10)))
+        let linkMsg = try XCTUnwrap(watcher.basket.allMessages.last)
+        XCTAssertTrue(linkMsg.text.contains("深入理解 Agent 上下文工程"))
+        XCTAssertTrue(linkMsg.text.contains("https://example.org/posts/context-engineering"))
+        XCTAssertEqual(linkMsg.sharedURL, "https://example.org/posts/context-engineering")
+
+        // 4. Web link card copy where `.URL` (`public.url`) carries the link alongside plain title `.string`
+        pb.clearContents()
+        let urlItem = NSPasteboardItem()
+        urlItem.setString("API 变更说明文档", forType: .string)
+        urlItem.setString("https://docs.example.com/api-v3", forType: .URL)
+        pb.writeObjects([urlItem])
+        XCTAssertTrue(watcher.pollPasteboardIfChanged(inferredWindowTitle: "产品群", now: referenceDate.addingTimeInterval(15)))
+        let urlMsg = try XCTUnwrap(watcher.basket.allMessages.last)
+        XCTAssertTrue(urlMsg.text.contains("https://docs.example.com/api-v3"))
+        XCTAssertEqual(urlMsg.sharedURL, "https://docs.example.com/api-v3")
+
+        // 5. PDF file attachment copied via `.fileURL`
+        let pdfURL = attachDir.deletingLastPathComponent().appendingPathComponent("Q4方案_\(UUID().uuidString).pdf")
+        try Data("%PDF-1.4\n%test\n".utf8).write(to: pdfURL)
+        defer { try? fm.removeItem(at: pdfURL) }
+        pb.clearContents()
+        let pdfItem = NSPasteboardItem()
+        pdfItem.setString(pdfURL.absoluteString, forType: .fileURL)
+        pdfItem.setString(pdfURL.lastPathComponent, forType: .string)
+        pb.writeObjects([pdfItem])
+        XCTAssertTrue(watcher.pollPasteboardIfChanged(inferredWindowTitle: "产品群", now: referenceDate.addingTimeInterval(20)))
+        XCTAssertEqual(watcher.basketAttachmentCount, 3)
+        let pdfAtt = try XCTUnwrap(watcher.basket.allAttachments.last)
+        XCTAssertFalse(pdfAtt.isImage)
+        XCTAssertEqual(pdfAtt.fileURL.pathExtension, "pdf")
+
+        // Verify final rendered clipboard bundle has all URLs + all 3 attachments (`@path`)
+        let rendered = try XCTUnwrap(watcher.exportBasketSnapshot(redaction: .disabled))
+        XCTAssertEqual(rendered.attachmentCount, 3)
+        XCTAssertTrue(rendered.text.contains("https://example.org/posts/context-engineering"))
+        XCTAssertTrue(rendered.text.contains("https://docs.example.com/api-v3"))
+        XCTAssertTrue(rendered.text.contains(".gif"))
+        XCTAssertTrue(rendered.text.contains(".jpg"))
+        XCTAssertTrue(rendered.text.contains(".pdf"))
+    }
+
     private static func make1x1PNGData(red: UInt8 = 255, green: UInt8 = 0, blue: UInt8 = 0) -> Data {
         let rep = NSBitmapImageRep(
             bitmapDataPlanes: nil,

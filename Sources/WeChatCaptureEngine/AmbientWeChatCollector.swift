@@ -32,6 +32,7 @@ public struct GrabBackfillResult: Sendable {
     public let stopReason: GrabBackfillStopReason
     public let scrolledSteps: Int
     public let usedFallbackTitle: Bool
+    public let skippedMediaCount: Int
 
     public init(
         title: String,
@@ -39,7 +40,8 @@ public struct GrabBackfillResult: Sendable {
         messages: [ChatMessage],
         stopReason: GrabBackfillStopReason,
         scrolledSteps: Int,
-        usedFallbackTitle: Bool = false
+        usedFallbackTitle: Bool = false,
+        skippedMediaCount: Int = 0
     ) {
         self.title = title
         self.isGroup = isGroup
@@ -47,6 +49,7 @@ public struct GrabBackfillResult: Sendable {
         self.stopReason = stopReason
         self.scrolledSteps = scrolledSteps
         self.usedFallbackTitle = usedFallbackTitle
+        self.skippedMediaCount = skippedMediaCount
     }
 }
 
@@ -473,6 +476,7 @@ public final class AmbientWeChatCollector: ObservableObject {
 
         var stopReason: GrabBackfillStopReason = .targetSatisfied
         var scrolledSteps = 0
+        var totalSkippedMedia = first.frame.skippedMediaCount
 
         if !Self.isScopeSatisfied(scope: scope, messages: combined) {
             if autoScroller.isCancelled {
@@ -567,6 +571,7 @@ public final class AmbientWeChatCollector: ObservableObject {
                     unchangedStreak = 0
                     lastHash = next.geo.frameHash
                     lastFrameHashes[windowID] = lastHash
+                    totalSkippedMedia = max(totalSkippedMedia, next.frame.skippedMediaCount)
 
                     let stepTime = Date()
                     let canonical = next.frame.bubbles.map { bubble -> CapturedBubble in
@@ -616,7 +621,8 @@ public final class AmbientWeChatCollector: ObservableObject {
             messages: currentDraft.messages,
             stopReason: stopReason,
             scrolledSteps: scrolledSteps,
-            usedFallbackTitle: usedFallbackTitle
+            usedFallbackTitle: usedFallbackTitle,
+            skippedMediaCount: totalSkippedMedia
         )
     }
 

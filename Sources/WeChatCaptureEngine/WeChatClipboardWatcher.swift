@@ -291,9 +291,9 @@ public final class WeChatClipboardWatcher: ObservableObject {
             }
         }
 
-        // 2. If no file URLs were present, check clipboard PNG / TIFF image data.
-        if capturedFileURLs.isEmpty, let pngData = extractImagePNGData(from: pasteboard) {
-            if let attachment = saveClipboardImagePNG(pngData, now: now),
+        // 2. If no file URLs were present, check clipboard image/sticker data (GIF, PNG, JPEG, WebP, HEIC, TIFF).
+        if capturedFileURLs.isEmpty, let imgPayload = extractClipboardImage(from: pasteboard) {
+            if let attachment = saveClipboardImage(imgPayload.data, fileExtension: imgPayload.ext, now: now),
                basket.ingestAttachment(attachment, fallbackChatTitle: fallbackTitle, now: now) != nil
             {
                 capturedAnyAttachment = true
@@ -344,15 +344,88 @@ public final class WeChatClipboardWatcher: ObservableObject {
         return urls
     }
 
-    private func extractImagePNGData(from pb: NSPasteboard) -> Data? {
-        if let png = pb.data(forType: .png), !png.isEmpty {
-            return png
+    private func extractClipboardImage(from pb: NSPasteboard) -> (data: Data, ext: String)? {
+        // Check animated sticker formats (GIF, WebP) BEFORE static PNG so animated stickers aren't flattened,
+        // and verify magic bytes so mislabeled/corrupt pasteboard payloads are never written under a wrong extension.
+        let candidates: [(NSPasteboard.PasteboardType, String)] = [
+            (NSPasteboard.PasteboardType("com.compuserve.gif"), "gif"),
+            (NSPasteboard.PasteboardType("org.webmproject.webp"), "webp"),
+            (.png, "png"),
+            (NSPasteboard.PasteboardType("public.jpeg"), "jpg"),
+            (NSPasteboard.PasteboardType("public.heic"), "heic"),
+        ]
+        for (type, fallbackExt) in candidates {
+            if let data = pb.data(forType: type), !data.isEmpty {
+                if let sniffed = sniffImageExtension(from: data) {
+                    return (data, sniffed)
+                }
+                if NSBitmapImageRep(data: data) != nil {
+                    return (data, fallbackExt)
+                }
+            }
         }
         if let tiff = pb.data(forType: .tiff), !tiff.isEmpty,
            let rep = NSBitmapImageRep(data: tiff),
            let png = rep.representation(using: .png, properties: [:])
         {
-            return png
+            return (png, "png")
+        }
+        return nil
+    }
+
+    private static func validatedHTTPURLString(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0) }),
+              let comps = URLComponents(string: trimmed),
+              let scheme = comps.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = comps.host, !host.isEmpty
+        else { return nil }
+        return comps.url?.absoluteString
+    }
+
+    /// Extracts an external `http://` or `https://` URL carried alongside a copied WeChat web-link card
+    /// via `public.url` or an `<a href="...">` inside `.html` (strips `<head>`/`<script>`/`<style>`/comments first
+    /// and never reads `file://` URLs from HTML).
+    private func extractCompanionWebURL(from pb: NSPasteboard) -> String? {
+        if let rawURL = pb.string(forType: .URL),
+           let valid = Self.validatedHTTPURLString(rawURL)
+        {
+            return valid
+        }
+        let htmlStr: String?
+        if let htmlData = pb.data(forType: .html), !htmlData.isEmpty {
+            htmlStr = ClipboardAndFileParser.decodeBytes(htmlData)
+        } else {
+            htmlStr = pb.string(forType: .html)
+        }
+        if var html = htmlStr, !html.isEmpty {
+            html = html.replacingOccurrences(of: #"<!--[\s\S]*?-->"#, with: " ", options: .regularExpression)
+            html = html.replacingOccurrences(
+                of: #"(?is)<(head|script|style|noscript|svg|template|iframe|object)\b[^>]*>[\s\S]*?</\1>"#,
+                with: " ",
+                options: .regularExpression
+            )
+            if let regex = try? NSRegularExpression(
+                pattern: #"(?is)<a\b[^>]*\shref\s*=\s*(?:"(https?://[^"\s<>]+)"|'(https?://[^'\s<>]+)')"#
+            ) {
+                let ns = html as NSString
+                if let m = regex.firstMatch(in: html, range: NSRange(location: 0, length: ns.length)) {
+                    let captured: String
+                    if m.range(at: 1).location != NSNotFound {
+                        captured = ns.substring(with: m.range(at: 1))
+                    } else if m.range(at: 2).location != NSNotFound {
+                        captured = ns.substring(with: m.range(at: 2))
+                    } else {
+                        captured = ""
+                    }
+                    let decoded = TextSanitizer.decodeEntities(captured)
+                    if let valid = Self.validatedHTTPURLString(decoded) {
+                        return valid
+                    }
+                }
+            }
         }
         return nil
     }
@@ -361,6 +434,14 @@ public final class WeChatClipboardWatcher: ObservableObject {
         if let plain = pb.string(forType: .string) {
             let trimmed = plain.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
+                // If WeChat copied a web-link card whose `.string` only has the title, preserve the companion
+                // `https?://` URL from `.URL` or `.html` so the Agent receives both title and URL.
+                if TextSanitizer.extractFirstURL(from: trimmed) == nil,
+                   let webURL = extractCompanionWebURL(from: pb),
+                   !trimmed.contains(webURL)
+                {
+                    return "\(trimmed)\n\(webURL)"
+                }
                 return plain
             }
         }
@@ -386,11 +467,23 @@ public final class WeChatClipboardWatcher: ObservableObject {
             let htmlStr = ClipboardAndFileParser.decodeBytes(htmlData)
             let extracted = CaptureBasket.extractPlainText(fromHTML: htmlStr)
             if !extracted.isEmpty {
+                if TextSanitizer.extractFirstURL(from: extracted) == nil,
+                   let webURL = extractCompanionWebURL(from: pb),
+                   !extracted.contains(webURL)
+                {
+                    return "\(extracted)\n\(webURL)"
+                }
                 return extracted
             }
         } else if let htmlStr = pb.string(forType: .html), !htmlStr.isEmpty {
             let extracted = CaptureBasket.extractPlainText(fromHTML: htmlStr)
             if !extracted.isEmpty {
+                if TextSanitizer.extractFirstURL(from: extracted) == nil,
+                   let webURL = extractCompanionWebURL(from: pb),
+                   !extracted.contains(webURL)
+                {
+                    return "\(extracted)\n\(webURL)"
+                }
                 return extracted
             }
         }
@@ -420,14 +513,17 @@ public final class WeChatClipboardWatcher: ObservableObject {
 
     // MARK: - Private Attachment Persistence (0o600)
 
-    private func saveClipboardImagePNG(_ pngData: Data, now: Date) -> BasketAttachment? {
-        guard !pngData.isEmpty, Int64(pngData.count) <= Self.maxCopyableAttachmentBytes else {
+    private func saveClipboardImage(_ imageData: Data, fileExtension: String, now: Date) -> BasketAttachment? {
+        guard !imageData.isEmpty, Int64(imageData.count) <= Self.maxCopyableAttachmentBytes else {
             return nil
         }
         guard let dir = attachmentsDirectory else { return nil }
 
-        let shortHash = sha256Prefix(pngData, length: 12)
-        if let cachedURL = savedAttachmentPathByHash[shortHash], fm.fileExists(atPath: cachedURL.path) {
+        let safeExt = fileExtension.lowercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
+        let ext = safeExt.isEmpty ? "png" : safeExt
+        let shortHash = sha256Prefix(imageData, length: 12)
+        let cacheKey = "\(shortHash).\(ext)"
+        if let cachedURL = savedAttachmentPathByHash[cacheKey], fm.fileExists(atPath: cachedURL.path) {
             return BasketAttachment(
                 id: "img_\(shortHash)",
                 fileURL: cachedURL,
@@ -438,11 +534,11 @@ public final class WeChatClipboardWatcher: ObservableObject {
         }
 
         let timestamp = Self.fileTimestampFormatter.string(from: now)
-        let fileName = "clip_\(timestamp)_\(shortHash).png"
-        guard let destURL = writePrivateAttachment(data: pngData, fileName: fileName, in: dir) else {
+        let fileName = "clip_\(timestamp)_\(shortHash).\(ext)"
+        guard let destURL = writePrivateAttachment(data: imageData, fileName: fileName, in: dir) else {
             return nil
         }
-        savedAttachmentPathByHash[shortHash] = destURL
+        savedAttachmentPathByHash[cacheKey] = destURL
         return BasketAttachment(
             id: "img_\(shortHash)",
             fileURL: destURL,
@@ -479,7 +575,12 @@ public final class WeChatClipboardWatcher: ObservableObject {
             let shortHash = sha256Prefix(data, length: 12)
             let attachmentID = (isImage ? "img_" : "file_") + shortHash
 
-            if let cachedURL = savedAttachmentPathByHash[shortHash], fm.fileExists(atPath: cachedURL.path) {
+            let timestamp = Self.fileTimestampFormatter.string(from: now)
+            let cleanedExt = String(ext.filter { $0.isASCII && ($0.isLetter || $0.isNumber) })
+            let safeExt = cleanedExt.isEmpty ? "bin" : cleanedExt
+            let cacheKey = "\(shortHash).\(safeExt)"
+
+            if let cachedURL = savedAttachmentPathByHash[cacheKey], fm.fileExists(atPath: cachedURL.path) {
                 return BasketAttachment(
                     id: attachmentID,
                     fileURL: cachedURL,
@@ -489,9 +590,6 @@ public final class WeChatClipboardWatcher: ObservableObject {
                 )
             }
 
-            let timestamp = Self.fileTimestampFormatter.string(from: now)
-            let cleanedExt = String(ext.filter { $0.isASCII && ($0.isLetter || $0.isNumber) })
-            let safeExt = cleanedExt.isEmpty ? "bin" : cleanedExt
             let fileName: String
             if isImage || originalName.isEmpty || ext == "pic" {
                 fileName = "clip_\(timestamp)_\(shortHash).\(safeExt)"
@@ -501,7 +599,7 @@ public final class WeChatClipboardWatcher: ObservableObject {
             }
 
             if let destURL = writePrivateAttachment(data: data, fileName: fileName, in: dir) {
-                savedAttachmentPathByHash[shortHash] = destURL
+                savedAttachmentPathByHash[cacheKey] = destURL
                 return BasketAttachment(
                     id: attachmentID,
                     fileURL: destURL,
@@ -562,6 +660,15 @@ public final class WeChatClipboardWatcher: ObservableObject {
            bytes[8...11] == [0x57, 0x45, 0x42, 0x50]
         {
             return "webp"
+        }
+        // ISO BMFF HEIC/HEIF (`....ftyp` + `heic` / `heix` / `mif1` / `hevc` / `heif`)
+        if bytes.count >= 12,
+           bytes[4] == 0x66, bytes[5] == 0x74, bytes[6] == 0x79, bytes[7] == 0x70
+        {
+            let brand = String(bytes: bytes[8..<12], encoding: .ascii)?.lowercased() ?? ""
+            if brand == "heic" || brand == "heix" || brand == "mif1" || brand == "hevc" || brand == "heif" {
+                return "heic"
+            }
         }
         return nil
     }

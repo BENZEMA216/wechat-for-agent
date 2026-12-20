@@ -546,9 +546,12 @@ final class AppState: ObservableObject {
                 let ref = CodexDeliveryHelper.codexReference(for: fileURL)
                 self.copyToPasteboard(ref)
                 self.playSuccessSoundIfEnabled()
+                let skipped = backfill?.skippedMediaCount ?? 0
                 self.showOverlayFlash(
                     title: "已复制当前会话 @路径「\(displayTitle)」· \(finalMessages.count) 条",
-                    subtitle: "已写入剪贴板，不切换当前窗口",
+                    subtitle: skipped > 0
+                        ? "已过滤图片/截图噪点 · 需原图请用微信「合并转发 → 复制给 Agent」"
+                        : "已写入剪贴板，不切换当前窗口",
                     isError: false
                 )
                 return
@@ -565,6 +568,15 @@ final class AppState: ObservableObject {
 
             let scope = snapshot.quickCopyScope
             let stopReason = backfill?.stopReason ?? .targetSatisfied
+            let skippedMedia = backfill?.skippedMediaCount ?? 0
+            let defaultSub: String
+            if skippedMedia > 0 {
+                defaultSub = "已过滤图片/截图噪点 · 需原图请用微信「合并转发 → 复制给 Agent」"
+            } else if savedFileURL != nil {
+                defaultSub = "已附带 @文件地址，直接 ⌘V 给 Agent"
+            } else {
+                defaultSub = "已写入剪贴板，不切换当前窗口"
+            }
             let toastTitle: String
             let toastSubtitle: String
             switch stopReason {
@@ -573,14 +585,14 @@ final class AppState: ObservableObject {
                 toastSubtitle = "点左侧橙色图标开启「辅助功能」即可自动向上补滚抓齐"
             case .reachedTop where !AmbientWeChatCollector.isScopeSatisfied(scope: scope, messages: mergedAll):
                 toastTitle = "已复制「\(displayTitle)」全部 \(finalMessages.count) 条（已到顶部）"
-                toastSubtitle = savedFileURL != nil ? "已附带 @文件地址，直接 ⌘V 给 Agent" : "已写入剪贴板，直接 ⌘V 给 Agent"
+                toastSubtitle = defaultSub
             case .userIntervened, .cancelled:
                 toastTitle = "已停止并复制「\(displayTitle)」· \(finalMessages.count) 条"
-                toastSubtitle = savedFileURL != nil ? "已附带 @文件地址，直接 ⌘V 给 Agent" : "已写入剪贴板，直接 ⌘V 给 Agent"
+                toastSubtitle = defaultSub
             default:
                 let scrollNote = (backfill?.scrolledSteps ?? 0) > 0 ? "（自动上滚 \(backfill!.scrolledSteps) 屏）" : ""
                 toastTitle = "已复制当前会话「\(displayTitle)」· \(finalMessages.count) 条\(scrollNote)"
-                toastSubtitle = savedFileURL != nil ? "已附带 @文件地址，直接 ⌘V 给 Agent" : "已写入剪贴板，不切换当前窗口"
+                toastSubtitle = defaultSub
             }
             self.showOverlayFlash(
                 title: toastTitle,

@@ -505,6 +505,93 @@ final class WeChatNativeForwardAndBatchTests: XCTestCase {
         XCTAssertTrue(CaptureBasket.isSelfExportedBundle(bundle.text))
     }
 
+    func testNativeForwardPreservesEmojiStickersTextImagesWebLinksAndFileAttachmentsEndToEnd() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wfa-rich-native-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let transcript = """
+        ·Alice
+        2026年12月20日 15:01
+        收到👍 [旺柴] 马上看
+
+        ·Bob
+        2026年12月20日 15:02
+        [动画表情] meme_ok.gif
+
+        ·Alice
+        2026年12月20日 15:03
+        [图片] error_screenshot.png
+
+        ·Bob
+        2026年12月20日 15:04
+        [链接] Agent Context Design
+        https://example.org/agent-context
+
+        ·Alice
+        2026年12月20日 15:05
+        [文件] Q4架构评审.pdf
+        """
+        let gifData = Data([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x3B])
+        let pngData = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D])
+        let pdfData = Data("%PDF-1.4\n%spec\n".utf8)
+        let zipData = TestZipBuilder.build([
+            .init(name: "聊天记录.txt", data: Data(transcript.utf8), method: 8),
+            .init(name: "files/Q4架构评审.pdf", data: pdfData, method: 8),
+            .init(name: "images/error_screenshot.png", data: pngData, method: 0),
+            .init(name: "stickers/meme_ok.gif", data: gifData, method: 0),
+        ])
+        let zipURL = dir.appendingPathComponent("001-群聊「全媒体测试群」的聊天记录.zip")
+        try zipData.write(to: zipURL)
+
+        let attachmentsRoot = dir.appendingPathComponent("attachments", isDirectory: true)
+        let parser = WeChatNativeForwardParser()
+        let parsed = try parser.parseSharedFiles([zipURL], batchID: "rich-batch-01", attachmentsRoot: attachmentsRoot)
+
+        XCTAssertEqual(parsed.title, "全媒体测试群")
+        XCTAssertTrue(parsed.isGroup)
+        XCTAssertEqual(parsed.messages.count, 5)
+        XCTAssertEqual(parsed.messages[0].text, "收到👍 [旺柴] 马上看")
+        XCTAssertEqual(parsed.messages[3].sharedURL, "https://example.org/agent-context")
+        XCTAssertEqual(parsed.attachments.count, 3)
+        XCTAssertEqual(parsed.attachments.map(\.displayName), ["meme_ok.gif", "error_screenshot.png", "Q4架构评审.pdf"])
+        XCTAssertTrue(parsed.attachments[0].isImage)
+        XCTAssertTrue(parsed.attachments[1].isImage)
+        XCTAssertFalse(parsed.attachments[2].isImage)
+        for att in parsed.attachments {
+            XCTAssertEqual(try posixPermissions(att.fileURL), 0o600)
+        }
+
+        let exportRoot = dir.appendingPathComponent("export", isDirectory: true)
+        let draft = ChatSessionDraft(
+            title: parsed.title,
+            isGroup: parsed.isGroup,
+            source: .fileImport,
+            messages: parsed.messages
+        )
+        let exported = try MarkdownExporter().export(draft: draft, to: exportRoot)
+        let (bundle, _) = CodexDeliveryHelper(homeDirectory: dir).formatClipboardBundle(
+            title: parsed.title,
+            messages: parsed.messages,
+            attachments: parsed.attachments.map(\.fileURL),
+            archiveFileURL: exported.summary.fileURL
+        )
+        XCTAssertTrue(bundle.contains("文件地址: @~/export/chats/全媒体测试群.md"))
+        XCTAssertTrue(bundle.contains("收到👍 [旺柴] 马上看"))
+        XCTAssertTrue(bundle.contains("https://example.org/agent-context"))
+        XCTAssertTrue(bundle.contains("[文件] Q4架构评审.pdf"))
+        XCTAssertTrue(bundle.contains("[附件]"))
+        XCTAssertTrue(bundle.contains("meme_ok.gif"))
+        XCTAssertTrue(bundle.contains("error_screenshot.png"))
+        XCTAssertTrue(bundle.contains("Q4架构评审.pdf"))
+
+        // Group vs quoted-nickname DM stem classification
+        XCTAssertTrue(WeChatNativeForwardParser.isGroupArchiveStem("001-群聊「全媒体测试群」的聊天记录 (1)"))
+        XCTAssertTrue(WeChatNativeForwardParser.isGroupArchiveStem("群聊的聊天记录"))
+        XCTAssertFalse(WeChatNativeForwardParser.isGroupArchiveStem("「张三」和「李四」的聊天记录"))
+    }
+
     private func posixPermissions(_ url: URL) throws -> Int {
         let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
         return (attrs[.posixPermissions] as? NSNumber)?.intValue ?? -1
