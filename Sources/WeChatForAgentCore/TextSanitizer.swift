@@ -80,10 +80,14 @@ public enum TextSanitizer {
         return field == .title ? singleLine(text) : text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    public static func stripIconArtifacts(_ raw: String) -> String {
+        let s = raw.precomposedStringWithCompatibilityMapping
+        let stripped = s.unicodeScalars.filter { !iconArtifactGlyphs.contains($0) }.map(String.init).joined()
+        return singleLine(stripped).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     public static func displayTitle(_ raw: String) -> String {
-        var s = raw.precomposedStringWithCompatibilityMapping
-        s = s.unicodeScalars.filter { !iconArtifactGlyphs.contains($0) }.map(String.init).joined()
-        s = singleLine(s)
+        var s = stripIconArtifacts(raw)
         if let range = s.range(of: #"\s*[（(]\d+[）)]$"#, options: .regularExpression) {
             s.removeSubrange(range)
         }
@@ -103,9 +107,14 @@ public enum TextSanitizer {
         if norm.isEmpty || (fromOCR && norm != raw && !OCRQuality.accepts(norm, title: true)) { return false }
         let lower = norm.lowercased()
         if nonChatTitles.contains(lower) || norm.hasSuffix("的聊天记录") { return false }
-        if lower.hasPrefix("http://") || lower.hasPrefix("https://") { return false }
+        // Reject explicit URLs and OCR-typo URLs (scheme, www., or domain+path), while allowing
+        // legitimate bare-domain group/contact names like "rawmemory.app" or "AI.dev".
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("www.") { return false }
+        if lower.range(of: #"^(?:htt[a-z0-9]{1,3}://|[a-z0-9.-]+\.(?:com|cn|net|org|io|app|dev|ai|co)/)"#, options: .regularExpression) != nil {
+            return false
+        }
         if norm.range(
-            of: #"^(?:昨天|今天|前天|星期[一二三四五六日天]|周[一二三四五六日天]|\d{1,2}月\d{1,2}日|\d{4}[/-]\d{1,2}[/-]\d{1,2})?\s*(?:上午|下午|晚上|凌晨|中午)?\s*\d{1,2}:\d{2}$"#,
+            of: #"^(?:(?:昨天|今天|前天|星期[一二三四五六日天]|周[一二三四五六日天]|\d{1,2}月\d{1,2}日|\d{4}年\d{1,2}月\d{1,2}日)\s*|(?:(?:\d{4}[/-])?\d{1,2}[/-]\d{1,2})\s+)?(?:上午|下午|晚上|凌晨|中午)?\s*\d{1,2}:\d{2}$"#,
             options: .regularExpression
         ) != nil {
             return false

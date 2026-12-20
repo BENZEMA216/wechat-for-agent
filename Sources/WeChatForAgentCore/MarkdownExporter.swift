@@ -53,26 +53,26 @@ public final class MarkdownExporter {
         let s = TextSanitizer.singleLine(raw)
         if s.isEmpty { return nil }
 
-        // Already canonical yyyy-MM-dd HH:mm (ensure zero-padded HH)
-        if let m = matchRegex(#"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})\s+(\d{1,2}):(\d{2})"#, in: s), m.count >= 6 {
-            let y = m[1]
-            let mo = String(format: "%02d", Int(m[2]) ?? 1)
-            let d = String(format: "%02d", Int(m[3]) ?? 1)
-            let hh = String(format: "%02d", Int(m[4]) ?? 0)
-            let mm = m[5]
-            return "\(y)-\(mo)-\(d) \(hh):\(mm)"
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone.autoupdatingCurrent
+
+        func gregorianDayPrefix(_ date: Date) -> String {
+            let comps = cal.dateComponents([.year, .month, .day], from: date)
+            return String(format: "%04d-%02d-%02d", comps.year ?? 1970, comps.month ?? 1, comps.day ?? 1)
         }
 
-        let cal = Calendar.current
-        let todayPrefix = formatDayPrefix(referenceDate)
+        func validGregorianDate(year: Int, month: Int, day: Int, hour: Int, minute: Int) -> Date? {
+            guard (1...12).contains(month), (1...31).contains(day),
+                  (0...23).contains(hour), (0...59).contains(minute) else { return nil }
+            let comps = DateComponents(year: year, month: month, day: day, hour: hour, minute: minute)
+            guard let date = cal.date(from: comps) else { return nil }
+            let roundTrip = cal.dateComponents([.year, .month, .day], from: date)
+            guard roundTrip.year == year, roundTrip.month == month, roundTrip.day == day else { return nil }
+            return date
+        }
 
-        if let m = matchRegex(#"^(昨天|前天|今天)?\s*(上午|下午|晚上|凌晨|中午)?\s*(\d{1,2}):(\d{2})$"#, in: s), m.count >= 5 {
-            let dayWord = m[1]
-            let meridiem = m[2]
-            var hour = Int(m[3]) ?? 0
-            let minute = Int(m[4]) ?? 0
-
-            // Convert Chinese 12-hour meridiem accurately to 24-hour clock
+        func resolve24Hour(hour rawHour: Int, meridiem: String) -> Int? {
+            var hour = rawHour
             if meridiem == "下午" || meridiem == "晚上" {
                 if hour >= 1 && hour <= 11 {
                     hour += 12
@@ -84,7 +84,70 @@ public final class MarkdownExporter {
                     hour = 0
                 }
             }
-            hour = max(0, min(23, hour))
+            guard (0...23).contains(hour) else { return nil }
+            return hour
+        }
+
+        // Full date: "2026-09-08 17:57", "2026-09-08 17:57:30", "2026/9/8 17:57", "2026年9月8日 下午 5:57"
+        // Require whitespace (or "日" / meridiem) before the hour so spaceless OCR never mis-splits digits.
+        if let m = matchRegex(#"^(\d{4})(?:年(\d{1,2})月(\d{1,2})日\s*|[/-](\d{1,2})[/-](\d{1,2})(?:\s+|(?=\s*(?:上午|下午|晚上|凌晨|中午))))(上午|下午|晚上|凌晨|中午)?\s*(\d{1,2}):(\d{2})(?::\d{2})?$"#, in: s), m.count >= 9 {
+            let yStr = m[1]
+            let moStr = m[2].isEmpty ? m[4] : m[2]
+            let dStr = m[3].isEmpty ? m[5] : m[3]
+            if let y = Int(yStr), let mo = Int(moStr), let d = Int(dStr),
+               let hh = resolve24Hour(hour: Int(m[7]) ?? -1, meridiem: m[6]),
+               let mm = Int(m[8]),
+               validGregorianDate(year: y, month: mo, day: d, hour: hh, minute: mm) != nil
+            {
+                return String(format: "%04d-%02d-%02d %02d:%02d", y, mo, d, hh, mm)
+            }
+            return s
+        }
+
+        // Month/Day without year: "9/8 17:57", "9-8 17:57", "9月8日 17:57"
+        // Require whitespace (or "日" / meridiem) between numeric day and hour to avoid mis-splitting "12/115:30".
+        if let m = matchRegex(#"^(?:(\d{1,2})月(\d{1,2})日\s*|(\d{1,2})[/-](\d{1,2})(?:\s+|(?=\s*(?:上午|下午|晚上|凌晨|中午))))(上午|下午|晚上|凌晨|中午)?\s*(\d{1,2}):(\d{2})(?::\d{2})?$"#, in: s), m.count >= 8 {
+            let moStr = m[1].isEmpty ? m[3] : m[1]
+            let dStr = m[2].isEmpty ? m[4] : m[2]
+            if let mo = Int(moStr), let d = Int(dStr),
+               let hh = resolve24Hour(hour: Int(m[6]) ?? -1, meridiem: m[5]),
+               let mm = Int(m[7]), (0...59).contains(mm)
+            {
+                let baseYear = cal.component(.year, from: referenceDate)
+                // Walk backward up to 4 years to handle Feb 29 leap years & future-date rollover cleanly.
+                for yearOffset in 0...4 {
+                    let y = baseYear - yearOffset
+                    guard let candidate = validGregorianDate(year: y, month: mo, day: d, hour: hh, minute: mm) else {
+                        continue
+                    }
+                    if candidate.timeIntervalSince(referenceDate) <= 3_600.0 {
+                        return String(format: "%04d-%02d-%02d %02d:%02d", y, mo, d, hh, mm)
+                    }
+                }
+            }
+            return s
+        }
+
+        // Weekday relative date: "星期一 17:57", "周三 下午 3:20"
+        if let m = matchRegex(#"^(?:星期|周)([一二三四五六日天])\s*(上午|下午|晚上|凌晨|中午)?\s*(\d{1,2}):(\d{2})(?::\d{2})?$"#, in: s), m.count >= 5 {
+            let weekdayMap: [String: Int] = ["日": 1, "天": 1, "一": 2, "二": 3, "三": 4, "四": 5, "五": 6, "六": 7]
+            if let targetWeekday = weekdayMap[m[1]],
+               let hh = resolve24Hour(hour: Int(m[3]) ?? -1, meridiem: m[2]),
+               let mm = Int(m[4]), (0...59).contains(mm)
+            {
+                let currentWeekday = cal.component(.weekday, from: referenceDate)
+                var delta = currentWeekday - targetWeekday
+                if delta <= 0 { delta += 7 }
+                let targetDate = cal.date(byAdding: .day, value: -delta, to: referenceDate) ?? referenceDate
+                return String(format: "%@ %02d:%02d", gregorianDayPrefix(targetDate), hh, mm)
+            }
+            return s
+        }
+
+        if let m = matchRegex(#"^(昨天|前天|今天)?\s*(上午|下午|晚上|凌晨|中午)?\s*(\d{1,2}):(\d{2})(?::\d{2})?$"#, in: s), m.count >= 5 {
+            let dayWord = m[1]
+            guard let hour = resolve24Hour(hour: Int(m[3]) ?? -1, meridiem: m[2]),
+                  let minute = Int(m[4]), (0...59).contains(minute) else { return s }
 
             let dayOffset: Int
             switch dayWord {
@@ -93,8 +156,7 @@ public final class MarkdownExporter {
             default: dayOffset = 0
             }
             let targetDate = cal.date(byAdding: .day, value: dayOffset, to: referenceDate) ?? referenceDate
-            let dayPrefix = dayOffset == 0 ? todayPrefix : formatDayPrefix(targetDate)
-            return String(format: "%@ %02d:%02d", dayPrefix, hour, minute)
+            return String(format: "%@ %02d:%02d", gregorianDayPrefix(targetDate), hour, minute)
         }
 
         return s

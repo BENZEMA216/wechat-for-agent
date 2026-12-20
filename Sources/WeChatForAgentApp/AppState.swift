@@ -423,23 +423,22 @@ final class AppState: ObservableObject {
             let snapshot = self.settings
             let repo = self.unifiedRepository
 
-            // Pre-check already stored history if we already know the current chat title so backfill can skip scrolling when already satisfied.
+            // Refresh current window title hint, but resolve stored history INSIDE `captureCurrentSessionToScope`
+            // using the freshly recognized frame title so switching chats never reuses a previous chat's history count.
             self.collector.refreshCurrentWeChatWindowTitle()
             let preTitle = Self.meaningfulTitle(self.collector.currentWeChatWindowTitle)
                 ?? Self.meaningfulTitle(CaptureBoundary.findWeChatChatWindow(requireFrontmost: false)?.title)
-            var preStored: [ChatMessage] = []
-            if let preTitle {
-                preStored = await Task.detached(priority: .userInitiated) {
-                    guard let found = repo.findSession(matchingTitle: preTitle, settings: snapshot) else { return [] }
-                    return repo.loadMessages(for: found, settings: snapshot, scope: .all)
-                }.value
-            }
 
             var backfill: GrabBackfillResult? = nil
             if CaptureBoundary.hasScreenCapturePermission() {
                 backfill = await self.collector.captureCurrentSessionToScope(
                     scope: snapshot.quickCopyScope,
-                    existingStoredMessages: preStored,
+                    storedMessagesProvider: { recognizedTitle in
+                        await Task.detached(priority: .userInitiated) {
+                            guard let found = repo.findSession(matchingTitle: recognizedTitle, settings: snapshot) else { return [] }
+                            return repo.loadMessages(for: found, settings: snapshot, scope: .all)
+                        }.value
+                    },
                     onProgress: { [weak self] prog in
                         guard let self else { return }
                         if prog.stepIndex > 0 {
@@ -631,9 +630,15 @@ final class AppState: ObservableObject {
                 let msgs = repo.loadMessages(for: summary, settings: snapshot, scope: effectiveScope)
                     .filter { !$0.isGapMarker }
                 guard !msgs.isEmpty else { return nil }
+                // Fail closed on redaction: never point Agent at an unredacted on-disk archive when redaction is enabled.
+                let safeToLinkLocalFile = summary.origin == .localArchive
+                    && FileManager.default.fileExists(atPath: summary.fileURL.path)
+                    && (!snapshot.defaultRedaction.enabled || summary.redacted)
+                let fileURL: URL? = safeToLinkLocalFile ? summary.fileURL : nil
                 let bundle = CodexDeliveryHelper.formatClipboardBundle(
                     title: summary.title,
                     messages: msgs,
+                    archiveFileURL: fileURL,
                     redaction: snapshot.defaultRedaction
                 )
                 return (bundle.text, msgs.count)
@@ -671,17 +676,21 @@ final class AppState: ObservableObject {
                 let msgs = repo.loadMessages(for: summary, settings: snapshot, scope: effectiveScope)
                     .filter { !$0.isGapMarker }
                 guard !msgs.isEmpty else { return nil }
-                let bundle = CodexDeliveryHelper.formatClipboardBundle(
-                    title: summary.title,
-                    messages: msgs,
-                    redaction: snapshot.defaultRedaction
-                )
                 let fileURL: URL?
-                if summary.origin == .localArchive, FileManager.default.fileExists(atPath: summary.fileURL.path) {
+                let safeToLinkLocalFile = summary.origin == .localArchive
+                    && FileManager.default.fileExists(atPath: summary.fileURL.path)
+                    && (!snapshot.defaultRedaction.enabled || summary.redacted)
+                if safeToLinkLocalFile {
                     fileURL = summary.fileURL
                 } else {
                     fileURL = Self.materializeSession(summary, settings: snapshot, repository: repo)
                 }
+                let bundle = CodexDeliveryHelper.formatClipboardBundle(
+                    title: summary.title,
+                    messages: msgs,
+                    archiveFileURL: fileURL,
+                    redaction: snapshot.defaultRedaction
+                )
                 return (fileURL, bundle.text)
             }.value
             guard let self else { return }

@@ -364,8 +364,10 @@ public final class AmbientWeChatCollector: ObservableObject {
     public func captureCurrentSessionToScope(
         scope: CopyMessageScope,
         existingStoredMessages: [ChatMessage] = [],
+        storedMessagesProvider: (@Sendable (String) async -> [ChatMessage])? = nil,
         onProgress: ((GrabBackfillProgress) -> Void)? = nil
     ) async -> GrabBackfillResult? {
+        guard !isBackfilling else { return nil }
         guard CaptureBoundary.hasScreenCapturePermission(), CaptureBoundary.sessionAvailable() else { return nil }
         guard let initialWin = CaptureBoundary.findWeChatChatWindow(requireFrontmost: true)
             ?? CaptureBoundary.findWeChatChatWindow(requireFrontmost: false) else {
@@ -373,6 +375,7 @@ public final class AmbientWeChatCollector: ObservableObject {
         }
 
         isBackfilling = true
+        autoScroller.resetForSession()
         stopForegroundTimer()
         defer {
             autoScroller.stopMonitoringUserIntervention()
@@ -387,30 +390,33 @@ public final class AmbientWeChatCollector: ObservableObject {
         let windowID = initialWin.windowID
         let recognizerRef = recognizer
 
-        func captureOneFrame(fallbackTitle: String?) async -> (frame: RecognizedChatFrame, geo: (paneLeft: Double, inputFloor: Double, frameHash: String), winFrame: CGRect)? {
+        func captureOneFrame(fallbackTitle: String?) async -> (frame: RecognizedChatFrame, geo: (paneLeft: Double, headerBottom: Double, inputFloor: Double, frameHash: String), winFrame: CGRect)? {
             guard CaptureBoundary.sessionAvailable() else { return nil }
             guard let captured = try? await recognizerRef.captureWindowImage(windowID: windowID) else { return nil }
-            let result = try? await Task.detached(priority: .userInitiated) { () throws -> (RecognizedChatFrame, Double, Double, String)? in
+            let result = try? await Task.detached(priority: .userInitiated) { () throws -> (RecognizedChatFrame, Double, Double, Double, String)? in
                 let geo = recognizerRef.inspectGeometryAndHash(
                     cgImage: captured.image,
                     windowFrameWidth: captured.windowFrame.width,
+                    windowFrameHeight: captured.windowFrame.height,
                     windowTitle: captured.windowTitle
                 )
                 let titleHint = Self.meaningfulTitle(captured.windowTitle)
                 guard let frame = try recognizerRef.recognizeFrame(
                     cgImage: captured.image,
                     paneLeft: geo.paneLeft,
+                    headerBottom: geo.headerBottom,
                     inputFloor: geo.inputFloor,
                     frameHash: geo.frameHash,
                     windowTitleHint: titleHint,
-                    fallbackSessionTitle: fallbackTitle
+                    fallbackSessionTitle: fallbackTitle,
+                    windowFrameSize: captured.windowFrame.size
                 ) else {
                     return nil
                 }
-                return (frame, geo.paneLeft, geo.inputFloor, geo.frameHash)
+                return (frame, geo.paneLeft, geo.headerBottom, geo.inputFloor, geo.frameHash)
             }.value
             guard let result else { return nil }
-            return (result.0, (result.1, result.2, result.3), captured.windowFrame)
+            return (result.0, (result.1, result.2, result.3, result.4), captured.windowFrame)
         }
 
         guard let first = await captureOneFrame(fallbackTitle: nil), !first.frame.bubbles.isEmpty else {
@@ -422,6 +428,15 @@ public final class AmbientWeChatCollector: ObservableObject {
         let isGroup = first.frame.isGroup
         lastFrameHashes[windowID] = first.geo.frameHash
         currentWeChatWindowTitle = Self.meaningfulTitle(targetTitle) ?? currentWeChatWindowTitle
+
+        // Resolve stored history for the ACTUAL recognized chat title so switching chats never
+        // reuses a previous chat's message count to skip upward backfill.
+        let resolvedStoredMessages: [ChatMessage]
+        if let storedMessagesProvider {
+            resolvedStoredMessages = await storedMessagesProvider(targetTitle)
+        } else {
+            resolvedStoredMessages = existingStoredMessages
+        }
 
         let stitcher = sessionStitcher(forTitle: targetTitle)
         let firstCaptureTime = Date()
@@ -438,17 +453,18 @@ public final class AmbientWeChatCollector: ObservableObject {
         )
 
         var currentDraft = stitcher.buildDraft(source: .ambientOCR, fallbackTitle: targetTitle)
-        var combined = Self.mergeUniqueCountMessages(stored: existingStoredMessages, captured: currentDraft.messages)
+        var combined = Self.mergeUniqueCountMessages(stored: resolvedStoredMessages, captured: currentDraft.messages)
         onProgress?(GrabBackfillProgress(capturedCount: combined.count, targetShortLabel: scope.shortLabel, stepIndex: 0))
 
         var stopReason: GrabBackfillStopReason = .targetSatisfied
         var scrolledSteps = 0
 
         if !Self.isScopeSatisfied(scope: scope, messages: combined) {
-            if !CaptureBoundary.hasAccessibilityPermission() {
+            if autoScroller.isCancelled {
+                stopReason = .cancelled
+            } else if !CaptureBoundary.hasAccessibilityPermission() {
                 stopReason = .missingAccessibility
             } else {
-                autoScroller.resetForSession()
                 let maxSteps: Int
                 switch scope {
                 case .last30: maxSteps = 22
@@ -548,7 +564,7 @@ public final class AmbientWeChatCollector: ObservableObject {
                     autoScroller.observeStitchDirection(report.direction)
 
                     currentDraft = stitcher.buildDraft(source: .ambientOCR, fallbackTitle: targetTitle)
-                    combined = Self.mergeUniqueCountMessages(stored: existingStoredMessages, captured: currentDraft.messages)
+                    combined = Self.mergeUniqueCountMessages(stored: resolvedStoredMessages, captured: currentDraft.messages)
                     onProgress?(GrabBackfillProgress(capturedCount: combined.count, targetShortLabel: scope.shortLabel, stepIndex: step))
 
                     if Self.isScopeSatisfied(scope: scope, messages: combined) {
@@ -611,16 +627,19 @@ public final class AmbientWeChatCollector: ObservableObject {
                 let geo = recognizerRef.inspectGeometryAndHash(
                     cgImage: captured.image,
                     windowFrameWidth: captured.windowFrame.width,
+                    windowFrameHeight: captured.windowFrame.height,
                     windowTitle: captured.windowTitle
                 )
                 let titleHint = Self.meaningfulTitle(captured.windowTitle)
                 return try recognizerRef.recognizeFrame(
                     cgImage: captured.image,
                     paneLeft: geo.paneLeft,
+                    headerBottom: geo.headerBottom,
                     inputFloor: geo.inputFloor,
                     frameHash: geo.frameHash,
                     windowTitleHint: titleHint,
-                    fallbackSessionTitle: nil
+                    fallbackSessionTitle: nil,
+                    windowFrameSize: captured.windowFrame.size
                 )
             }.value
         } catch {
@@ -740,6 +759,7 @@ public final class AmbientWeChatCollector: ObservableObject {
                     let geo = recognizerRef.inspectGeometryAndHash(
                         cgImage: captured.image,
                         windowFrameWidth: captured.windowFrame.width,
+                        windowFrameHeight: captured.windowFrame.height,
                         windowTitle: captured.windowTitle
                     )
                     if !geo.frameHash.isEmpty && geo.frameHash == prevHash {
@@ -750,10 +770,12 @@ public final class AmbientWeChatCollector: ObservableObject {
                     let frame = try recognizerRef.recognizeFrame(
                         cgImage: captured.image,
                         paneLeft: geo.paneLeft,
+                        headerBottom: geo.headerBottom,
                         inputFloor: geo.inputFloor,
                         frameHash: geo.frameHash,
                         windowTitleHint: titleHint,
-                        fallbackSessionTitle: nil
+                        fallbackSessionTitle: nil,
+                        windowFrameSize: captured.windowFrame.size
                     )
                     return (geo.frameHash, frame)
                 }.value
@@ -761,9 +783,10 @@ public final class AmbientWeChatCollector: ObservableObject {
                 guard let processed else { return }
 
                 await MainActor.run {
-                    // Re-check paused/enabled state after async OCR completes
+                    // Re-check paused/enabled/backfill state after async OCR completes so passive scans
+                    // never race with `captureCurrentSessionToScope` over the shared TimelineStitcher.
                     let liveSettings = self.settingsProvider()
-                    guard self.isRunning, liveSettings.ambientEnabled, liveSettings.ambientOCREnabled else { return }
+                    guard self.isRunning, !self.isBackfilling, liveSettings.ambientEnabled, liveSettings.ambientOCREnabled else { return }
                     self.lastFrameHashes[windowID] = processed.hash
                     guard let frame = processed.frame else { return }
                     self.ingestRecognizedOCRFrame(frame, settings: liveSettings)
