@@ -586,17 +586,34 @@ final class AppState: ObservableObject {
                 }.value
             }
 
-            let mergedAll = Self.mergeMessages(
+            let displayTitle = summary?.title ?? title
+            let freshRaw = backfill?.messages.filter { !$0.isGapMarker } ?? []
+            // For recency/count scopes, once live bottom-up backfill satisfies `quickCopyScope` contiguously
+            // (or reaches the true top of the chat), copy directly from the contiguous live capture so
+            // sparse/out-of-order archive rows never scramble timestamps or inject stale messages.
+            // For `.all` when `stored` holds older imported history, keep the merged full archive.
+            let freshAuthoritativeForCopy = !freshRaw.isEmpty
+                && !(snapshot.quickCopyScope == .all && !stored.isEmpty)
+                && (
+                    AmbientWeChatCollector.isScopeSatisfied(scope: snapshot.quickCopyScope, messages: freshRaw)
+                    || backfill?.stopReason == .reachedTop
+                )
+            let mergeOutcome = MarkdownExporter.mergeChronologicalMessagesWithAlignedFresh(
                 stored: stored,
-                fresh: backfill?.messages ?? [],
+                fresh: freshRaw,
                 redaction: snapshot.defaultRedaction
             )
-            let finalMessages = Self.applyScope(snapshot.quickCopyScope, to: mergedAll)
+            let mergedAll = mergeOutcome.merged
+            let finalMessages: [ChatMessage]
+            if freshAuthoritativeForCopy {
+                finalMessages = Self.applyScope(snapshot.quickCopyScope, to: mergeOutcome.alignedFresh)
+            } else {
+                finalMessages = Self.applyScope(snapshot.quickCopyScope, to: mergedAll)
+            }
             guard !finalMessages.isEmpty else {
                 self.showNoCurrentChatToast()
                 return
             }
-            let displayTitle = summary?.title ?? title
             let hasArchiveUpgrade: Bool = {
                 if mergedAll.count != stored.count { return true }
                 for (a, b) in zip(mergedAll, stored) {
@@ -725,7 +742,7 @@ final class AppState: ObservableObject {
             case .missingAccessibility:
                 toastTitle = "已复制 \(finalMessages.count) 条（仅当前屏）· 未满 \(scope.shortLabel)"
                 toastSubtitle = "点贴窗条右侧「···」或设置页开启「辅助功能」即可自动向上补滚抓齐"
-            case .reachedTop where !AmbientWeChatCollector.isScopeSatisfied(scope: scope, messages: mergedAll):
+            case .reachedTop where !AmbientWeChatCollector.isScopeSatisfied(scope: scope, messages: freshAuthoritativeForCopy ? freshRaw : mergedAll):
                 toastTitle = "已复制「\(displayTitle)」全部 \(finalMessages.count) 条（已到顶部）"
                 toastSubtitle = defaultSub
             case .userIntervened, .cancelled:

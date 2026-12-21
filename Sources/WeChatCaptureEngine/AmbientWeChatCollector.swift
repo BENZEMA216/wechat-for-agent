@@ -406,55 +406,46 @@ public final class AmbientWeChatCollector: ObservableObject {
     }
 
     /// Determines whether upward backfill can stop cleanly for `scope`.
-    /// - Always returns `true` once the freshly scrolled timeline itself satisfies `scope`.
-    /// - Only allows archived `storedMessages` to satisfy `scope` AFTER the freshly scrolled timeline
-    ///   has genuinely overlapped/connected with `storedMessages` (preventing older archived history
-    ///   from short-circuiting step 0 and leaving an uncaptured gap between archive and current screen!).
+    /// Explicit copy MUST satisfy `scope` purely from the freshly scrolled contiguous timeline
+    /// (`freshMessages`) starting at the bottom of WeChat — NEVER short-circuiting on sparse or
+    /// fragmented archived history from earlier passive glances.
     nonisolated public static func isBackfillSatisfied(
         scope: CopyMessageScope,
         freshMessages: [ChatMessage],
         storedMessages: [ChatMessage],
         referenceDate: Date = Date()
     ) -> Bool {
-        if isScopeSatisfied(scope: scope, messages: freshMessages, referenceDate: referenceDate) {
-            return true
-        }
-        guard !storedMessages.isEmpty,
-              freshConnectsToStored(fresh: freshMessages, stored: storedMessages) else {
-            return false
-        }
-        let combined = mergeUniqueCountMessages(stored: storedMessages, captured: freshMessages)
-        return isScopeSatisfied(scope: scope, messages: combined, referenceDate: referenceDate)
+        _ = storedMessages
+        return isScopeSatisfied(scope: scope, messages: freshMessages, referenceDate: referenceDate)
     }
 
-    nonisolated private static func freshConnectsToStored(
-        fresh: [ChatMessage],
-        stored: [ChatMessage]
+    /// Returns `true` when the earliest included message of a count-limited group-chat capture sits
+    /// right at the top viewport edge (`index 0..1`) with fallback `"群成员"`, warranting 1 extra
+    /// upward peek scroll so its canvas nickname above the bubble can enter the viewport cleanly.
+    nonisolated public static func needsGroupBoundarySenderPeek(
+        scope: CopyMessageScope,
+        isGroup: Bool,
+        messages: [ChatMessage]
     ) -> Bool {
-        let freshClean = fresh.filter { !$0.isGapMarker }
-        let storedClean = stored.filter { !$0.isGapMarker }
-        guard !freshClean.isEmpty, !storedClean.isEmpty else { return false }
-
-        let storedNorms = storedClean.map { ($0.side, TextSanitizer.normalizeForDedup($0.text)) }
-        let freshNorms = freshClean.map { ($0.side, TextSanitizer.normalizeForDedup($0.text)) }
-
-        // Check whether a prefix/suffix overlap or strong anchor connects the fresh scroll timeline to stored history.
-        let headWindow = min(freshNorms.count, 8)
-        for i in 0..<headWindow {
-            let (side, norm) = freshNorms[i]
-            if norm.count >= 8, storedNorms.contains(where: { $0.0 == side && $0.1 == norm }) {
-                return true
-            }
-            if i + 1 < headWindow {
-                let next = freshNorms[i + 1]
-                for j in 0..<(storedNorms.count - 1) {
-                    if storedNorms[j] == freshNorms[i] && storedNorms[j + 1] == next {
-                        return true
-                    }
-                }
-            }
+        guard isGroup else { return false }
+        let targetN: Int
+        switch scope {
+        case .last30: targetN = 30
+        case .last50: targetN = 50
+        case .last100: targetN = 100
+        case .today, .last7Days, .all: return false
         }
-        return false
+        let clean = messages.filter { !$0.isGapMarker }
+        guard clean.count >= targetN, clean.count <= targetN + 1 else { return false }
+        let boundary = clean[clean.count - targetN]
+        return boundary.side == .peer && boundary.sender == "群成员"
+    }
+
+    nonisolated private static func comparableFullDate(_ label: String?) -> String? {
+        guard let label, label.range(of: #"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}"#, options: .regularExpression) != nil else {
+            return nil
+        }
+        return label
     }
 
     nonisolated static func mergeUniqueCountMessages(
@@ -488,6 +479,15 @@ public final class AmbientWeChatCollector: ObservableObject {
             combined.append(msg)
         }
         return combined
+    }
+
+    private struct BackfillFrameGeo: Sendable {
+        let paneLeft: Double
+        let paneRight: Double
+        let headerBottom: Double
+        let inputFloor: Double
+        let frameHash: String
+        let headerHash: String
     }
 
     /// Captures the active WeChat chat and — if the currently visible screen + stored history do not yet
@@ -532,10 +532,38 @@ public final class AmbientWeChatCollector: ObservableObject {
         let ownerPID = initialWin.ownerPID
         let recognizerRef = recognizer
 
-        func captureOneFrame(fallbackTitle: String?) async -> (frame: RecognizedChatFrame, geo: (paneLeft: Double, paneRight: Double, headerBottom: Double, inputFloor: Double, frameHash: String, headerHash: String), winFrame: CGRect)? {
+        func captureFastGeometry() async -> (geo: BackfillFrameGeo, winFrame: CGRect)? {
             guard CaptureBoundary.sessionAvailable() else { return nil }
             guard let captured = try? await recognizerRef.captureWindowImage(windowID: windowID) else { return nil }
-            let result = try? await Task.detached(priority: .userInitiated) { () throws -> (RecognizedChatFrame, Double, Double, Double, Double, String, String)? in
+            let geo = await Task.detached(priority: .userInitiated) { () -> BackfillFrameGeo in
+                let g = recognizerRef.inspectGeometryAndHash(
+                    cgImage: captured.image,
+                    windowFrameWidth: captured.windowFrame.width,
+                    windowFrameHeight: captured.windowFrame.height,
+                    windowTitle: captured.windowTitle
+                )
+                let hHash = recognizerRef.computeHeaderHash(
+                    cgImage: captured.image,
+                    paneLeft: g.paneLeft,
+                    paneRight: g.paneRight,
+                    headerBottom: g.headerBottom
+                )
+                return BackfillFrameGeo(
+                    paneLeft: g.paneLeft,
+                    paneRight: g.paneRight,
+                    headerBottom: g.headerBottom,
+                    inputFloor: g.inputFloor,
+                    frameHash: g.frameHash,
+                    headerHash: hHash
+                )
+            }.value
+            return (geo, captured.windowFrame)
+        }
+
+        func captureOneFrame(fallbackTitle: String?, captureMediaRoot: URL?) async -> (frame: RecognizedChatFrame, geo: BackfillFrameGeo, winFrame: CGRect)? {
+            guard CaptureBoundary.sessionAvailable() else { return nil }
+            guard let captured = try? await recognizerRef.captureWindowImage(windowID: windowID) else { return nil }
+            let result = try? await Task.detached(priority: .userInitiated) { () throws -> (RecognizedChatFrame, BackfillFrameGeo)? in
                 let geo = recognizerRef.inspectGeometryAndHash(
                     cgImage: captured.image,
                     windowFrameWidth: captured.windowFrame.width,
@@ -559,32 +587,53 @@ public final class AmbientWeChatCollector: ObservableObject {
                     windowTitleHint: titleHint,
                     fallbackSessionTitle: fallbackTitle,
                     windowFrameSize: captured.windowFrame.size,
-                    captureMediaRoot: planAMediaRoot
+                    captureMediaRoot: captureMediaRoot
                 ) else {
                     return nil
                 }
-                return (frame, geo.paneLeft, geo.paneRight, geo.headerBottom, geo.inputFloor, geo.frameHash, headerHash)
+                return (
+                    frame,
+                    BackfillFrameGeo(
+                        paneLeft: geo.paneLeft,
+                        paneRight: geo.paneRight,
+                        headerBottom: geo.headerBottom,
+                        inputFloor: geo.inputFloor,
+                        frameHash: geo.frameHash,
+                        headerHash: headerHash
+                    )
+                )
             }.value
             guard let result else { return nil }
-            return (result.0, (result.1, result.2, result.3, result.4, result.5, result.6), captured.windowFrame)
+            return (result.0, result.1, captured.windowFrame)
         }
 
-        guard let first = await captureOneFrame(fallbackTitle: "当前微信会话"), !first.frame.bubbles.isEmpty else {
+        let canSeekBottom = CaptureBoundary.hasAccessibilityPermission()
+        var probeStartWithMedia = !canSeekBottom && planAMediaRoot != nil
+        var initialCaptured = await captureOneFrame(
+            fallbackTitle: "当前微信会话",
+            captureMediaRoot: canSeekBottom ? nil : planAMediaRoot
+        )
+        // Image-only screens have 0 text bubbles; retry with Plan A media detection before giving up!
+        if (initialCaptured == nil || initialCaptured!.frame.bubbles.isEmpty), canSeekBottom, planAMediaRoot != nil {
+            initialCaptured = await captureOneFrame(fallbackTitle: "当前微信会话", captureMediaRoot: planAMediaRoot)
+            probeStartWithMedia = true
+        }
+        guard let probeStart = initialCaptured, !probeStart.frame.bubbles.isEmpty else {
             return nil
         }
 
-        let initialOCRUsedFallback = first.frame.usedFallbackTitle
-        var usedFallbackTitle = first.frame.usedFallbackTitle
-        var targetTitle = first.frame.title
-        var isGroup = first.frame.isGroup
+        let initialOCRUsedFallback = probeStart.frame.usedFallbackTitle
+        var usedFallbackTitle = probeStart.frame.usedFallbackTitle
+        var targetTitle = probeStart.frame.title
+        var isGroup = probeStart.frame.isGroup
 
         // Recover pure-emoji / symbol-only contact titles via a bounded AX lookup in the header title strip
         // when Vision OCR couldn't read the header text, keeping the graceful `"当前微信会话"` fallback if unavailable.
         if usedFallbackTitle && CaptureBoundary.hasAccessibilityPermission() {
-            let winFrame = first.winFrame
-            let pLeft = first.geo.paneLeft
-            let pRight = first.geo.paneRight
-            let hBottom = first.geo.headerBottom
+            let winFrame = probeStart.winFrame
+            let pLeft = probeStart.geo.paneLeft
+            let pRight = probeStart.geo.paneRight
+            let hBottom = probeStart.geo.headerBottom
             let axTitle = await Task.detached(priority: .userInitiated) {
                 Self.findAXHeaderTitle(
                     ownerPID: ownerPID,
@@ -607,7 +656,167 @@ public final class AmbientWeChatCollector: ObservableObject {
         }
 
         let targetSlug = TextSanitizer.safeFileSlug(for: targetTitle).lowercased()
-        let initialHeaderHash = first.geo.headerHash
+        let initialHeaderHash = probeStart.geo.headerHash
+
+        func isSameChatFrame(_ candidate: (frame: RecognizedChatFrame, geo: BackfillFrameGeo, winFrame: CGRect)) -> Bool {
+            let nextSlug = TextSanitizer.safeFileSlug(for: candidate.frame.title).lowercased()
+            if !nextSlug.isEmpty && nextSlug != targetSlug { return false }
+            if candidate.frame.usedFallbackTitle && !initialHeaderHash.isEmpty && !candidate.geo.headerHash.isEmpty && candidate.geo.headerHash != initialHeaderHash {
+                return false
+            }
+            if initialOCRUsedFallback != candidate.frame.usedFallbackTitle { return false }
+            return true
+        }
+
+        /// Fast downward scroll loop using pixel-hash + header-hash checks (zero intermediate Vision OCR)
+        /// until two consecutive unchanged frames confirm we reached the latest bottom of WeChat.
+        func fastJumpToBottom(startGeo: BackfillFrameGeo, startWinFrame: CGRect, maxSteps: Int = 24) async -> (geo: BackfillFrameGeo, winFrame: CGRect, switchedChat: Bool) {
+            var curGeo = startGeo
+            var curWinFrame = startWinFrame
+            var lastBottomHash = startGeo.frameHash
+            var bottomUnchanged = 0
+
+            for _ in 1...maxSteps {
+                if autoScroller.isCancelled || autoScroller.didUserIntervene { break }
+                guard CaptureBoundary.findWeChatChatWindow(requireFrontmost: true)?.windowID == windowID else { break }
+                let ctx = AutoScroller.StepContext(
+                    windowFrame: curWinFrame,
+                    paneLeft: curGeo.paneLeft,
+                    paneRight: curGeo.paneRight,
+                    inputFloor: curGeo.inputFloor
+                )
+                let ok = await autoScroller.performScrollDownStep(context: ctx)
+                if !ok { break }
+                try? await Task.sleep(nanoseconds: 145_000_000)
+                if autoScroller.isCancelled || autoScroller.didUserIntervene { break }
+                guard let stepCheck = await captureFastGeometry() else { break }
+                if !initialHeaderHash.isEmpty && !stepCheck.geo.headerHash.isEmpty && stepCheck.geo.headerHash != initialHeaderHash {
+                    return (curGeo, curWinFrame, true)
+                }
+                curGeo = stepCheck.geo
+                curWinFrame = stepCheck.winFrame
+                if !stepCheck.geo.frameHash.isEmpty && stepCheck.geo.frameHash == lastBottomHash {
+                    bottomUnchanged += 1
+                    if bottomUnchanged >= 2 { break }
+                } else {
+                    bottomUnchanged = 0
+                    lastBottomHash = stepCheck.geo.frameHash
+                }
+            }
+            try? await Task.sleep(nanoseconds: 170_000_000)
+            return (curGeo, curWinFrame, false)
+        }
+
+        // Snap to the bottom of WeChat BEFORE starting Step 0 capture so "复制当前会话 · N 条" always
+        // copies the truly latest contiguous N messages even if the user had scrolled up to read history.
+        // Abort cleanly if the user switches chats during bottom-seek so Plan B NEVER clicks Chat A's
+        // coordinates on Chat B's window.
+        var first = probeStart
+        var firstHasPlanAMedia = probeStartWithMedia
+        var bottomSeekAbortedByUser = false
+        if canSeekBottom
+            && !autoScroller.isCancelled
+            && !autoScroller.didUserIntervene
+            && CaptureBoundary.findWeChatChatWindow(requireFrontmost: true)?.windowID == windowID
+        {
+            onProgress?(GrabBackfillProgress(capturedCount: 0, targetShortLabel: scope.shortLabel, stepIndex: 0, statusText: "定位最新消息…"))
+            let probeCtx = AutoScroller.StepContext(
+                windowFrame: probeStart.winFrame,
+                paneLeft: probeStart.geo.paneLeft,
+                paneRight: probeStart.geo.paneRight,
+                inputFloor: probeStart.geo.inputFloor
+            )
+            let probeMovedOK = await autoScroller.performScrollDownStep(context: probeCtx, pixels: probeCtx.stepScrollPixels)
+            if probeMovedOK {
+                try? await Task.sleep(nanoseconds: 190_000_000)
+            }
+            if autoScroller.isCancelled || autoScroller.didUserIntervene {
+                bottomSeekAbortedByUser = true
+            } else if probeMovedOK, let afterProbeFast = await captureFastGeometry() {
+                let headerStable = initialHeaderHash.isEmpty
+                    || afterProbeFast.geo.headerHash.isEmpty
+                    || afterProbeFast.geo.headerHash == initialHeaderHash
+                guard headerStable else {
+                    Self.cleanupDiscardedSessionCrops(createdPaths: probeStart.frame.newlyCreatedMediaPaths, retainedMessages: [])
+                    return nil
+                }
+                if !afterProbeFast.geo.frameHash.isEmpty && afterProbeFast.geo.frameHash != probeStart.geo.frameHash {
+                    var probeRecognized = await captureOneFrame(fallbackTitle: targetTitle, captureMediaRoot: nil)
+                    if (probeRecognized == nil || probeRecognized!.frame.bubbles.isEmpty), planAMediaRoot != nil {
+                        probeRecognized = await captureOneFrame(fallbackTitle: targetTitle, captureMediaRoot: planAMediaRoot)
+                    }
+                    guard let probeRecognized, isSameChatFrame(probeRecognized) else {
+                        Self.cleanupDiscardedSessionCrops(createdPaths: probeStart.frame.newlyCreatedMediaPaths, retainedMessages: [])
+                        if let extra = probeRecognized?.frame.newlyCreatedMediaPaths {
+                            Self.cleanupDiscardedSessionCrops(createdPaths: extra, retainedMessages: [])
+                        }
+                        return nil
+                    }
+                    let probeNow = Date()
+                    let startCanonical = probeStart.frame.bubbles.map { b -> CapturedBubble in
+                        var c = b
+                        c.timeLabel = MarkdownExporter.resolveCanonicalTimeLabel(b.timeLabel, referenceDate: probeNow)
+                        return c
+                    }
+                    let probeCanonical = probeRecognized.frame.bubbles.map { b -> CapturedBubble in
+                        var c = b
+                        c.timeLabel = MarkdownExporter.resolveCanonicalTimeLabel(b.timeLabel, referenceDate: probeNow)
+                        return c
+                    }
+                    let probeStitcher = TimelineStitcher()
+                    _ = probeStitcher.ingestFrame(title: targetTitle, isGroup: isGroup, bubbles: startCanonical, preferredGapDirection: .down)
+                    let probeReport = probeStitcher.ingestFrame(title: targetTitle, isGroup: isGroup, bubbles: probeCanonical, preferredGapDirection: .down)
+                    let outcome = autoScroller.observeBottomSeekStitchDirection(probeReport.direction)
+                    if outcome == .movedUnknown {
+                        let startEarliest = startCanonical.compactMap { Self.comparableFullDate($0.timeLabel) }.min()
+                        let probeLatest = probeCanonical.compactMap { Self.comparableFullDate($0.timeLabel) }.max()
+                        if let se = startEarliest, let pl = probeLatest, pl < se {
+                            autoScroller.flipSignAndLockCalibration()
+                        }
+                    }
+                    Self.cleanupDiscardedSessionCrops(createdPaths: probeRecognized.frame.newlyCreatedMediaPaths, retainedMessages: [])
+
+                    let jumpResult = await fastJumpToBottom(startGeo: probeRecognized.geo, startWinFrame: probeRecognized.winFrame)
+                    guard !jumpResult.switchedChat else {
+                        Self.cleanupDiscardedSessionCrops(createdPaths: probeStart.frame.newlyCreatedMediaPaths, retainedMessages: [])
+                        return nil
+                    }
+                    if autoScroller.isCancelled || autoScroller.didUserIntervene {
+                        bottomSeekAbortedByUser = true
+                    } else {
+                        let bottomFrame = await captureOneFrame(fallbackTitle: targetTitle, captureMediaRoot: planAMediaRoot)
+                        guard let bottomFrame,
+                              !bottomFrame.frame.bubbles.isEmpty,
+                              isSameChatFrame(bottomFrame) else {
+                            Self.cleanupDiscardedSessionCrops(createdPaths: probeStart.frame.newlyCreatedMediaPaths, retainedMessages: [])
+                            if let extra = bottomFrame?.frame.newlyCreatedMediaPaths {
+                                Self.cleanupDiscardedSessionCrops(createdPaths: extra, retainedMessages: [])
+                            }
+                            return nil
+                        }
+                        Self.cleanupDiscardedSessionCrops(createdPaths: probeStart.frame.newlyCreatedMediaPaths, retainedMessages: [])
+                        first = bottomFrame
+                        firstHasPlanAMedia = true
+                        if bottomFrame.frame.isGroup { isGroup = true }
+                    }
+                }
+            }
+        }
+
+        // If bottom-seek did not move (already at bottom, non-frontmost WeChat, or probe didn't run) and Plan A
+        // image capture is enabled, capture Step 0 once with Plan A enabled so images on Step 0 are never dropped.
+        if !bottomSeekAbortedByUser && planAMediaRoot != nil && !firstHasPlanAMedia {
+            if let mediaFirst = await captureOneFrame(fallbackTitle: targetTitle, captureMediaRoot: planAMediaRoot) {
+                guard isSameChatFrame(mediaFirst) else {
+                    Self.cleanupDiscardedSessionCrops(createdPaths: mediaFirst.frame.newlyCreatedMediaPaths, retainedMessages: [])
+                    return nil
+                }
+                if !mediaFirst.frame.bubbles.isEmpty {
+                    first = mediaFirst
+                    if mediaFirst.frame.isGroup { isGroup = true }
+                }
+            }
+        }
         // Snapshot the ArchiveCoordinator epoch BEFORE multi-second upward backfill begins so a concurrent
         // delete/exclude during backfill cannot be resurrected when persistAmbient runs at the end!
         let initialEpoch = await coordinator.currentEpoch(forTitle: targetTitle)
@@ -616,16 +825,10 @@ public final class AmbientWeChatCollector: ObservableObject {
             currentWeChatWindowTitle = Self.meaningfulTitle(targetTitle) ?? currentWeChatWindowTitle
         }
 
-        // Resolve stored history ONLY for real named chats; ephemeral fallback captures (e.g. pure-emoji
-        // contacts whose header OCR is empty) must NEVER merge with another untitled contact's archive!
-        let resolvedStoredMessages: [ChatMessage]
-        if usedFallbackTitle {
-            resolvedStoredMessages = []
-        } else if let storedMessagesProvider {
-            resolvedStoredMessages = await storedMessagesProvider(targetTitle)
-        } else {
-            resolvedStoredMessages = existingStoredMessages
-        }
+        // Explicit backfill satisfies `scope` purely from the live contiguous scroll timeline (`freshMessages`),
+        // so we intentionally skip reading the full archive from disk here (avoiding redundant I/O).
+        _ = existingStoredMessages
+        _ = storedMessagesProvider
 
         // Always start backfill with a fresh TimelineStitcher so stale passive-OCR state from an earlier
         // scroll position can NEVER create a disjoint gap and scramble chronological order.
@@ -639,7 +842,7 @@ public final class AmbientWeChatCollector: ObservableObject {
         var totalEnrichedLinks = 0
         var totalUpgradedOrigImages = 0
         var sessionCreatedCropPaths = first.frame.newlyCreatedMediaPaths
-        if allowPlanB {
+        if allowPlanB && !bottomSeekAbortedByUser && !autoScroller.isCancelled && !autoScroller.didUserIntervene {
             let enriched = await richMediaEnricher.enrichFrameBubbles(
                 firstBubbles,
                 windowID: windowID,
@@ -668,9 +871,7 @@ public final class AmbientWeChatCollector: ObservableObject {
         )
 
         var currentDraft = stitcher.buildDraft(source: .ambientOCR, fallbackTitle: targetTitle)
-        var progressCount = Self.freshConnectsToStored(fresh: currentDraft.messages, stored: resolvedStoredMessages)
-            ? Self.mergeUniqueCountMessages(stored: resolvedStoredMessages, captured: currentDraft.messages).count
-            : currentDraft.nonGapMessageCount
+        var progressCount = currentDraft.nonGapMessageCount
         onProgress?(GrabBackfillProgress(capturedCount: progressCount, targetShortLabel: scope.shortLabel, stepIndex: 0))
 
         var stopReason: GrabBackfillStopReason = autoScroller.isCancelled
@@ -678,10 +879,14 @@ public final class AmbientWeChatCollector: ObservableObject {
             : (autoScroller.didUserIntervene ? .userIntervened : .targetSatisfied)
         var scrolledSteps = 0
         var totalSkippedMedia = first.frame.skippedMediaCount
+        let step0Satisfied = Self.isBackfillSatisfied(scope: scope, freshMessages: currentDraft.messages, storedMessages: [])
+        let step0NeedsPeek = step0Satisfied && Self.needsGroupBoundarySenderPeek(scope: scope, isGroup: isGroup, messages: currentDraft.messages)
+        var didGroupBoundaryPeek = step0NeedsPeek
+        var didTopInvertedRecovery = false
 
-        if stopReason == .targetSatisfied
-            && !Self.isBackfillSatisfied(scope: scope, freshMessages: currentDraft.messages, storedMessages: resolvedStoredMessages)
-        {
+        let needsMoreAfterStep0 = !step0Satisfied || step0NeedsPeek
+
+        if stopReason == .targetSatisfied && needsMoreAfterStep0 {
             if autoScroller.isCancelled {
                 stopReason = .cancelled
             } else if !CaptureBoundary.hasAccessibilityPermission() {
@@ -742,7 +947,7 @@ public final class AmbientWeChatCollector: ObservableObject {
                         break
                     }
 
-                    guard let next = await captureOneFrame(fallbackTitle: targetTitle) else {
+                    guard let next = await captureOneFrame(fallbackTitle: targetTitle, captureMediaRoot: planAMediaRoot) else {
                         stopReason = .windowLost
                         break
                     }
@@ -751,14 +956,11 @@ public final class AmbientWeChatCollector: ObservableObject {
 
                     // Guard against user switching chats mid-scroll (both by title slug and by header-crop hash
                     // for pure-emoji contacts where OCR returns no header text).
-                    let nextSlug = TextSanitizer.safeFileSlug(for: next.frame.title).lowercased()
-                    if (!nextSlug.isEmpty && nextSlug != targetSlug)
-                        || (next.frame.usedFallbackTitle && !initialHeaderHash.isEmpty && !next.geo.headerHash.isEmpty && next.geo.headerHash != initialHeaderHash)
-                        || (initialOCRUsedFallback != next.frame.usedFallbackTitle)
-                    {
+                    if !isSameChatFrame(next) {
                         stopReason = .windowLost
                         break
                     }
+                    if next.frame.isGroup { isGroup = true }
 
                     if !next.geo.frameHash.isEmpty && next.geo.frameHash == lastHash {
                         if autoScroller.tryFlipSignForInitialProbe() {
@@ -810,6 +1012,7 @@ public final class AmbientWeChatCollector: ObservableObject {
                         totalEnrichedLinks += enriched.enrichedLinkCount
                         totalUpgradedOrigImages += enriched.upgradedOriginalImageCount
                     }
+                    let wasCalibratedBeforeStep = autoScroller.hasCalibratedDirection
                     let report = stitcher.ingestFrame(
                         title: targetTitle,
                         isGroup: isGroup,
@@ -818,13 +1021,103 @@ public final class AmbientWeChatCollector: ObservableObject {
                     )
                     autoScroller.observeStitchDirection(report.direction)
 
+                    // Edge case: scroll direction was uncalibrated before this step (either started at the VERY TOP
+                    // with inverted sign, or an uncalibrated bottom-seek probe jumped upward to the top) and upward
+                    // step actually moved `.down`. Now that `observeStitchDirection(.down)` flipped sign & locked
+                    // calibration, jump cleanly to the true bottom once and restart fresh contiguous capture!
+                    if !wasCalibratedBeforeStep && !didTopInvertedRecovery && report.direction == .down {
+                        didTopInvertedRecovery = true
+                        onProgress?(GrabBackfillProgress(capturedCount: 0, targetShortLabel: scope.shortLabel, stepIndex: 0, statusText: "定位最新消息…"))
+                        let jumpResult = await fastJumpToBottom(startGeo: next.geo, startWinFrame: next.winFrame)
+                        if jumpResult.switchedChat {
+                            stopReason = .windowLost
+                            break
+                        }
+                        if autoScroller.isCancelled {
+                            stopReason = .cancelled
+                            break
+                        }
+                        if autoScroller.didUserIntervene {
+                            stopReason = .userIntervened
+                            break
+                        }
+                        let bottomFrame = await captureOneFrame(fallbackTitle: targetTitle, captureMediaRoot: planAMediaRoot)
+                        guard let bottomFrame,
+                              !bottomFrame.frame.bubbles.isEmpty,
+                              isSameChatFrame(bottomFrame) else {
+                            if let extra = bottomFrame?.frame.newlyCreatedMediaPaths {
+                                Self.cleanupDiscardedSessionCrops(createdPaths: extra, retainedMessages: [])
+                            }
+                            stopReason = .windowLost
+                            break
+                        }
+                        Self.cleanupDiscardedSessionCrops(createdPaths: sessionCreatedCropPaths, retainedMessages: [])
+                        sessionCreatedCropPaths = bottomFrame.frame.newlyCreatedMediaPaths
+                        if bottomFrame.frame.isGroup { isGroup = true }
+                        stitcher.reset()
+                        richMediaEnricher.resetForSession()
+                        totalEnrichedLinks = 0
+                        totalUpgradedOrigImages = 0
+                        totalSkippedMedia = bottomFrame.frame.skippedMediaCount
+                        scrolledSteps = 0
+
+                        let recTime = Date()
+                        var recBubbles = bottomFrame.frame.bubbles.map { bubble -> CapturedBubble in
+                            var copy = bubble
+                            copy.timeLabel = MarkdownExporter.resolveCanonicalTimeLabel(bubble.timeLabel, referenceDate: recTime)
+                            return copy
+                        }
+                        if allowPlanB {
+                            let enriched = await richMediaEnricher.enrichFrameBubbles(
+                                recBubbles,
+                                windowID: windowID,
+                                windowFrame: bottomFrame.winFrame,
+                                ownerPID: ownerPID,
+                                attachmentsRoot: enrichAttachmentsRoot,
+                                autoScroller: autoScroller,
+                                recognizer: recognizer,
+                                sessionCreatedCropPaths: sessionCreatedCropPaths,
+                                stitchedMediaPaths: [],
+                                setClipboardSuppressed: setClipboardSuppressed,
+                                markSelfClipboardWrite: markSelfClipboardWrite,
+                                onStatusLabel: { label in
+                                    onProgress?(GrabBackfillProgress(capturedCount: recBubbles.count, targetShortLabel: scope.shortLabel, stepIndex: 0, statusText: label))
+                                }
+                            )
+                            recBubbles = enriched.bubbles
+                            totalEnrichedLinks += enriched.enrichedLinkCount
+                            totalUpgradedOrigImages += enriched.upgradedOriginalImageCount
+                        }
+                        _ = stitcher.ingestFrame(title: targetTitle, isGroup: isGroup, bubbles: recBubbles, preferredGapDirection: .down)
+                        currentDraft = stitcher.buildDraft(source: .ambientOCR, fallbackTitle: targetTitle)
+                        progressCount = currentDraft.nonGapMessageCount
+                        lastHash = bottomFrame.geo.frameHash
+                        lastGeo = bottomFrame.geo
+                        lastWinFrame = bottomFrame.winFrame
+                        lastFrameHashes[windowID] = lastHash
+                        unchangedStreak = 0
+                        onProgress?(GrabBackfillProgress(capturedCount: progressCount, targetShortLabel: scope.shortLabel, stepIndex: 0))
+                        let recSatisfied = Self.isBackfillSatisfied(scope: scope, freshMessages: currentDraft.messages, storedMessages: [])
+                        let recNeedsPeek = recSatisfied && Self.needsGroupBoundarySenderPeek(scope: scope, isGroup: isGroup, messages: currentDraft.messages)
+                        didGroupBoundaryPeek = recNeedsPeek
+                        if recSatisfied && !recNeedsPeek {
+                            stopReason = .targetSatisfied
+                            break
+                        }
+                        continue
+                    }
+
                     currentDraft = stitcher.buildDraft(source: .ambientOCR, fallbackTitle: targetTitle)
-                    progressCount = Self.freshConnectsToStored(fresh: currentDraft.messages, stored: resolvedStoredMessages)
-                        ? Self.mergeUniqueCountMessages(stored: resolvedStoredMessages, captured: currentDraft.messages).count
-                        : currentDraft.nonGapMessageCount
+                    progressCount = currentDraft.nonGapMessageCount
                     onProgress?(GrabBackfillProgress(capturedCount: progressCount, targetShortLabel: scope.shortLabel, stepIndex: step))
 
-                    if Self.isBackfillSatisfied(scope: scope, freshMessages: currentDraft.messages, storedMessages: resolvedStoredMessages) {
+                    if Self.isBackfillSatisfied(scope: scope, freshMessages: currentDraft.messages, storedMessages: []) {
+                        if !didGroupBoundaryPeek && step < maxSteps
+                            && Self.needsGroupBoundarySenderPeek(scope: scope, isGroup: isGroup, messages: currentDraft.messages)
+                        {
+                            didGroupBoundaryPeek = true
+                            continue
+                        }
                         stopReason = .targetSatisfied
                         break
                     }

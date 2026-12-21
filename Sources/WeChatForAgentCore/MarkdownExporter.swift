@@ -650,17 +650,29 @@ public final class MarkdownExporter {
         fresh: [ChatMessage],
         redaction: RedactionOptions = .disabled
     ) -> [ChatMessage] {
+        mergeChronologicalMessagesWithAlignedFresh(stored: stored, fresh: fresh, redaction: redaction).merged
+    }
+
+    /// Chronologically merges freshly captured messages with stored history and ALSO returns the
+    /// placeholder-aligned redacted copy of `fresh` so clipboard bundles and linked `@file` archives
+    /// always share identical `[PHONE_k]` / `[EMAIL_k]` numbering.
+    public static func mergeChronologicalMessagesWithAlignedFresh(
+        stored: [ChatMessage],
+        fresh: [ChatMessage],
+        redaction: RedactionOptions = .disabled
+    ) -> (merged: [ChatMessage], alignedFresh: [ChatMessage]) {
         let storedClean = stored.filter { !$0.isGapMarker }
         let freshClean = fresh.filter { !$0.isGapMarker }
-        guard !freshClean.isEmpty else { return storedClean }
+        guard !freshClean.isEmpty else { return (storedClean, []) }
 
         let exporter = MarkdownExporter()
         if storedClean.isEmpty {
             if redaction.enabled {
                 let draft = ChatSessionDraft(title: "", isGroup: false, source: .ambientOCR, messages: freshClean)
-                return PrivacyRedactor().redact(draft, options: redaction).0.messages
+                let redacted = PrivacyRedactor().redact(draft, options: redaction).0.messages
+                return (redacted, redacted)
             }
-            return freshClean
+            return (freshClean, freshClean)
         }
 
         let effectiveStored: [ChatMessage]
@@ -683,11 +695,12 @@ public final class MarkdownExporter {
             effectiveFresh = freshClean
         }
 
-        return exporter.mergeMessages(
+        let output = exporter.mergeMessages(
             existing: effectiveStored,
             incoming: effectiveFresh,
             alignRedactedPlaceholders: redaction.enabled
-        ).merged
+        )
+        return (output.merged, output.alignedIncoming)
     }
 
     /// Filters chronological messages by `CopyMessageScope`, never leaking unstamped (`timeLabel == nil`)
@@ -932,6 +945,7 @@ public final class MarkdownExporter {
         var merged: [ChatMessage]
         var addedMessages: [ChatMessage]
         var upgradedCount: Int
+        var alignedIncoming: [ChatMessage]
     }
 
     private static let placeholderTokenRE = try! NSRegularExpression(pattern: #"\[([A-Z_]+)_\d+\]"#)
@@ -1018,10 +1032,10 @@ public final class MarkdownExporter {
         let existingReal = existing.filter { !$0.isGapMarker }
         let incomingReal = incoming.filter { !$0.isGapMarker }
         guard !incomingReal.isEmpty else {
-            return MergeOutput(merged: existing, addedMessages: [], upgradedCount: 0)
+            return MergeOutput(merged: existing, addedMessages: [], upgradedCount: 0, alignedIncoming: [])
         }
         guard !existingReal.isEmpty else {
-            return MergeOutput(merged: incoming, addedMessages: incomingReal, upgradedCount: 0)
+            return MergeOutput(merged: incoming, addedMessages: incomingReal, upgradedCount: 0, alignedIncoming: incomingReal)
         }
 
         let existingNorms = existingReal.map {
@@ -1029,6 +1043,19 @@ public final class MarkdownExporter {
         }
         let incomingNorms = incomingReal.map {
             TextSanitizer.normalizeForDedup(alignRedactedPlaceholders ? Self.normalizePlaceholdersForMatch($0.text) : $0.text)
+        }
+
+        func buildEffectiveComparableTimes(_ msgs: [ChatMessage]) -> [String?] {
+            var out: [String?] = []
+            out.reserveCapacity(msgs.count)
+            var current: String? = nil
+            for m in msgs {
+                if let t = m.timeLabel, isComparableFullDate(t) {
+                    current = t
+                }
+                out.append(current)
+            }
+            return out
         }
 
         func msgsMatch(_ a: ChatMessage, _ normA: String, _ b: ChatMessage, _ normB: String, requireTimeCompat: Bool = false) -> Bool {
@@ -1039,12 +1066,15 @@ public final class MarkdownExporter {
                 || aSender.caseInsensitiveCompare(bSender) == .orderedSame
                 || a.sender == "群成员" || b.sender == "群成员"
             guard senderCompatible else { return false }
-            if requireTimeCompat,
-               let ta = a.timeLabel, !ta.isEmpty,
-               let tb = b.timeLabel, !tb.isEmpty,
-               ta != tb
+            if let ta = a.timeLabel, !ta.isEmpty,
+               let tb = b.timeLabel, !tb.isEmpty
             {
-                return false
+                if requireTimeCompat && ta != tb {
+                    return false
+                }
+                if let ma = comparableEpochMinutes(ta), let mb = comparableEpochMinutes(tb), abs(ma - mb) > 120 {
+                    return false
+                }
             }
             if normA == normB { return true }
             // Never fuzzy-match two distinct image attachment paths sharing the same directory prefix!
@@ -1063,7 +1093,8 @@ public final class MarkdownExporter {
                 let ba = baseWithoutURL(a, fallback: normA)
                 let bb = baseWithoutURL(b, fallback: normB)
                 if ba == bb { return true }
-                if min(ba.count, bb.count) >= 10 && diceBigramSimilarity(ba, bb) >= 0.84 {
+                let minB = min(ba.count, bb.count), maxB = max(ba.count, bb.count)
+                if minB >= 10 && minB * 100 >= maxB * 70 && diceBigramSimilarity(ba, bb) >= 0.84 {
                     return true
                 }
             }
@@ -1072,13 +1103,13 @@ public final class MarkdownExporter {
             if shorter.count >= 5 && (longer.hasPrefix(shorter) || longer.hasSuffix(shorter)) {
                 return true
             }
-            if min(normA.count, normB.count) >= 10 && diceBigramSimilarity(normA, normB) >= 0.86 {
+            if shorter.count >= 10 && shorter.count * 100 >= longer.count * 72 && diceBigramSimilarity(normA, normB) >= 0.86 {
                 return true
             }
             return false
         }
 
-        func mergePair(_ old: ChatMessage, _ new: ChatMessage) -> (ChatMessage, Bool) {
+        func mergePair(_ old: ChatMessage, _ new: ChatMessage, allowTimeUpgrade: Bool = true) -> (ChatMessage, Bool) {
             var out = old
             var upgraded = false
             if new.text.count > old.text.count + 1 {
@@ -1093,7 +1124,7 @@ public final class MarkdownExporter {
                 out.sender = new.sender
                 upgraded = true
             }
-            if old.timeLabel == nil, let t = new.timeLabel {
+            if allowTimeUpgrade && old.timeLabel == nil, let t = new.timeLabel {
                 out.timeLabel = t
                 upgraded = true
             }
@@ -1112,14 +1143,23 @@ public final class MarkdownExporter {
                     }
                 }
                 if allOk {
+                    var remap: [String: String] = [:]
+                    if alignRedactedPlaceholders {
+                        for i in 0..<incomingReal.count {
+                            Self.learnPlaceholderRemap(old: existingReal[start + i], new: incomingReal[i], into: &remap)
+                        }
+                    }
+                    let remappedIncoming = alignRedactedPlaceholders
+                        ? Self.applyPlaceholderRemap(remap, to: incomingReal)
+                        : incomingReal
                     var updated = existingReal
                     var upgrades = 0
-                    for i in 0..<incomingReal.count {
-                        let (m, didUpgrade) = mergePair(updated[start + i], incomingReal[i])
+                    for i in 0..<remappedIncoming.count {
+                        let (m, didUpgrade) = mergePair(updated[start + i], remappedIncoming[i])
                         updated[start + i] = m
                         if didUpgrade { upgrades += 1 }
                     }
-                    return MergeOutput(merged: updated, addedMessages: [], upgradedCount: upgrades)
+                    return MergeOutput(merged: updated, addedMessages: [], upgradedCount: upgrades, alignedIncoming: remappedIncoming)
                 }
             }
         }
@@ -1153,7 +1193,7 @@ public final class MarkdownExporter {
                     let tail = Array(remappedIncoming.dropFirst(start + existingReal.count))
                     result.append(contentsOf: tail)
                     let added = Array(remappedIncoming.prefix(start)) + tail
-                    return MergeOutput(merged: result, addedMessages: added, upgradedCount: upgrades)
+                    return MergeOutput(merged: result, addedMessages: added, upgradedCount: upgrades, alignedIncoming: remappedIncoming)
                 }
             }
         }
@@ -1213,7 +1253,7 @@ public final class MarkdownExporter {
                 }
                 let tail = Array(remappedIncoming.dropFirst(appendOverlap))
                 merged.append(contentsOf: tail)
-                return MergeOutput(merged: merged, addedMessages: tail, upgradedCount: upgrades)
+                return MergeOutput(merged: merged, addedMessages: tail, upgradedCount: upgrades, alignedIncoming: remappedIncoming)
             } else {
                 var remap: [String: String] = [:]
                 if alignRedactedPlaceholders {
@@ -1233,41 +1273,382 @@ public final class MarkdownExporter {
                 }
                 let head = Array(remappedIncoming.prefix(remappedIncoming.count - prependOverlap))
                 merged.insert(contentsOf: head, at: 0)
-                return MergeOutput(merged: merged, addedMessages: head, upgradedCount: upgrades)
+                return MergeOutput(merged: merged, addedMessages: head, upgradedCount: upgrades, alignedIncoming: remappedIncoming)
             }
         }
 
-        // 5. Fallback for interleaved notification/OCR batches with slight interior overlap:
-        //    only skip incoming messages matching an existing tail entry at a compatible timestamp.
-        let recentWindowCount = min(existingReal.count, 30)
-        let recentSlice = Array(existingReal.suffix(recentWindowCount))
-        let recentNorms = Array(existingNorms.suffix(recentWindowCount))
-        var genuinelyNew: [ChatMessage] = []
-        for (idx, msg) in incomingReal.enumerated() {
-            let alreadyRecent = zip(recentSlice, recentNorms).contains { eMsg, eNorm in
-                msgsMatch(eMsg, eNorm, msg, incomingNorms[idx], requireTimeCompat: true)
+        let existingEffectiveTimes = buildEffectiveComparableTimes(existingReal)
+        let incomingEffectiveTimes = buildEffectiveComparableTimes(incomingReal)
+
+        func effectiveTimesCompatible(_ eIdx: Int, _ inIdx: Int) -> Bool {
+            if let et = existingEffectiveTimes[eIdx], let it = incomingEffectiveTimes[inIdx], et != it {
+                return false
             }
-            if !alreadyRecent {
-                genuinelyNew.append(msg)
+            return true
+        }
+
+        // 4b. Tail-anchored contiguous backfill (O(M) anchor search, strictly contiguous prefix replacement):
+        //     When the tail of `existing` matches an interior/tail slice of `incoming` (`inStart > 0`),
+        //     splice the contiguous backfill in place without cherry-picking holes out of `existing`
+        //     (preventing chronological teleportation, cross-day anchoring, and duplicate inflation).
+        do {
+            var bestK = 0
+            var bestInStart = -1
+            let eLastIdx = existingReal.count - 1
+            if incomingReal.count >= 2 {
+                // Anchor on `existingReal.last` matching `incomingReal[inLast]` (O(M) scan), then extend backward.
+                for inLast in stride(from: incomingReal.count - 1, through: 1, by: -1) {
+                    guard effectiveTimesCompatible(eLastIdx, inLast),
+                          msgsMatch(existingReal[eLastIdx], existingNorms[eLastIdx], incomingReal[inLast], incomingNorms[inLast], requireTimeCompat: true) else {
+                        continue
+                    }
+                    var k = 1
+                    while eLastIdx - k >= 0 && inLast - k >= 0 {
+                        let eIdx = eLastIdx - k
+                        let inIdx = inLast - k
+                        if effectiveTimesCompatible(eIdx, inIdx)
+                            && msgsMatch(existingReal[eIdx], existingNorms[eIdx], incomingReal[inIdx], incomingNorms[inIdx], requireTimeCompat: true)
+                        {
+                            k += 1
+                        } else {
+                            break
+                        }
+                    }
+                    let inStart = inLast - k + 1
+                    guard inStart > 0 else { continue }
+                    let strongEnough = k >= 2 || incomingNorms[inStart].count >= 8
+                    if strongEnough && k > bestK {
+                        bestK = k
+                        bestInStart = inStart
+                    }
+                }
+            }
+
+            if bestK > 0, bestInStart > 0 {
+                let eStart = existingReal.count - bestK
+                var remap: [String: String] = [:]
+                if alignRedactedPlaceholders {
+                    for i in 0..<bestK {
+                        Self.learnPlaceholderRemap(old: existingReal[eStart + i], new: incomingReal[bestInStart + i], into: &remap)
+                    }
+                }
+                let remappedIncoming = alignRedactedPlaceholders
+                    ? Self.applyPlaceholderRemap(remap, to: incomingReal)
+                    : incomingReal
+                let remappedNorms = remappedIncoming.map {
+                    TextSanitizer.normalizeForDedup(alignRedactedPlaceholders ? Self.normalizePlaceholdersForMatch($0.text) : $0.text)
+                }
+
+                var upgradedOverlap: [ChatMessage] = []
+                upgradedOverlap.reserveCapacity(bestK)
+                var upgrades = 0
+                for i in 0..<bestK {
+                    let (m, didUpgrade) = mergePair(existingReal[eStart + i], remappedIncoming[bestInStart + i])
+                    upgradedOverlap.append(m)
+                    if didUpgrade { upgrades += 1 }
+                }
+
+                var incomingPrefix = Array(remappedIncoming[0..<bestInStart])
+                let incomingPrefixNorms = Array(remappedNorms[0..<bestInStart])
+                let incomingSuffix = Array(remappedIncoming[(bestInStart + bestK)...])
+
+                // Earliest comparable timestamp across the incoming span so we never stamp an older day's time
+                // onto an unstamped entry or delete unrelated earlier messages.
+                let earliestIncomingTime = remappedIncoming.compactMap { m -> String? in
+                    guard let t = m.timeLabel, isComparableFullDate(t) else { return nil }
+                    return t
+                }.min()
+
+                // Walk strictly backward from `eStart - 1` to drop ONLY a contiguous suffix of `existingReal[..<eStart]`
+                // that is verified to be already covered by `incomingPrefix` or is a timestamp-confirmed duplicate of the tail.
+                // Stopping at the very first uncovered item guarantees chronological teleportation is impossible!
+                let scanFloor = max(0, eStart - max(200, remappedIncoming.count * 2))
+                var dropFrom = eStart
+                var matchedIncomingPrefix = Set<Int>()
+                var pendingPrefixUpgrades: [(pIdx: Int, msg: ChatMessage, didUpgrade: Bool)] = []
+
+                for idx in stride(from: eStart - 1, through: scanFloor, by: -1) {
+                    let eMsg = existingReal[idx]
+                    let eNorm = existingNorms[idx]
+
+                    // 1) Check 1-to-1 match against an unused item in `incomingPrefix`
+                    if let pIdx = incomingPrefix.indices.reversed().first(where: { pIdx in
+                        guard !matchedIncomingPrefix.contains(pIdx) else { return false }
+                        let pMsg = incomingPrefix[pIdx]
+                        guard effectiveTimesCompatible(idx, pIdx) else { return false }
+                        let sameExplicitTime = (eMsg.timeLabel != nil && eMsg.timeLabel == pMsg.timeLabel)
+                        guard sameExplicitTime || (eNorm.count >= 6 && existingEffectiveTimes[idx] == incomingEffectiveTimes[pIdx]) else {
+                            return false
+                        }
+                        return msgsMatch(eMsg, eNorm, pMsg, incomingPrefixNorms[pIdx], requireTimeCompat: true)
+                    }) {
+                        matchedIncomingPrefix.insert(pIdx)
+                        let allowCopyTime = incomingPrefix[pIdx].timeLabel == nil
+                            && eMsg.timeLabel.map { t in
+                                guard isComparableFullDate(t) else { return false }
+                                return earliestIncomingTime.map { t <= $0 } ?? true
+                            } ?? false
+                        let (mergedItem, incomingUpgraded) = mergePair(incomingPrefix[pIdx], eMsg, allowTimeUpgrade: allowCopyTime)
+                        let existingUpgraded = incomingUpgraded
+                            || mergedItem.sender != eMsg.sender
+                            || mergedItem.text != eMsg.text
+                            || mergedItem.sharedURL != eMsg.sharedURL
+                            || mergedItem.timeLabel != eMsg.timeLabel
+                        pendingPrefixUpgrades.append((pIdx, mergedItem, existingUpgraded))
+                        dropFrom = idx
+                        continue
+                    }
+
+                    // 2) Or check explicit-timestamp-confirmed repeated tail block duplicate (heals old duplicated tails)
+                    let isExplicitTailDup = (bestInStart..<remappedIncoming.count).contains { rIdx in
+                        guard let et = eMsg.timeLabel, let rt = remappedIncoming[rIdx].timeLabel, et == rt else { return false }
+                        return msgsMatch(eMsg, eNorm, remappedIncoming[rIdx], remappedNorms[rIdx], requireTimeCompat: true)
+                    }
+                    if isExplicitTailDup {
+                        dropFrom = idx
+                        continue
+                    }
+
+                    break
+                }
+
+                for upg in pendingPrefixUpgrades {
+                    incomingPrefix[upg.pIdx] = upg.msg
+                    if upg.didUpgrade { upgrades += 1 }
+                }
+
+                let cleanedPrefix = Array(existingReal[0..<dropFrom])
+                let trulyNewPrefix = incomingPrefix.enumerated().compactMap {
+                    matchedIncomingPrefix.contains($0.offset) ? nil : $0.element
+                }
+                let merged = cleanedPrefix + incomingPrefix + upgradedOverlap + incomingSuffix
+                let aligned = incomingPrefix + upgradedOverlap + incomingSuffix
+                return MergeOutput(
+                    merged: merged,
+                    addedMessages: trulyNewPrefix + incomingSuffix,
+                    upgradedCount: upgrades,
+                    alignedIncoming: aligned
+                )
             }
         }
+
+        // 5. Fallback for interleaved notification/OCR batches or discontinuous scroll views:
+        //    - Scan a wide trailing window (at least 300 messages or 3x incoming length) with effective-time
+        //      section guards so passive flushes >30 msgs never loop-duplicate AND short replies ("收到")
+        //      never collapse across unrelated days or corrupt unstamped historical entries.
+        //    - Align redaction placeholders on matched pairs before upgrading or inserting.
+        //    - Insert genuinely new runs in a single O(N + M) chronological pass (placing leading nil-time
+        //      messages BEFORE the following timestamp rather than after it).
+        let recentWindowCount = min(existingReal.count, max(300, incomingReal.count * 3))
+        let windowStart = existingReal.count - recentWindowCount
+        var usedExisting = Set<Int>()
+        var matchedPairs: [(eIdx: Int, inIdx: Int)] = []
+        var newIndices: [Int] = []
+        var remap: [String: String] = [:]
+
+        for (inIdx, msg) in incomingReal.enumerated() {
+            let inNorm = incomingNorms[inIdx]
+            let inEff = incomingEffectiveTimes[inIdx]
+            var matchedEIdx: Int? = nil
+
+            for eIdx in windowStart..<existingReal.count where !usedExisting.contains(eIdx) {
+                let eEff = existingEffectiveTimes[eIdx]
+                if let et = eEff, let it = inEff, et != it {
+                    continue
+                }
+                // Never match a short reply across an unknown/mismatched timestamp boundary (one nil, one stamped).
+                if (eEff == nil) != (inEff == nil) && inNorm.count < 8 {
+                    continue
+                }
+                if msgsMatch(existingReal[eIdx], existingNorms[eIdx], msg, inNorm, requireTimeCompat: true) {
+                    matchedEIdx = eIdx
+                    break
+                }
+            }
+
+            if let eIdx = matchedEIdx {
+                usedExisting.insert(eIdx)
+                matchedPairs.append((eIdx, inIdx))
+                if alignRedactedPlaceholders {
+                    Self.learnPlaceholderRemap(old: existingReal[eIdx], new: msg, into: &remap)
+                }
+            } else {
+                newIndices.append(inIdx)
+            }
+        }
+
+        let remappedIncoming = alignRedactedPlaceholders
+            ? Self.applyPlaceholderRemap(remap, to: incomingReal)
+            : incomingReal
+
+        var merged = existingReal
+        var upgrades = 0
+        // Precompute the earliest comparable timestamp strictly AFTER each index in `existingReal`
+        // so we never stamp a later timestamp onto an earlier unstamped archive entry.
+        var nextComparableTimeAfter = [String?](repeating: nil, count: existingReal.count)
+        var rollingMinAfter: String? = nil
+        for i in stride(from: existingReal.count - 1, through: 0, by: -1) {
+            nextComparableTimeAfter[i] = rollingMinAfter
+            if let t = existingReal[i].timeLabel, isComparableFullDate(t) {
+                if let cur = rollingMinAfter {
+                    if t < cur { rollingMinAfter = t }
+                } else {
+                    rollingMinAfter = t
+                }
+            }
+        }
+
+        for (eIdx, inIdx) in matchedPairs {
+            let incomingMsg = remappedIncoming[inIdx]
+            let allowTimeStamp: Bool = {
+                guard merged[eIdx].timeLabel == nil, let t = incomingMsg.timeLabel, isComparableFullDate(t) else {
+                    return merged[eIdx].timeLabel == nil && incomingMsg.timeLabel != nil
+                }
+                if let prevEff = existingEffectiveTimes[eIdx], t < prevEff { return false }
+                if let nextMin = nextComparableTimeAfter[eIdx], t > nextMin { return false }
+                return true
+            }()
+            let (updated, didUpgrade) = mergePair(merged[eIdx], incomingMsg, allowTimeUpgrade: allowTimeStamp)
+            if didUpgrade {
+                merged[eIdx] = updated
+                upgrades += 1
+            }
+        }
+
+        let genuinelyNew = newIndices.map { remappedIncoming[$0] }
         guard !genuinelyNew.isEmpty else {
-            return MergeOutput(merged: existingReal, addedMessages: [], upgradedCount: 0)
+            return MergeOutput(merged: merged, addedMessages: [], upgradedCount: upgrades, alignedIncoming: remappedIncoming)
         }
 
-        let existingFirst = existingReal.compactMap(\.timeLabel).first
-        let incomingLast = genuinelyNew.compactMap(\.timeLabel).last
-        if let eFirst = existingFirst, let iLast = incomingLast,
-           isComparableFullDate(eFirst), isComparableFullDate(iLast),
-           iLast < eFirst
-        {
-            return MergeOutput(merged: genuinelyNew + existingReal, addedMessages: genuinelyNew, upgradedCount: 0)
+        // Partition `genuinelyNew` into chronological runs:
+        // - Leading unstamped messages immediately preceding a stamped message at `T` anchor `.beforeTime(T)`.
+        // - Stamped messages at `T` (and any immediately following unstamped messages) anchor `.afterTime(T)`.
+        // - Purely unstamped batches anchor `.end`.
+        enum RunAnchor {
+            case beforeTime(String)
+            case afterTime(String)
+            case end
         }
-        return MergeOutput(merged: existingReal + genuinelyNew, addedMessages: genuinelyNew, upgradedCount: 0)
+        struct TimeRun {
+            var anchor: RunAnchor
+            var messages: [ChatMessage]
+        }
+
+        var runs: [TimeRun] = []
+        var leadingUnstamped: [ChatMessage] = []
+        for msg in genuinelyNew {
+            let compTime = msg.timeLabel.flatMap { isComparableFullDate($0) ? $0 : nil }
+            if let t = compTime {
+                if !leadingUnstamped.isEmpty {
+                    runs.append(TimeRun(anchor: .beforeTime(t), messages: leadingUnstamped))
+                    leadingUnstamped.removeAll(keepingCapacity: true)
+                }
+                if case .afterTime(let lastT) = runs.last?.anchor, lastT == t {
+                    runs[runs.count - 1].messages.append(msg)
+                } else {
+                    runs.append(TimeRun(anchor: .afterTime(t), messages: [msg]))
+                }
+            } else if !runs.isEmpty {
+                runs[runs.count - 1].messages.append(msg)
+            } else {
+                leadingUnstamped.append(msg)
+            }
+        }
+        if !leadingUnstamped.isEmpty {
+            runs.append(TimeRun(anchor: .end, messages: leadingUnstamped))
+        }
+
+        // Single-pass O(N + M) chronological insertion via precomputed comparable timestamps (zero regex).
+        let mergedCompTimes: [String?] = merged.map { m in
+            guard let t = m.timeLabel, isComparableFullDate(t) else { return nil }
+            return t
+        }
+        let hasAnyExistingTime = mergedCompTimes.contains { $0 != nil }
+
+        var buckets = [[ChatMessage]](repeating: [], count: merged.count + 1)
+        for run in runs {
+            let slot: Int
+            switch run.anchor {
+            case .end:
+                slot = merged.count
+            case .beforeTime(let anchor):
+                if !hasAnyExistingTime {
+                    slot = merged.count
+                } else if let firstGE = mergedCompTimes.firstIndex(where: { $0 != nil && $0! >= anchor }) {
+                    slot = firstGE
+                } else {
+                    slot = merged.count
+                }
+            case .afterTime(let anchor):
+                if !hasAnyExistingTime {
+                    slot = merged.count
+                } else if let lastLE = mergedCompTimes.lastIndex(where: { $0 != nil && $0! <= anchor }) {
+                    var insertAt = lastLE + 1
+                    while insertAt < merged.count && mergedCompTimes[insertAt] == nil {
+                        insertAt += 1
+                    }
+                    slot = insertAt
+                } else {
+                    slot = 0
+                }
+            }
+            buckets[slot].append(contentsOf: run.messages)
+        }
+
+        var assembled: [ChatMessage] = []
+        assembled.reserveCapacity(merged.count + genuinelyNew.count)
+        for idx in 0..<merged.count {
+            if !buckets[idx].isEmpty {
+                assembled.append(contentsOf: buckets[idx])
+            }
+            assembled.append(merged[idx])
+        }
+        if !buckets[merged.count].isEmpty {
+            assembled.append(contentsOf: buckets[merged.count])
+        }
+
+        return MergeOutput(
+            merged: assembled,
+            addedMessages: genuinelyNew,
+            upgradedCount: upgrades,
+            alignedIncoming: remappedIncoming
+        )
     }
 
+    /// O(1) ASCII validator for canonical comparable full timestamps (`YYYY-MM-DD HH:mm...`).
     private func isComparableFullDate(_ label: String) -> Bool {
-        label.range(of: #"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}"#, options: .regularExpression) != nil
+        comparableEpochMinutes(label) != nil
+    }
+
+    /// O(1) allocation-free parser for `YYYY-MM-DD HH:mm...` into exact civil minutes since 1970-01-01.
+    private func comparableEpochMinutes(_ label: String) -> Int? {
+        let u = Array(label.utf8)
+        guard u.count >= 16 else { return nil }
+        @inline(__always) func digit(_ b: UInt8) -> Int? { (b >= 48 && b <= 57) ? Int(b - 48) : nil }
+        guard u[4] == 45, u[7] == 45, (u[10] == 32 || u[10] == 9), u[13] == 58,
+              let y0 = digit(u[0]), let y1 = digit(u[1]), let y2 = digit(u[2]), let y3 = digit(u[3]),
+              let m0 = digit(u[5]), let m1 = digit(u[6]),
+              let d0 = digit(u[8]), let d1 = digit(u[9]),
+              let h0 = digit(u[11]), let h1 = digit(u[12]),
+              let n0 = digit(u[14]), let n1 = digit(u[15]) else {
+            return nil
+        }
+        let yRaw = y0 * 1000 + y1 * 100 + y2 * 10 + y3
+        let mRaw = m0 * 10 + m1
+        let dRaw = d0 * 10 + d1
+        let hour = h0 * 10 + h1
+        let minute = n0 * 10 + n1
+        guard mRaw >= 1 && mRaw <= 12 && dRaw >= 1 && dRaw <= 31 && hour <= 23 && minute <= 59 else {
+            return nil
+        }
+        // Civil days from 1970-01-01 (Howard Hinnant algorithm)
+        let y = yRaw - (mRaw <= 2 ? 1 : 0)
+        let era = (y >= 0 ? y : y - 399) / 400
+        let yoe = y - era * 400
+        let doy = (153 * (mRaw + (mRaw > 2 ? -3 : 9)) + 2) / 5 + dRaw - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        let days = era * 146_097 + doe - 719_468
+        return days * 1440 + hour * 60 + minute
     }
 
     private func diceBigramSimilarity(_ a: String, _ b: String) -> Double {

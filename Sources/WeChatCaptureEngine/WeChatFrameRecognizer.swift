@@ -453,6 +453,10 @@ public final class WeChatFrameRecognizer: Sendable {
             let q3 = lumas[(lumas.count * 3) / 4]
             let iqrSpread = q3 - q1
 
+            // Keep Light Mode canvas tolerance tight (±3) so #FFFFFF (255) cards on #FAFAFA (250) stay `.peerBubble`;
+            // Dark Mode peer bubbles start at canvas+8, so ±4 safely tolerates anti-aliased small gray nicknames.
+            let canvasLumaTol = canvasLuma <= 70 ? 4 : 3
+
             // Link/article cards often have clean uniform bubble padding on one side and a colorful thumbnail
             // or neutral icon on the opposite side; group sender labels sit right beside a colorful peer avatar
             // on the left with pure uniform canvas on the right + top/bottom. Match `iqrSpread > 12` to `fillTol = 7`.
@@ -474,8 +478,8 @@ public final class WeChatFrameRecognizer: Sendable {
                 if rightSamples.count == 3 {
                     let rLumas = rightSamples.map(\.luma).sorted()
                     let rChromas = rightSamples.map(\.chroma).sorted()
-                    if (rLumas[2] - rLumas[0]) <= 8, rChromas[1] <= 12, abs(rLumas[1] - canvasLuma) <= 3 {
-                        let canvasVert = vertSamples.filter { $0.chroma <= 12 && abs($0.luma - canvasLuma) <= 4 }.count
+                    if (rLumas[2] - rLumas[0]) <= 8, rChromas[1] <= 12, abs(rLumas[1] - canvasLuma) <= canvasLumaTol {
+                        let canvasVert = vertSamples.filter { $0.chroma <= 12 && abs($0.luma - canvasLuma) <= max(4, canvasLumaTol) }.count
                         if canvasVert >= 2 {
                             return (.canvas, nil)
                         }
@@ -485,7 +489,7 @@ public final class WeChatFrameRecognizer: Sendable {
             }
 
             // Bare chat canvas background (used for centered timestamps & group sender names above bubbles).
-            if abs(medLuma - canvasLuma) <= 3 {
+            if abs(medLuma - canvasLuma) <= canvasLumaTol {
                 let colorfulSides = allSamples.filter { $0.chroma > 35 }.count
                 if colorfulSides >= 2 { return (.nonBubble, nil) }
                 return (.canvas, nil)
@@ -1737,6 +1741,7 @@ public final class WeChatFrameRecognizer: Sendable {
             detectMediaRegions: captureMediaRoot != nil
         )
 
+        let effectiveIsGroup = isGroup || diag.inferredIsGroup
         var combined = diag.positionedBubbles
         var newlyCreatedMediaPaths = Set<String>()
         if let mediaRoot = captureMediaRoot, !diag.mediaItems.isEmpty {
@@ -1763,7 +1768,7 @@ public final class WeChatFrameRecognizer: Sendable {
                 }
                 let bubble = CapturedBubble(
                     side: item.region.side,
-                    senderLabel: item.senderLabel,
+                    senderLabel: effectiveIsGroup ? item.senderLabel : nil,
                     text: MediaAttachmentStore.formatImageBubbleText(fileURL: saved.url),
                     timeLabel: item.timeLabel,
                     isGreen: false,
@@ -1786,7 +1791,7 @@ public final class WeChatFrameRecognizer: Sendable {
 
         return RecognizedChatFrame(
             title: displayTitle,
-            isGroup: isGroup,
+            isGroup: effectiveIsGroup,
             bubbles: bubbles,
             paneLeft: paneLeft,
             paneRight: resolvedPaneRight,
@@ -2639,6 +2644,7 @@ public final class WeChatFrameRecognizer: Sendable {
         let positionedBubbles: [(sortY: Double, bubble: CapturedBubble)]
         let skippedMediaCount: Int
         let mediaItems: [MediaItemContext]
+        let inferredIsGroup: Bool
     }
 
     private func buildBubblesWithDiagnostics(
@@ -2703,7 +2709,7 @@ public final class WeChatFrameRecognizer: Sendable {
                 }
                 guard !hasEmoji else { continue }
                 let pt = raw.h * logicalHeightPt
-                guard pt >= 13.0 && pt <= 36.0 else { continue }
+                guard pt >= 13.0 && pt <= 42.0 else { continue }
                 if let c = raw.container, !raw.isGreen {
                     if c.hasNestedNeutralZone || c.hasInteriorGreen || c.hasInteriorHDivider || c.hasInteriorVLine {
                         continue
@@ -2721,7 +2727,7 @@ public final class WeChatFrameRecognizer: Sendable {
             guard !chosen.isEmpty else { return 0.0 }
             chosen.sort()
             let median = chosen[chosen.count / 2]
-            return min(36.0, max(14.0, median))
+            return min(40.0, max(14.0, median))
         }()
 
         var skippedMediaBands = Set<Int>()
@@ -2880,21 +2886,38 @@ public final class WeChatFrameRecognizer: Sendable {
         }
 
         var working: [WorkingBubble] = []
-        var pendingSender: (text: String, y: Double, fromCanvas: Bool)? = nil
+        var pendingSender: (text: String, y: Double, xLeftPt: Double, fromCanvas: Bool)? = nil
         var currentTimeDivider: String? = nil
         var sawTimeDivider = false
         var timeDividerEvents: [(yNorm: Double, label: String)] = []
-        var canvasSenderEvents: [(yNorm: Double, label: String)] = []
+        var canvasSenderEvents: [(yNorm: Double, xLeftPt: Double, label: String)] = []
         var excludedYRanges: [(yT: Int, yB: Int)] = []
+        var senderExcludedYRanges: [(yT: Int, yB: Int)] = []
         let puncChars = CharacterSet(charactersIn: "。？！?!，,")
+        // Scale group sender nickname ceiling proportionally to the chat's actual body text height so
+        // macOS WeChat's Font Size slider (where body is 26-36pt and real nicknames with Latin descenders
+        // or underscores can reach ~0.90-1.00x of tight CJK body height) never drops group member names as
+        // "meme stickers", while still rejecting bold transparent stickers (>= 1.4x body height, e.g. 28-50pt).
+        let maxSenderLinePt: Double = {
+            if refBodyLinePt >= 16.0 {
+                return min(34.0, max(21.0, refBodyLinePt * 1.02))
+            } else if refBodyLinePt > 0.0 {
+                return 21.0
+            }
+            return 25.5
+        }()
 
-        func recordExcludedObsY(_ ln: ObsItem) {
-            guard let rgba, rgba.area.height > 1e-6 else { return }
+        func obsYRangePx(_ ln: ObsItem) -> (yT: Int, yB: Int)? {
+            guard let rgba, rgba.area.height > 1e-6 else { return nil }
             let localTop = (ln.y + ln.h - Double(rgba.area.minY)) / Double(rgba.area.height)
             let localBot = (ln.y - Double(rgba.area.minY)) / Double(rgba.area.height)
             let pyT = max(0, min(rgba.height - 1, Int((1.0 - localTop) * Double(rgba.height))))
             let pyB = max(pyT, min(rgba.height - 1, Int((1.0 - localBot) * Double(rgba.height))))
-            excludedYRanges.append((pyT, pyB))
+            return (pyT, pyB)
+        }
+
+        func recordExcludedObsY(_ ln: ObsItem) {
+            if let r = obsYRangePx(ln) { excludedYRanges.append(r) }
         }
 
         for ln in lines {
@@ -2926,32 +2949,45 @@ public final class WeChatFrameRecognizer: Sendable {
             }
 
             // When RGBA surface classification is active:
-            // - `.canvas` lines can ONLY serve as small group sender labels (<= 21pt) directly above a peer bubble.
-            // - System notices ("拍了拍", "撤回了一条消息", "加入了群聊") and big transparent meme stickers (> 21pt)
-            //   must NEVER become a fake sender name for the next message!
+            // - `.canvas` lines can ONLY serve as group sender labels (scaled to `maxSenderLinePt`) directly
+            //   above a peer bubble in the peer-nickname column.
+            // - System notices ("拍了拍", "撤回了一条消息", "加入了群聊") and big transparent meme stickers
+            //   (`> maxSenderLinePt`) must NEVER become a fake sender name for the next message!
             if hasSurfaceInfo && ln.surface == .canvas {
+                let lowerTxt = txt.lowercased()
                 let isSystemCanvasNotice = TextSanitizer.isSystemOrStickerNoise(txt)
                     || txt.contains("撤回了一条消息")
                     || txt.contains("拍了拍")
                     || txt.contains("加入了群聊")
+                    || txt.contains("邀请") && txt.contains("群聊")
+                    || txt.contains("修改群名为")
+                    || txt.contains("开启了朋友验证")
                     || txt.contains("以下为新消息")
                 if isSystemCanvasNotice {
                     recordExcludedObsY(ln)
                     pendingSender = nil
                     continue
                 }
-                if isGroup && relLeft <= 0.24 && txt.count <= 24 && linePt <= 21.0
-                    && txt.rangeOfCharacter(from: puncChars) == nil && !txt.contains("http")
+                let xFromPaneLeftPt = (ln.x - paneLeft) * logicalWidthPt
+                // Strict point-based left peer-nickname column (36..128pt right of sidebar) prevents wide-window
+                // centered system notices from ever registering as fake sender labels.
+                let isInPeerNicknameColumn = xFromPaneLeftPt >= 36.0 && xFromPaneLeftPt <= 128.0
+                let looksLikeProseSentence = txt.count > 18 && txt.contains("。")
+                let containsURL = lowerTxt.contains("http://") || lowerTxt.contains("https://")
+                if isInPeerNicknameColumn && txt.count <= 40 && linePt <= maxSenderLinePt
+                    && !looksLikeProseSentence && !containsURL
                 {
                     let cleanedSender = TextSanitizer.singleLine(txt)
                         .trimmingCharacters(in: CharacterSet(charactersIn: "'’‘`·•|"))
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     if !cleanedSender.isEmpty {
-                        pendingSender = (cleanedSender, ln.y, true)
-                        canvasSenderEvents.append((ln.y, cleanedSender))
-                        recordExcludedObsY(ln)
+                        pendingSender = (cleanedSender, ln.y, xFromPaneLeftPt, true)
+                        canvasSenderEvents.append((ln.y, xFromPaneLeftPt, cleanedSender))
+                        if let r = obsYRangePx(ln) {
+                            senderExcludedYRanges.append(r)
+                        }
                     }
-                } else if linePt > 21.0 {
+                } else if linePt > maxSenderLinePt {
                     pendingSender = nil
                     skippedMediaBands.insert(Int((ln.y * 12.0).rounded()))
                 }
@@ -3034,7 +3070,8 @@ public final class WeChatFrameRecognizer: Sendable {
                 && pendingSender == nil
                 && (working.isEmpty || working.last!.side != .peer || (working.last!.yBottom - (ln.y + ln.h)) > max(0.032, ln.h * 1.9))
             {
-                pendingSender = (TextSanitizer.singleLine(txt), ln.y, false)
+                let xFromPaneLeftPt = (ln.x - paneLeft) * logicalWidthPt
+                pendingSender = (TextSanitizer.singleLine(txt), ln.y, xFromPaneLeftPt, false)
                 continue
             }
 
@@ -3058,11 +3095,14 @@ public final class WeChatFrameRecognizer: Sendable {
 
             if var prev = working.last, prev.side == side, prev.isGreen == ln.isGreen,
                prev.timeLabel == currentTimeDivider,
-               pendingSender == nil,
+               (pendingSender == nil || (!isGroup && sameContainerAsPrev)),
                (prev.yBottom - yTop) >= minGap,
                (prev.yBottom - yTop) <= effectiveMaxGap,
                !(rgba?.hasBubbleGap(prevBox: prev.lastBox, nextBox: lineBox, isGreen: ln.isGreen) ?? false)
             {
+                if !isGroup && sameContainerAsPrev {
+                    pendingSender = nil
+                }
                 prev.lines.append(txt)
                 prev.lineBoxes.append(lineBox)
                 prev.lineHeightsPt.append(linePt)
@@ -3080,7 +3120,23 @@ public final class WeChatFrameRecognizer: Sendable {
             } else {
                 var senderLbl: String? = nil
                 if let p = pendingSender {
-                    if side == .peer && (p.y - yTop) <= 0.065 && (p.y - yTop) >= -0.005 {
+                    let bubbleTextLeftPt = (ln.x - paneLeft) * logicalWidthPt
+                    let senderAttachesToPeer: Bool = {
+                        guard side == .peer else { return false }
+                        if hasSurfaceInfo, let rgba, let c = ln.container, rgba.height > 0 {
+                            let containerTopVisionY = Double(rgba.area.minY) + (1.0 - Double(c.boxT) / Double(rgba.height)) * Double(rgba.area.height)
+                            let containerGapPt = (p.y - containerTopVisionY) * logicalHeightPt
+                            let containerLeftPt = Double(c.boxL) / max(1.0, c.displayScale)
+                            let horizAligned = abs(p.xLeftPt - containerLeftPt) <= 34.0 || abs(p.xLeftPt - bubbleTextLeftPt) <= 38.0
+                            let maxContainerGapPt = max(28.0, refBodyLinePt * 1.15)
+                            return containerGapPt >= -6.0 && containerGapPt <= maxContainerGapPt && horizAligned
+                        }
+                        let textGapPt = (p.y - yTop) * logicalHeightPt
+                        let maxTextGapPt = max(48.0, refBodyLinePt * 2.1)
+                        let horizAligned = !hasSurfaceInfo || abs(p.xLeftPt - bubbleTextLeftPt) <= 42.0
+                        return textGapPt >= -6.0 && textGapPt <= maxTextGapPt && horizAligned
+                    }()
+                    if senderAttachesToPeer {
                         senderLbl = p.text
                     } else if !p.fromCanvas {
                         // Only flush unattached buffered text when we lacked surface info; canvas-only text
@@ -3129,11 +3185,11 @@ public final class WeChatFrameRecognizer: Sendable {
             if greenCount == 0 && !sawTimeDivider && selfCount == 0 && working.count >= 4 {
                 let avgRelW = working.reduce(0.0) { $0 + $1.maxRelWidth } / Double(working.count)
                 if avgRelW > 0.65 {
-                    return BuildBubblesDiagnostics(positionedBubbles: [], skippedMediaCount: skippedMediaBands.count, mediaItems: [])
+                    return BuildBubblesDiagnostics(positionedBubbles: [], skippedMediaCount: skippedMediaBands.count, mediaItems: [], inferredIsGroup: false)
                 }
             }
         } else if !detectMediaRegions {
-            return BuildBubblesDiagnostics(positionedBubbles: [], skippedMediaCount: skippedMediaBands.count, mediaItems: [])
+            return BuildBubblesDiagnostics(positionedBubbles: [], skippedMediaCount: skippedMediaBands.count, mediaItems: [], inferredIsGroup: false)
         }
 
         // Point-scaled edge-clip threshold (~13pt) so tall 1300pt displays never false-positive `isTopClipped`
@@ -3277,13 +3333,12 @@ public final class WeChatFrameRecognizer: Sendable {
             return lefts[lefts.count / 2]
         }()
 
-        var occupiedBoxes: [(boxL: Int, boxR: Int, boxT: Int, boxB: Int)] = []
-        var positionedBubbles: [(sortY: Double, bubble: CapturedBubble)] = []
-        positionedBubbles.reserveCapacity(surviving.count)
-
+        // Run Pass 2's indented-screenshot filter BEFORE inferring group membership so a group-chat
+        // screenshot posted inside a 1-on-1 DM can NEVER flip the DM into `inferredIsGroup = true`!
+        var filteredSurviving: [(bubble: WorkingBubble, body: String)] = []
+        filteredSurviving.reserveCapacity(surviving.count)
         for item in surviving {
             let b = item.bubble
-            let body = item.body
             if let c = b.container, b.side == .peer, !b.isGreen, !b.isQuoteChip, let colL = peerColumnLeftPt {
                 let boxLeftPt = Double(c.boxL) / max(1.0, c.displayScale)
                 if boxLeftPt >= colL + 18.0 {
@@ -3292,6 +3347,26 @@ public final class WeChatFrameRecognizer: Sendable {
                     continue
                 }
             }
+            filteredSurviving.append(item)
+        }
+
+        // Infer group membership even when a long group header truncated "(N)" off the right edge:
+        // macOS WeChat ONLY renders canvas sender nicknames above peer bubbles in group chats.
+        // Require >= 2 distinct labeled peer bubbles AFTER screenshot filtering so DMs stay immune.
+        let matchedPeerSenderCount = filteredSurviving.filter { $0.bubble.side == .peer && !($0.bubble.senderLabel ?? "").isEmpty }.count
+        let inferredIsGroup = !isGroup && hasSurfaceInfo && matchedPeerSenderCount >= 2
+        let effectiveIsGroup = isGroup || inferredIsGroup
+        if effectiveIsGroup {
+            excludedYRanges.append(contentsOf: senderExcludedYRanges)
+        }
+
+        var occupiedBoxes: [(boxL: Int, boxR: Int, boxT: Int, boxB: Int)] = []
+        var positionedBubbles: [(sortY: Double, bubble: CapturedBubble)] = []
+        positionedBubbles.reserveCapacity(filteredSurviving.count)
+
+        for item in filteredSurviving {
+            let b = item.bubble
+            let body = item.body
 
             let winRect: CGRect?
             if let rgba, let c = b.container {
@@ -3313,7 +3388,7 @@ public final class WeChatFrameRecognizer: Sendable {
             let sortY = winRect.map { Double($0.minY) } ?? (1.0 - b.yTop)
             let bubble = CapturedBubble(
                 side: b.side,
-                senderLabel: b.senderLabel,
+                senderLabel: effectiveIsGroup ? b.senderLabel : nil,
                 text: body,
                 timeLabel: b.timeLabel,
                 isGreen: b.isGreen,
@@ -3334,16 +3409,21 @@ public final class WeChatFrameRecognizer: Sendable {
                 excludedYRanges: excludedYRanges,
                 droppedMediaBoxes: droppedMediaBoxes
             )
+            let maxMediaSenderGapPt = max(38.0, refBodyLinePt * 1.65)
             for region in detected {
                 // Inherit the nearest time divider visually above this image bubble (higher Vision Y).
                 let timeLbl = timeDividerEvents
                     .filter { $0.yNorm >= region.visionYTop - 0.005 }
                     .min(by: { $0.yNorm < $1.yNorm })?.label
-                // In group chats, inherit a canvas sender label directly above a peer image bubble.
+                // In group chats, inherit a horizontally aligned canvas sender label directly above a peer image bubble.
                 let senderLbl: String?
-                if isGroup && region.side == .peer {
+                if effectiveIsGroup && region.side == .peer {
+                    let regionLeftPt = Double(region.boxL) / max(1.0, rgba.displayScale)
                     senderLbl = canvasSenderEvents
-                        .filter { $0.yNorm >= region.visionYTop - 0.005 && ($0.yNorm - region.visionYTop) <= 0.065 }
+                        .filter {
+                            let gapPt = ($0.yNorm - region.visionYTop) * logicalHeightPt
+                            return gapPt >= -6.0 && gapPt <= maxMediaSenderGapPt && abs($0.xLeftPt - regionLeftPt) <= 38.0
+                        }
                         .min(by: { $0.yNorm < $1.yNorm })?.label
                 } else {
                     senderLbl = nil
@@ -3355,7 +3435,8 @@ public final class WeChatFrameRecognizer: Sendable {
         return BuildBubblesDiagnostics(
             positionedBubbles: positionedBubbles,
             skippedMediaCount: skippedMediaBands.count,
-            mediaItems: mediaItems
+            mediaItems: mediaItems,
+            inferredIsGroup: inferredIsGroup
         )
     }
 }

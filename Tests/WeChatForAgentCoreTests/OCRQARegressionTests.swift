@@ -2505,4 +2505,275 @@ final class OCRQARegressionTests: XCTestCase {
             XCTAssertTrue(regionsWithDrop.contains(where: { $0.isTopClipped && $0.side == .peer }), "[\(tag)] expected top-clipped dropped screenshot region")
         }
     }
+
+    // MARK: - 6. Enlarged-Font Group Nicknames, Bottom-Seek Calibration & Anti-Duplication Merge
+
+    func testEnlargedFontGroupChatPreservesScaledNicknamesPunctuationAndTruncatedHeaderInference() throws {
+        // Real macOS WeChat 4.2.1 with enlarged Font Size slider (body ~26-30pt, group nicknames ~20-24pt)
+        // in Dark Mode & Light Mode, including bilingual names, nickname punctuation ("!"), and a truncated
+        // header lacking "(N)". All peer bubbles must keep real nicknames while huge stickers stay rejected.
+        let rec = WeChatFrameRecognizer()
+        for (tag, theme, headerTitle) in [
+            ("DarkZoomedNamed", QATheme.wechat421Dark, "架构讨论组 (12)"),
+            ("LightZoomedTruncated", QATheme.wechat421Light, "这是一个超长群名被截断"),
+        ] {
+            let cfg = RenderConfig(
+                title: headerTitle,
+                theme: theme,
+                scale: 2.0,
+                logicalWidth: 1400,
+                logicalHeight: 960,
+                sidebarWidth: 320,
+                headerHeight: 66,
+                inputHeight: 160
+            )
+            let img = renderWindow(cfg) { d in
+                let nickFont = NSFont.systemFont(ofSize: 21)
+                let bodyFont = NSFont.systemFont(ofSize: 27)
+                var y = cfg.headerHeight + 24
+
+                func drawZoomedPeer(sender: String, body: String) {
+                    let avRect = d.topRect(d.paneX + 16, y, 40, 40)
+                    NSColor(srgbRed: 0.30, green: 0.52, blue: 0.78, alpha: 1).setFill()
+                    NSBezierPath(roundedRect: avRect, xRadius: 6, yRadius: 6).fill()
+
+                    (sender as NSString).draw(
+                        in: d.topRect(d.paneX + 64, y, 360, 28),
+                        withAttributes: [.font: nickFont, .foregroundColor: theme.mutedText]
+                    )
+                    y += 32
+
+                    let attrs: [NSAttributedString.Key: Any] = [.font: bodyFont, .foregroundColor: theme.peerText]
+                    let sz = (body as NSString).size(withAttributes: attrs)
+                    let bW = sz.width + 28
+                    let bH = sz.height + 22
+                    theme.peerBubbleBG.setFill()
+                    NSBezierPath(roundedRect: d.topRect(d.paneX + 64, y, bW, bH), xRadius: 8, yRadius: 8).fill()
+                    (body as NSString).draw(
+                        in: d.topRect(d.paneX + 78, y + 11, sz.width + 8, sz.height + 4),
+                        withAttributes: attrs
+                    )
+                    y += bH + 22
+                }
+
+                drawZoomedPeer(sender: "Alice Chen", body: "今天把群昵称放大字号测一下")
+                drawZoomedPeer(sender: "产品小明！", body: "带感叹号的昵称也要保留")
+
+                // Giant bold transparent sticker (> 36pt) directly on canvas -> must NEVER become a fake sender!
+                ("冲鸭" as NSString).draw(
+                    in: d.topRect(d.paneX + 68, y, 140, 52),
+                    withAttributes: [.font: NSFont.boldSystemFont(ofSize: 40), .foregroundColor: theme.peerText]
+                )
+                y += 58
+
+                drawZoomedPeer(sender: "研发_Bob", body: "第三条消息确认大字号识别正常")
+            }
+
+            let geo = rec.inspectGeometryAndHash(
+                cgImage: img,
+                windowFrameWidth: cfg.logicalWidth,
+                windowFrameHeight: cfg.logicalHeight,
+                windowTitle: "微信"
+            )
+            let frame = try XCTUnwrap(rec.recognizeFrame(
+                cgImage: img,
+                paneLeft: geo.paneLeft,
+                paneRight: geo.paneRight,
+                headerBottom: geo.headerBottom,
+                inputFloor: geo.inputFloor,
+                frameHash: geo.frameHash,
+                windowTitleHint: nil,
+                fallbackSessionTitle: nil,
+                windowFrameSize: CGSize(width: cfg.logicalWidth, height: cfg.logicalHeight)
+            ))
+
+            XCTAssertTrue(frame.isGroup, "[\(tag)] should recognize/infer group membership")
+            XCTAssertEqual(frame.bubbles.count, 3, "[\(tag)] expected 3 peer bubbles, got: \(frame.bubbles.map { "[\($0.senderLabel ?? "-")] \($0.text)" })")
+            XCTAssertEqual(frame.bubbles[0].senderLabel, "Alice Chen", "[\(tag)] enlarged bilingual nickname must be preserved")
+            XCTAssertTrue(frame.bubbles[1].senderLabel?.contains("产品小明") == true, "[\(tag)] nickname with punctuation must be preserved, got: \(frame.bubbles[1].senderLabel ?? "nil")")
+            XCTAssertEqual(frame.bubbles[2].senderLabel, "研发_Bob", "[\(tag)] 3rd enlarged nickname must be preserved and not overwritten by big sticker")
+            XCTAssertFalse(frame.bubbles.contains { $0.senderLabel == "冲鸭" || $0.text.contains("冲鸭") }, "[\(tag)] giant transparent sticker must not leak")
+        }
+    }
+
+    @MainActor
+    func testAutoScrollerBottomSeekCalibrationAndGroupBoundaryPeek() {
+        let scroller = AutoScroller()
+        scroller.resetForSession()
+
+        // StepContext provides fast bottom-seek step size >= 420px
+        let ctx = AutoScroller.StepContext(
+            windowFrame: CGRect(x: 0, y: 0, width: 1200, height: 800),
+            paneLeft: 0.25,
+            inputFloor: 0.18
+        )
+        XCTAssertGreaterThanOrEqual(ctx.bottomSeekStepPixels, 420)
+
+        // Downward probe producing `.gapDown` must NOT prematurely lock calibration
+        XCTAssertEqual(scroller.observeBottomSeekStitchDirection(.gapDown), .movedUnknown)
+        XCTAssertFalse(scroller.hasCalibratedDirection)
+        XCTAssertFalse(scroller.isInvertedSign)
+
+        // Downward probe that accidentally moved `.up` flips sign & locks calibration
+        XCTAssertEqual(scroller.observeBottomSeekStitchDirection(.up), .movedUpFlippedSign)
+        XCTAssertTrue(scroller.hasCalibratedDirection)
+        XCTAssertTrue(scroller.isInvertedSign)
+
+        // Fresh session: downward probe moving `.down` locks calibration without flipping
+        scroller.resetForSession()
+        XCTAssertEqual(scroller.observeBottomSeekStitchDirection(.down), .movedDown)
+        XCTAssertTrue(scroller.hasCalibratedDirection)
+        XCTAssertFalse(scroller.isInvertedSign)
+
+        // Sparse stored archive of 50 messages MUST NEVER short-circuit live `.last30` backfill
+        let sparseStored = (1...50).map { i in
+            ChatMessage(sender: "Alice", side: .peer, text: "旧存档第\(i)条消息完整正文", timeLabel: "2026-12-20 02:43")
+        }
+        let connectedTail = Array(sparseStored.suffix(8))
+        XCTAssertFalse(
+            AmbientWeChatCollector.isBackfillSatisfied(
+                scope: .last30,
+                freshMessages: connectedTail,
+                storedMessages: sparseStored
+            ),
+            "Even when Step 0 overlaps a 50-message sparse archive, explicit .last30 backfill must continue scrolling until freshMessages itself has 30 messages"
+        )
+
+        // Group boundary sender peek triggers ONLY when earliest included message sits at top edge with fallback "群成员"
+        var msgs30 = (1...30).map { i in
+            ChatMessage(sender: i == 1 ? "群成员" : "Alice", side: .peer, text: "第\(i)条消息", timeLabel: "2026-12-21 23:42")
+        }
+        XCTAssertTrue(AmbientWeChatCollector.needsGroupBoundarySenderPeek(scope: .last30, isGroup: true, messages: msgs30))
+        XCTAssertFalse(AmbientWeChatCollector.needsGroupBoundarySenderPeek(scope: .last30, isGroup: false, messages: msgs30))
+        msgs30[0].sender = "Bob"
+        XCTAssertFalse(AmbientWeChatCollector.needsGroupBoundarySenderPeek(scope: .last30, isGroup: true, messages: msgs30))
+    }
+
+    func testMarkdownExporterMergeEliminatesRepeatedFlushDuplicationAndMaintainsChronologicalOrder() {
+        // 1) Repeated passive OCR flushes of >30 messages (45 msgs) must be 100% idempotent (ZERO growth/duplication!)
+        let base45: [ChatMessage] = (1...45).map { i in
+            let minute = 10 + (i / 10)
+            return ChatMessage(
+                sender: i % 3 == 0 ? "群成员" : "Alice",
+                side: .peer,
+                text: "群聊高活跃度消息编号_\(i)_完整内容",
+                timeLabel: String(format: "2026-12-21 23:%02d", minute)
+            )
+        }
+        var archive = base45
+        for tick in 1...4 {
+            var incoming = base45
+            // Simulate a newly named sender upgrade on tick 2 and a brand-new message at the tail on tick 3
+            if tick == 2 {
+                incoming[2].sender = "Bob"
+            }
+            if tick >= 3 {
+                incoming.append(ChatMessage(
+                    sender: "Carol",
+                    side: .peer,
+                    text: "最新一条到达的群消息内容",
+                    timeLabel: "2026-12-21 23:55"
+                ))
+            }
+            archive = MarkdownExporter.mergeChronologicalMessages(stored: archive, fresh: incoming, redaction: .disabled)
+        }
+        XCTAssertEqual(archive.count, 46, "Repeated 45-msg flushes must NEVER duplicate messages >30 entries back")
+        XCTAssertEqual(archive[2].sender, "Bob", "In-place merge should upgrade fallback 群成员 -> Bob")
+        XCTAssertEqual(archive.last?.timeLabel, "2026-12-21 23:55")
+
+        // 2) Tail-anchored contiguous backfill replaces sparse gap cleanly & upgrades 群成员 -> real names
+        let sparseArchive: [ChatMessage] = [
+            ChatMessage(sender: "Alice", side: .peer, text: "昨天凌晨的一条老消息", timeLabel: "2026-12-20 02:43"),
+            ChatMessage(sender: "Bob", side: .peer, text: "今天傍晚的一条消息", timeLabel: "2026-12-21 18:32"),
+            ChatMessage(sender: "群成员", side: .peer, text: "晚上最新第一条消息内容", timeLabel: "2026-12-21 23:42"),
+            ChatMessage(sender: "群成员", side: .peer, text: "晚上最新第二条消息内容", timeLabel: "2026-12-21 23:42"),
+        ]
+        let contiguousBackfill: [ChatMessage] = [
+            ChatMessage(sender: "Carol", side: .peer, text: "晚上十点半补滚抓到的消息", timeLabel: "2026-12-21 22:30"),
+            ChatMessage(sender: "Dave", side: .peer, text: "晚上十一点补滚抓到的消息", timeLabel: "2026-12-21 23:00"),
+            ChatMessage(sender: "Alice", side: .peer, text: "晚上最新第一条消息内容", timeLabel: "2026-12-21 23:42"),
+            ChatMessage(sender: "Bob", side: .peer, text: "晚上最新第二条消息内容", timeLabel: "2026-12-21 23:42"),
+        ]
+        let mergedBackfill = MarkdownExporter.mergeChronologicalMessages(
+            stored: sparseArchive,
+            fresh: contiguousBackfill,
+            redaction: .disabled
+        )
+        XCTAssertEqual(mergedBackfill.count, 6)
+        XCTAssertEqual(
+            mergedBackfill.compactMap(\.timeLabel),
+            ["2026-12-20 02:43", "2026-12-21 18:32", "2026-12-21 22:30", "2026-12-21 23:00", "2026-12-21 23:42", "2026-12-21 23:42"]
+        )
+        XCTAssertEqual(mergedBackfill[4].sender, "Alice")
+        XCTAssertEqual(mergedBackfill[5].sender, "Bob")
+
+        // 3) Disjoint older timestamp block MUST insert chronologically before newer messages, never backwards at the end!
+        let existingNewer: [ChatMessage] = [
+            ChatMessage(sender: "Alice", side: .peer, text: "最早存盘的消息", timeLabel: "2026-12-20 02:28"),
+            ChatMessage(sender: "Bob", side: .peer, text: "今晚十一点四十二分消息", timeLabel: "2026-12-21 23:42"),
+            ChatMessage(sender: "Carol", side: .peer, text: "今晚十一点五十五分消息", timeLabel: "2026-12-21 23:55"),
+        ]
+        let olderDisjoint: [ChatMessage] = [
+            ChatMessage(sender: "Dave", side: .peer, text: "今晚十一点三十七分错过的消息", timeLabel: "2026-12-21 23:37"),
+        ]
+        let chronological = MarkdownExporter.mergeChronologicalMessages(
+            stored: existingNewer,
+            fresh: olderDisjoint,
+            redaction: .disabled
+        )
+        XCTAssertEqual(
+            chronological.compactMap(\.timeLabel),
+            ["2026-12-20 02:28", "2026-12-21 23:37", "2026-12-21 23:42", "2026-12-21 23:55"]
+        )
+
+        // 4) Cross-day false anchoring guard: common tail replies 10 days apart must NOT splice today before 10 days ago
+        let tenDaysAgo: [ChatMessage] = [
+            ChatMessage(sender: "Alice", side: .peer, text: "收到", timeLabel: "2026-12-10 09:00"),
+            ChatMessage(sender: "Bob", side: .peer, text: "好的", timeLabel: "2026-12-10 09:01"),
+        ]
+        let todayBackfill: [ChatMessage] = [
+            ChatMessage(sender: "Carol", side: .peer, text: "今天早上的需求同步", timeLabel: "2026-12-21 10:00"),
+            ChatMessage(sender: "Alice", side: .peer, text: "收到", timeLabel: "2026-12-21 10:01"),
+            ChatMessage(sender: "Bob", side: .peer, text: "好的", timeLabel: "2026-12-21 10:02"),
+        ]
+        let crossDayMerged = MarkdownExporter.mergeChronologicalMessages(stored: tenDaysAgo, fresh: todayBackfill, redaction: .disabled)
+        XCTAssertEqual(crossDayMerged.count, 5)
+        XCTAssertEqual(
+            crossDayMerged.compactMap(\.timeLabel),
+            ["2026-12-10 09:00", "2026-12-10 09:01", "2026-12-21 10:00", "2026-12-21 10:01", "2026-12-21 10:02"]
+        )
+
+        // 5) Step 5 protects short stamped replies from collapsing into older unstamped replies, places leading
+        //    nil-timestamp messages BEFORE the following timestamp, and aligns redaction placeholders with `alignedFresh`.
+        let storedWithUnstampedAndPhone: [ChatMessage] = [
+            ChatMessage(sender: "Alice", side: .peer, text: "收到", timeLabel: nil),
+            ChatMessage(sender: "Alice", side: .peer, text: "联系 [PHONE_1] 处理", timeLabel: "2026-12-21 12:00"),
+        ]
+        let incomingStep5: [ChatMessage] = [
+            ChatMessage(sender: "Dave", side: .peer, text: "中午前的未标时间铺垫消息", timeLabel: nil),
+            ChatMessage(sender: "Alice", side: .peer, text: "联系 13800138000 处理", timeLabel: "2026-12-21 12:00"),
+            ChatMessage(sender: "Bob", side: .peer, text: "收到", timeLabel: "2026-12-21 15:00"),
+        ]
+        let aligned = MarkdownExporter.mergeChronologicalMessagesWithAlignedFresh(
+            stored: storedWithUnstampedAndPhone,
+            fresh: incomingStep5,
+            redaction: .allEnabled
+        )
+        // Older unstamped "收到" must keep timeLabel == nil, new 15:00 "收到" must NOT be dropped!
+        XCTAssertEqual(aligned.merged.first?.text, "收到")
+        XCTAssertNil(aligned.merged.first?.timeLabel)
+        XCTAssertTrue(aligned.merged.contains { $0.text == "收到" && $0.timeLabel == "2026-12-21 15:00" })
+        // Placeholder numbering in `alignedFresh` must match `merged` (`[PHONE_1]`, never drifted to `[PHONE_2]`)
+        XCTAssertTrue(aligned.alignedFresh.contains { $0.text == "联系 [PHONE_1] 处理" })
+        // Leading nil-time message in a disjoint Step-5 batch must be inserted BEFORE the 12:00 anchor, not after!
+        let storedAnchorOnly = [
+            ChatMessage(sender: "Alice", side: .peer, text: "十二点准时开会讨论", timeLabel: "2026-12-21 12:00"),
+        ]
+        let disjointLeadingNil = [
+            ChatMessage(sender: "Bob", side: .peer, text: "十二点前的背景说明文字", timeLabel: nil),
+            ChatMessage(sender: "Carol", side: .peer, text: "十二点补充的第二条发言", timeLabel: "2026-12-21 12:00"),
+        ]
+        let placed = MarkdownExporter.mergeChronologicalMessages(stored: storedAnchorOnly, fresh: disjointLeadingNil, redaction: .disabled)
+        XCTAssertEqual(placed.map(\.text), ["十二点前的背景说明文字", "十二点准时开会讨论", "十二点补充的第二条发言"])
+    }
 }

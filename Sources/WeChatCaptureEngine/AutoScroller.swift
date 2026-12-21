@@ -43,6 +43,21 @@ public final class AutoScroller {
             let visibleHeightPx = Double(windowFrame.height) * visibleChatRatio
             return Int32(max(80.0, min(520.0, visibleHeightPx * 0.50)))
         }
+
+        /// Fast downward jump distance (~1.4x visible message height) for snapping to the latest messages
+        /// at the bottom of a scrolled-up WeChat chat before starting upward capture.
+        public var bottomSeekStepPixels: Int32 {
+            let visibleChatRatio = max(0.25, 0.875 - inputFloor)
+            let visibleHeightPx = Double(windowFrame.height) * visibleChatRatio
+            return Int32(max(420.0, min(1600.0, visibleHeightPx * 1.45)))
+        }
+    }
+
+    public enum BottomSeekDirectionOutcome: Equatable, Sendable {
+        case movedDown
+        case movedUpFlippedSign
+        case movedUnknown
+        case unchanged
     }
 
     private final class MonitorBag: @unchecked Sendable {
@@ -117,6 +132,36 @@ public final class AutoScroller {
         case .initial, .unchanged, .gapUp, .gapDown:
             break
         }
+    }
+
+    /// Call with the stitcher's observed direction after a DOWNWARD bottom-seek probe.
+    /// - `.down` confirms our downward wheel sign is correct and locks calibration.
+    /// - `.up` means macOS scroll direction is inverted relative to our assumption -> flips sign & locks calibration.
+    /// - `.gapUp`/`.gapDown` do not prematurely lock calibration (caller may inspect timestamps).
+    public func observeBottomSeekStitchDirection(_ direction: TimelineStitcher.ScrollDirection) -> BottomSeekDirectionOutcome {
+        switch direction {
+        case .down:
+            hasCalibratedDirection = true
+            return .movedDown
+        case .up:
+            if !hasCalibratedDirection {
+                isInvertedSign.toggle()
+                hasCalibratedDirection = true
+            }
+            return .movedUpFlippedSign
+        case .gapUp, .gapDown:
+            return .movedUnknown
+        case .initial, .unchanged:
+            return .unchanged
+        }
+    }
+
+    /// Explicitly flips scroll wheel sign and locks calibration when timestamp comparison proves a
+    /// downward bottom-seek jump actually landed on older messages.
+    public func flipSignAndLockCalibration() {
+        guard !hasCalibratedDirection else { return }
+        isInvertedSign.toggle()
+        hasCalibratedDirection = true
     }
 
     /// When step 1 at the bottom of a chat produced an unchanged frame before calibration, allow one sign-flip retry.
@@ -202,14 +247,41 @@ public final class AutoScroller {
         }
     }
 
-    /// Performs one smooth upward scroll burst inside the WeChat chat canvas (~52% viewport height).
+    /// Performs one smooth upward scroll burst inside the WeChat chat canvas (~50% viewport height).
     public func performScrollStep(context: StepContext) async -> Bool {
+        let sign: Int32 = isInvertedSign ? -1 : 1
+        return await performScrollBurst(
+            context: context,
+            totalPixels: context.stepScrollPixels,
+            wheelSign: sign,
+            pulses: 6,
+            pulseDelayNs: 22_000_000
+        )
+    }
+
+    /// Performs one smooth downward scroll burst inside the WeChat chat canvas to snap to the latest messages.
+    public func performScrollDownStep(context: StepContext, pixels: Int32? = nil) async -> Bool {
+        let sign: Int32 = isInvertedSign ? 1 : -1
+        return await performScrollBurst(
+            context: context,
+            totalPixels: pixels ?? context.bottomSeekStepPixels,
+            wheelSign: sign,
+            pulses: 5,
+            pulseDelayNs: 16_000_000
+        )
+    }
+
+    private func performScrollBurst(
+        context: StepContext,
+        totalPixels: Int32,
+        wheelSign: Int32,
+        pulses: Int,
+        pulseDelayNs: UInt64
+    ) async -> Bool {
         guard CaptureBoundary.hasAccessibilityPermission(), !cancelFlag, !userIntervenedFlag else { return false }
         let target = context.scrollPoint
-        let totalPixels = context.stepScrollPixels
-        let pulses = 6
-        let perPulseBase = max(16, totalPixels / Int32(pulses))
-        let sign: Int32 = isInvertedSign ? -1 : 1
+        let safePulses = max(1, pulses)
+        let perPulseBase = max(16, totalPixels / Int32(safePulses))
 
         // Update anchor & brief move suppression BEFORE posting synthetic cursor move so we never self-cancel.
         anchorPoint = target
@@ -227,13 +299,13 @@ public final class AutoScroller {
             beginMonitoringUserIntervention(at: target)
         }
 
-        for _ in 0..<pulses {
+        for _ in 0..<safePulses {
             if userIntervenedFlag || cancelFlag { return false }
             if let scrollEvent = CGEvent(
                 scrollWheelEvent2Source: nil,
                 units: .pixel,
                 wheelCount: 1,
-                wheel1: sign * perPulseBase,
+                wheel1: wheelSign * perPulseBase,
                 wheel2: 0,
                 wheel3: 0
             ) {
@@ -241,7 +313,7 @@ public final class AutoScroller {
                 scrollEvent.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
                 scrollEvent.post(tap: .cghidEventTap)
             }
-            try? await Task.sleep(nanoseconds: 22_000_000)
+            try? await Task.sleep(nanoseconds: pulseDelayNs)
         }
         return !userIntervenedFlag && !cancelFlag
     }
