@@ -224,11 +224,14 @@ public final class UnifiedWeChatRepository: Sendable {
             }
         }
         if summary.origin == .localArchive {
-            let stdRoot = settings.exportDirectoryURL.standardizedFileURL.resolvingSymlinksInPath().path
-            let resolvedPath = summary.fileURL.standardizedFileURL.resolvingSymlinksInPath().path
-            let withinCurrentExportDir = resolvedPath.hasPrefix(stdRoot + "/")
+            let resolvedChatsDir = settings.exportDirectoryURL
+                .appendingPathComponent("chats", isDirectory: true)
+                .standardizedFileURL.resolvingSymlinksInPath().path
+            let resolvedFileURL = summary.fileURL.standardizedFileURL.resolvingSymlinksInPath()
+            let withinCurrentChatsDir = resolvedFileURL.deletingLastPathComponent().path == resolvedChatsDir
+                && resolvedFileURL.pathExtension.lowercased() == "md"
             let stdPath = summary.fileURL.standardizedFileURL.path
-            if withinCurrentExportDir,
+            if withinCurrentChatsDir,
                !loadedLocalFiles.contains(stdPath),
                let draft = exporter.loadDraft(fromArchivedFile: summary.fileURL) {
                 loadedLocalFiles.insert(stdPath)

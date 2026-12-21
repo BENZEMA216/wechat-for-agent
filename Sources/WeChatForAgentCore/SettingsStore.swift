@@ -50,19 +50,19 @@ public final class SettingsStore {
     }
 
     /// Serializes corrupt recovery and `save(_:)` across both threads and processes using macOS `O_EXLOCK`.
-    private func withFileLock<T>(_ body: () throws -> T) rethrows -> T {
+    /// Fails closed (throws) if the lock cannot be acquired — NEVER writes to `settings.json` unlocked.
+    private func withFileLock<T>(_ body: () throws -> T) throws -> T {
         let dir = fileURL.deletingLastPathComponent()
         if !fm.fileExists(atPath: dir.path) {
-            try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         }
         let fd = Darwin.open(lockFileURL.path, O_CREAT | O_RDWR | O_EXLOCK, 0o600)
-        if fd >= 0 {
-            _ = chmod(lockFileURL.path, 0o600)
+        guard fd >= 0 else {
+            throw CocoaError(.fileWriteNoPermission)
         }
+        _ = chmod(lockFileURL.path, 0o600)
         defer {
-            if fd >= 0 {
-                _ = Darwin.close(fd)
-            }
+            _ = Darwin.close(fd)
         }
         return try body()
     }
@@ -89,11 +89,11 @@ public final class SettingsStore {
     }
 
     private func recoverCorruptSettings(rawData: Data?) -> AppSettings {
-        withFileLock {
+        let fallback = Self.failClosedFallback()
+        let recovered: AppSettings? = try? withFileLock {
             // Re-check disk inside the lock: if a concurrent `save(_:)` ALREADY persisted a valid
             // user configuration (or a sibling already replaced corrupt bytes with `failClosedFallback()`),
             // NEVER overwrite the valid file or re-create the corrupt sentinel!
-            let fallback = Self.failClosedFallback()
             if let current = try? Data(contentsOf: fileURL),
                let decoded = try? JSONDecoder().decode(AppSettings.self, from: current)
             {
@@ -138,6 +138,7 @@ public final class SettingsStore {
             try? saveUnlocked(fallback, clearCorruptSentinel: false)
             return fallback
         }
+        return recovered ?? fallback
     }
 
     public func save(_ settings: AppSettings) throws {

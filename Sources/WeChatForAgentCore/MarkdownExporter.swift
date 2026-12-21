@@ -1299,111 +1299,17 @@ public final class MarkdownExporter {
             return (out, upgraded)
         }
 
-        func finalizeOutput(_ raw: MergeOutput) -> MergeOutput {
-            guard !existingGapBefore.isEmpty || !incomingGapBefore.isEmpty else { return raw }
-
-            func msgKey(_ msg: ChatMessage, norm: String) -> String {
-                let senderPart: String
-                if msg.side == .selfUser {
-                    senderPart = "self"
-                } else {
-                    let s = alignRedactedPlaceholders ? Self.normalizePlaceholdersForMatch(msg.sender) : msg.sender
-                    senderPart = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        func applyPositionalGaps(_ list: [ChatMessage], gapBefore: [Int: ChatMessage]) -> [ChatMessage] {
+            guard !gapBefore.isEmpty, list.count >= 2 else { return list }
+            var out: [ChatMessage] = []
+            out.reserveCapacity(list.count + gapBefore.count)
+            for (idx, msg) in list.enumerated() {
+                if idx > 0, let gap = gapBefore[idx] {
+                    out.append(gap)
                 }
-                return "\(msg.side.rawValue)|\(senderPart)|\(msg.timeLabel ?? "")|\(norm)"
+                out.append(msg)
             }
-            func msgKeyOf(_ msg: ChatMessage) -> String {
-                let norm = TextSanitizer.normalizeForDedup(alignRedactedPlaceholders ? Self.normalizePlaceholdersForMatch(msg.text) : msg.text)
-                return msgKey(msg, norm: norm)
-            }
-            func pairKey(_ leftKey: String, _ rightKey: String) -> String {
-                "\(leftKey) => \(rightKey)"
-            }
-
-            // O(N + M) index of contiguous non-gap adjacent pairs in each input list independently.
-            // A gap in `existing` can ONLY be bridged by a contiguous pair in `incoming` with matching
-            // sender/side/time/text (never cross-sender and never self-bridged inside `existing`), and vice versa!
-            var existingContiguousPairs = Set<String>()
-            existingContiguousPairs.reserveCapacity(existingReal.count)
-            let existingKeys = zip(existingReal, existingNorms).map { msgKey($0.0, norm: $0.1) }
-            if existingReal.count >= 2 {
-                for i in 0..<(existingReal.count - 1) where existingGapBefore[i + 1] == nil {
-                    existingContiguousPairs.insert(pairKey(existingKeys[i], existingKeys[i + 1]))
-                }
-            }
-
-            var incomingContiguousPairs = Set<String>()
-            incomingContiguousPairs.reserveCapacity(incomingReal.count)
-            let incomingKeys = zip(incomingReal, incomingNorms).map { msgKey($0.0, norm: $0.1) }
-            if incomingReal.count >= 2 {
-                for i in 0..<(incomingReal.count - 1) where incomingGapBefore[i + 1] == nil {
-                    incomingContiguousPairs.insert(pairKey(incomingKeys[i], incomingKeys[i + 1]))
-                }
-            }
-
-            // Collect unbridged `(leftKey, rightKey)` gap queues (1-to-1 budgeted so duplicate pairs in the
-            // merged timeline NEVER trigger extra spurious gap markers!).
-            var unbridgedPairGaps: [String: [ChatMessage]] = [:]
-            var unbridgedPostGapByRightKey: [String: [ChatMessage]] = [:]
-            for rIdx in existingGapBefore.keys.sorted() where rIdx > 0 && rIdx < existingReal.count {
-                guard let marker = existingGapBefore[rIdx] else { continue }
-                let pk = pairKey(existingKeys[rIdx - 1], existingKeys[rIdx])
-                if !incomingContiguousPairs.contains(pk) {
-                    unbridgedPairGaps[pk, default: []].append(marker)
-                    if existingReal[rIdx].timeLabel == nil {
-                        unbridgedPostGapByRightKey[existingKeys[rIdx], default: []].append(marker)
-                    }
-                }
-            }
-            for inIdx in incomingGapBefore.keys.sorted() where inIdx > 0 && inIdx < incomingReal.count {
-                guard let marker = incomingGapBefore[inIdx] else { continue }
-                let pk = pairKey(incomingKeys[inIdx - 1], incomingKeys[inIdx])
-                if !existingContiguousPairs.contains(pk) {
-                    unbridgedPairGaps[pk, default: []].append(marker)
-                    if incomingReal[inIdx].timeLabel == nil {
-                        unbridgedPostGapByRightKey[incomingKeys[inIdx], default: []].append(marker)
-                    }
-                }
-            }
-
-            func reinsertGaps(into realList: [ChatMessage]) -> [ChatMessage] {
-                guard realList.count >= 2, (!unbridgedPairGaps.isEmpty || !unbridgedPostGapByRightKey.isEmpty) else {
-                    return realList
-                }
-                var pairBudget = unbridgedPairGaps
-                var rightBudget = unbridgedPostGapByRightKey
-                let keys = realList.map(msgKeyOf)
-                var out: [ChatMessage] = [realList[0]]
-                out.reserveCapacity(realList.count + existingGapBefore.count + incomingGapBefore.count)
-                for i in 1..<realList.count {
-                    let pk = pairKey(keys[i - 1], keys[i])
-                    if var queue = pairBudget[pk], !queue.isEmpty {
-                        let marker = queue.removeFirst()
-                        pairBudget[pk] = queue
-                        if var rq = rightBudget[keys[i]], !rq.isEmpty {
-                            rq.removeFirst()
-                            rightBudget[keys[i]] = rq
-                        }
-                        out.append(marker)
-                    } else if var rq = rightBudget[keys[i]], !rq.isEmpty,
-                              !existingContiguousPairs.contains(pk),
-                              !incomingContiguousPairs.contains(pk)
-                    {
-                        let marker = rq.removeFirst()
-                        rightBudget[keys[i]] = rq
-                        out.append(marker)
-                    }
-                    out.append(realList[i])
-                }
-                return out
-            }
-
-            var adjusted = raw
-            adjusted.merged = reinsertGaps(into: raw.merged)
-            if !incomingGapBefore.isEmpty && raw.alignedIncoming.count == incomingReal.count {
-                adjusted.alignedIncoming = reinsertGaps(into: raw.alignedIncoming)
-            }
-            return adjusted
+            return out
         }
 
         // 1. Incoming completely contained inside existing
@@ -1434,7 +1340,27 @@ public final class MarkdownExporter {
                         updated[start + i] = m
                         if didUpgrade { upgrades += 1 }
                     }
-                    return finalizeOutput(MergeOutput(merged: updated, addedMessages: [], upgradedCount: upgrades, alignedIncoming: remappedIncoming))
+                    var mergedGaps: [Int: ChatMessage] = [:]
+                    for (rIdx, gap) in existingGapBefore where rIdx > 0 && rIdx < updated.count {
+                        let bridgedByIncoming = rIdx > start && rIdx < start + incomingReal.count
+                            && incomingGapBefore[rIdx - start] == nil
+                        if !bridgedByIncoming {
+                            mergedGaps[rIdx] = gap
+                        }
+                    }
+                    var incomingKeptGaps: [Int: ChatMessage] = [:]
+                    for (inIdx, gap) in incomingGapBefore where inIdx > 0 && inIdx < remappedIncoming.count {
+                        if existingGapBefore[start + inIdx] != nil {
+                            mergedGaps[start + inIdx] = gap
+                            incomingKeptGaps[inIdx] = gap
+                        }
+                    }
+                    return MergeOutput(
+                        merged: applyPositionalGaps(updated, gapBefore: mergedGaps),
+                        addedMessages: [],
+                        upgradedCount: upgrades,
+                        alignedIncoming: applyPositionalGaps(remappedIncoming, gapBefore: incomingKeptGaps)
+                    )
                 }
             }
         }
@@ -1488,7 +1414,25 @@ public final class MarkdownExporter {
                     }
                     result.append(contentsOf: tailSlice)
                     let added = prefixSlice + tailSlice
-                    return finalizeOutput(MergeOutput(merged: result, addedMessages: added, upgradedCount: upgrades, alignedIncoming: remappedIncoming))
+                    var mergedGaps: [Int: ChatMessage] = [:]
+                    for (inIdx, gap) in incomingGapBefore where inIdx > 0 && inIdx < result.count {
+                        let bridgedByExisting = inIdx > start && inIdx < start + existingReal.count
+                            && existingGapBefore[inIdx - start] == nil
+                        if !bridgedByExisting {
+                            mergedGaps[inIdx] = gap
+                        }
+                    }
+                    for (rIdx, gap) in existingGapBefore where rIdx > 0 && rIdx < existingReal.count {
+                        if incomingGapBefore[start + rIdx] != nil {
+                            mergedGaps[start + rIdx] = gap
+                        }
+                    }
+                    return MergeOutput(
+                        merged: applyPositionalGaps(result, gapBefore: mergedGaps),
+                        addedMessages: added,
+                        upgradedCount: upgrades,
+                        alignedIncoming: applyPositionalGaps(remappedIncoming, gapBefore: mergedGaps)
+                    )
                 }
             }
         }
@@ -1594,7 +1538,28 @@ public final class MarkdownExporter {
                 }
                 let tail = Array(remappedIncoming.dropFirst(appendOverlap))
                 merged.append(contentsOf: tail)
-                return finalizeOutput(MergeOutput(merged: merged, addedMessages: tail, upgradedCount: upgrades, alignedIncoming: remappedIncoming))
+                let offset = existingReal.count - appendOverlap
+                var mergedGaps: [Int: ChatMessage] = [:]
+                for (rIdx, gap) in existingGapBefore where rIdx > 0 && rIdx < existingReal.count {
+                    let bridgedByIncoming = rIdx > offset && incomingGapBefore[rIdx - offset] == nil
+                    if !bridgedByIncoming { mergedGaps[rIdx] = gap }
+                }
+                var incomingKeptGaps: [Int: ChatMessage] = [:]
+                for (inIdx, gap) in incomingGapBefore where inIdx > 0 && inIdx < remappedIncoming.count {
+                    if inIdx >= appendOverlap {
+                        mergedGaps[offset + inIdx] = gap
+                        incomingKeptGaps[inIdx] = gap
+                    } else if existingGapBefore[offset + inIdx] != nil {
+                        mergedGaps[offset + inIdx] = gap
+                        incomingKeptGaps[inIdx] = gap
+                    }
+                }
+                return MergeOutput(
+                    merged: applyPositionalGaps(merged, gapBefore: mergedGaps),
+                    addedMessages: tail,
+                    upgradedCount: upgrades,
+                    alignedIncoming: applyPositionalGaps(remappedIncoming, gapBefore: incomingKeptGaps)
+                )
             } else {
                 var remap: [String: String] = [:]
                 if alignRedactedPlaceholders {
@@ -1614,7 +1579,27 @@ public final class MarkdownExporter {
                 }
                 let head = Array(remappedIncoming.prefix(remappedIncoming.count - prependOverlap))
                 merged.insert(contentsOf: head, at: 0)
-                return finalizeOutput(MergeOutput(merged: merged, addedMessages: head, upgradedCount: upgrades, alignedIncoming: remappedIncoming))
+                let headCount = head.count
+                var mergedGaps: [Int: ChatMessage] = [:]
+                var incomingKeptGaps: [Int: ChatMessage] = [:]
+                for (inIdx, gap) in incomingGapBefore where inIdx > 0 && inIdx < remappedIncoming.count {
+                    let bridgedByExisting = inIdx > headCount && existingGapBefore[inIdx - headCount] == nil
+                    if !bridgedByExisting {
+                        mergedGaps[inIdx] = gap
+                        incomingKeptGaps[inIdx] = gap
+                    }
+                }
+                for (rIdx, gap) in existingGapBefore where rIdx > 0 && rIdx < existingReal.count {
+                    if rIdx >= prependOverlap || incomingGapBefore[headCount + rIdx] != nil {
+                        mergedGaps[headCount + rIdx] = gap
+                    }
+                }
+                return MergeOutput(
+                    merged: applyPositionalGaps(merged, gapBefore: mergedGaps),
+                    addedMessages: head,
+                    upgradedCount: upgrades,
+                    alignedIncoming: applyPositionalGaps(remappedIncoming, gapBefore: incomingKeptGaps)
+                )
             }
         }
 
@@ -1821,12 +1806,28 @@ public final class MarkdownExporter {
                     }
                     let merged = cleanedPrefix + incomingPrefix + upgradedOverlap + incomingSuffix
                     let aligned = incomingPrefix + upgradedOverlap + incomingSuffix
-                    return finalizeOutput(MergeOutput(
-                        merged: merged,
+                    var mergedGaps: [Int: ChatMessage] = [:]
+                    for (rIdx, gap) in existingGapBefore where rIdx > 0 && rIdx < dropFrom {
+                        mergedGaps[rIdx] = gap
+                    }
+                    if dropFrom > 0, let boundaryGap = existingGapBefore[dropFrom], matchedIncomingPrefix.contains(0) {
+                        mergedGaps[dropFrom] = boundaryGap
+                    }
+                    var incomingKeptGaps: [Int: ChatMessage] = [:]
+                    for (inIdx, gap) in incomingGapBefore where inIdx > 0 && inIdx < aligned.count {
+                        let bridgedByOverlap = inIdx > bestInStart && inIdx < bestInStart + bestK
+                            && existingGapBefore[eStart + (inIdx - bestInStart)] == nil
+                        if !bridgedByOverlap {
+                            mergedGaps[dropFrom + inIdx] = gap
+                            incomingKeptGaps[inIdx] = gap
+                        }
+                    }
+                    return MergeOutput(
+                        merged: applyPositionalGaps(merged, gapBefore: mergedGaps),
                         addedMessages: trulyNewPrefix + incomingSuffix,
                         upgradedCount: upgrades,
-                        alignedIncoming: aligned
-                    ))
+                        alignedIncoming: applyPositionalGaps(aligned, gapBefore: incomingKeptGaps)
+                    )
                 }
             }
         }
@@ -1959,21 +1960,49 @@ public final class MarkdownExporter {
             }
         }
 
-        let genuinelyNew = newIndices.map { remappedIncoming[$0] }
-        guard !genuinelyNew.isEmpty else {
-            return finalizeOutput(MergeOutput(merged: merged, addedMessages: [], upgradedCount: upgrades, alignedIncoming: remappedIncoming))
-        }
-
-        // Map incoming indices to matched existing indices so unstamped new messages sandwiched between
-        // matched anchors (e.g. existing [A, B, C] + incoming [A, nil-X, B]) land right next to their
-        // matched neighbor instead of teleporting to the end of the archive.
         var matchedEIdxByInIdx: [Int: Int] = [:]
         matchedEIdxByInIdx.reserveCapacity(matchedPairs.count)
+        var matchedInIdxByEIdx: [Int: Int] = [:]
+        matchedInIdxByEIdx.reserveCapacity(matchedPairs.count)
         for (eIdx, inIdx) in matchedPairs {
             matchedEIdxByInIdx[inIdx] = eIdx
+            matchedInIdxByEIdx[eIdx] = inIdx
         }
 
-        // Partition `newIndices` into chronological / anchor-relative runs:
+        let genuinelyNew = newIndices.map { remappedIncoming[$0] }
+        guard !genuinelyNew.isEmpty else {
+            var mergedGaps: [Int: ChatMessage] = [:]
+            for (rIdx, gap) in existingGapBefore where rIdx > 0 && rIdx < merged.count {
+                let bridgedByIncoming: Bool = {
+                    guard let inPrev = matchedInIdxByEIdx[rIdx - 1], let inCur = matchedInIdxByEIdx[rIdx] else { return false }
+                    return inCur == inPrev + 1 && incomingGapBefore[inCur] == nil
+                }()
+                if !bridgedByIncoming {
+                    mergedGaps[rIdx] = gap
+                }
+            }
+            var incomingKeptGaps: [Int: ChatMessage] = [:]
+            for (inIdx, gap) in incomingGapBefore where inIdx > 0 && inIdx < remappedIncoming.count {
+                let bridgedByExisting: Bool = {
+                    guard let ePrev = matchedEIdxByInIdx[inIdx - 1], let eCur = matchedEIdxByInIdx[inIdx] else { return false }
+                    return eCur == ePrev + 1 && existingGapBefore[eCur] == nil
+                }()
+                if !bridgedByExisting {
+                    incomingKeptGaps[inIdx] = gap
+                    if let eCur = matchedEIdxByInIdx[inIdx], eCur > 0 {
+                        mergedGaps[eCur] = gap
+                    }
+                }
+            }
+            return MergeOutput(
+                merged: applyPositionalGaps(merged, gapBefore: mergedGaps),
+                addedMessages: [],
+                upgradedCount: upgrades,
+                alignedIncoming: applyPositionalGaps(remappedIncoming, gapBefore: incomingKeptGaps)
+            )
+        }
+
+        // Partition `newIndices` into chronological / anchor-relative runs (preserving `inIdx` for exact gap placement):
         // - Unstamped new message directly flanked by matched anchors in `incoming` anchors at `.slot(eIdx)`.
         // - Leading unstamped messages immediately preceding a stamped message at `T` anchor `.beforeTime(T)`.
         // - Stamped messages at `T` (and any immediately following unstamped messages) anchor `.afterTime(T)`.
@@ -1986,7 +2015,7 @@ public final class MarkdownExporter {
         }
         struct TimeRun {
             var anchor: RunAnchor
-            var messages: [ChatMessage]
+            var items: [(inIdx: Int, msg: ChatMessage)]
         }
 
         var runs: [TimeRun] = []
@@ -1997,13 +2026,13 @@ public final class MarkdownExporter {
             if let firstInIdx = items.first?.inIdx,
                let prevMatchedEIdx = (0..<firstInIdx).reversed().compactMap({ matchedEIdxByInIdx[$0] }).first
             {
-                runs.append(TimeRun(anchor: .exactSlot(prevMatchedEIdx + 1), messages: items.map(\.msg)))
+                runs.append(TimeRun(anchor: .exactSlot(prevMatchedEIdx + 1), items: items))
             } else if let lastInIdx = items.last?.inIdx,
                       let nextMatchedEIdx = ((lastInIdx + 1)..<incomingReal.count).compactMap({ matchedEIdxByInIdx[$0] }).first
             {
-                runs.append(TimeRun(anchor: .exactSlot(nextMatchedEIdx), messages: items.map(\.msg)))
+                runs.append(TimeRun(anchor: .exactSlot(nextMatchedEIdx), items: items))
             } else {
-                runs.append(TimeRun(anchor: .end, messages: items.map(\.msg)))
+                runs.append(TimeRun(anchor: .end, items: items))
             }
         }
 
@@ -2012,16 +2041,16 @@ public final class MarkdownExporter {
             let compTime = msg.timeLabel.flatMap { isComparableFullDate($0) ? $0 : nil }
             if let t = compTime {
                 if !leadingUnstamped.isEmpty {
-                    runs.append(TimeRun(anchor: .beforeTime(t), messages: leadingUnstamped.map(\.msg)))
+                    runs.append(TimeRun(anchor: .beforeTime(t), items: leadingUnstamped))
                     leadingUnstamped.removeAll(keepingCapacity: true)
                 }
-                if case .afterTime(let lastT) = runs.last?.anchor, lastT == t {
-                    runs[runs.count - 1].messages.append(msg)
+                if case .afterTime(let lastT) = runs.last?.anchor, lastT == t, incomingGapBefore[inIdx] == nil {
+                    runs[runs.count - 1].items.append((inIdx, msg))
                 } else {
-                    runs.append(TimeRun(anchor: .afterTime(t), messages: [msg]))
+                    runs.append(TimeRun(anchor: .afterTime(t), items: [(inIdx, msg)]))
                 }
             } else if !runs.isEmpty && incomingGapBefore[inIdx] == nil {
-                runs[runs.count - 1].messages.append(msg)
+                runs[runs.count - 1].items.append((inIdx, msg))
             } else {
                 leadingUnstamped.append((inIdx, msg))
             }
@@ -2037,7 +2066,7 @@ public final class MarkdownExporter {
         }
         let hasAnyExistingTime = mergedCompTimes.contains { $0 != nil }
 
-        var buckets = [[ChatMessage]](repeating: [], count: merged.count + 1)
+        var buckets = [[(inIdx: Int, msg: ChatMessage)]](repeating: [], count: merged.count + 1)
         for run in runs {
             let slot: Int
             switch run.anchor {
@@ -2066,27 +2095,65 @@ public final class MarkdownExporter {
                     slot = 0
                 }
             }
-            buckets[slot].append(contentsOf: run.messages)
+            buckets[slot].append(contentsOf: run.items)
         }
 
         var assembled: [ChatMessage] = []
         assembled.reserveCapacity(merged.count + genuinelyNew.count)
+        var posOfExisting = [Int](repeating: -1, count: merged.count)
+        var posOfIncoming: [Int: Int] = [:]
+        posOfIncoming.reserveCapacity(incomingReal.count)
         for idx in 0..<merged.count {
-            if !buckets[idx].isEmpty {
-                assembled.append(contentsOf: buckets[idx])
+            for item in buckets[idx] {
+                posOfIncoming[item.inIdx] = assembled.count
+                assembled.append(item.msg)
+            }
+            posOfExisting[idx] = assembled.count
+            if let matchedIn = matchedInIdxByEIdx[idx] {
+                posOfIncoming[matchedIn] = assembled.count
             }
             assembled.append(merged[idx])
         }
-        if !buckets[merged.count].isEmpty {
-            assembled.append(contentsOf: buckets[merged.count])
+        for item in buckets[merged.count] {
+            posOfIncoming[item.inIdx] = assembled.count
+            assembled.append(item.msg)
         }
 
-        return finalizeOutput(MergeOutput(
-            merged: assembled,
+        // Exact O(N + M) positional gap preservation:
+        // - Keep an `existing` gap at `rIdx` iff nothing was inserted between `rIdx - 1` and `rIdx`
+        //   AND `incoming` did not bridge them contiguously.
+        // - Keep an `incoming` gap at `inIdx` iff `existing` did not bridge `(inIdx - 1, inIdx)` contiguously.
+        var mergedGaps: [Int: ChatMessage] = [:]
+        for (rIdx, gap) in existingGapBefore where rIdx > 0 && rIdx < merged.count {
+            let stillAdjacent = posOfExisting[rIdx] == posOfExisting[rIdx - 1] + 1
+            let bridgedByIncoming: Bool = {
+                guard let inPrev = matchedInIdxByEIdx[rIdx - 1], let inCur = matchedInIdxByEIdx[rIdx] else { return false }
+                return inCur == inPrev + 1 && incomingGapBefore[inCur] == nil
+            }()
+            if stillAdjacent && !bridgedByIncoming {
+                mergedGaps[posOfExisting[rIdx]] = gap
+            }
+        }
+        var incomingKeptGaps: [Int: ChatMessage] = [:]
+        for (inIdx, gap) in incomingGapBefore where inIdx > 0 && inIdx < remappedIncoming.count {
+            let bridgedByExisting: Bool = {
+                guard let ePrev = matchedEIdxByInIdx[inIdx - 1], let eCur = matchedEIdxByInIdx[inIdx] else { return false }
+                return eCur == ePrev + 1 && existingGapBefore[eCur] == nil
+            }()
+            if !bridgedByExisting {
+                incomingKeptGaps[inIdx] = gap
+                if let pos = posOfIncoming[inIdx], pos > 0 {
+                    mergedGaps[pos] = gap
+                }
+            }
+        }
+
+        return MergeOutput(
+            merged: applyPositionalGaps(assembled, gapBefore: mergedGaps),
             addedMessages: genuinelyNew,
             upgradedCount: upgrades,
-            alignedIncoming: remappedIncoming
-        ))
+            alignedIncoming: applyPositionalGaps(remappedIncoming, gapBefore: incomingKeptGaps)
+        )
     }
 
     /// O(1) ASCII validator for canonical comparable full timestamps (`YYYY-MM-DD HH:mm...`).

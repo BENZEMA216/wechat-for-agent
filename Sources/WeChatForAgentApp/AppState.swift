@@ -296,8 +296,10 @@ final class AppState: ObservableObject {
         }
         settings = updated
         if dirChanged || sourcesChanged {
-            // Immediately drop rows from switched/unmounted origins before async refresh completes.
-            exportedChats = exportedChats.filter { Self.isSummaryWithinCurrentSources($0, settings: updated) }
+            // Immediately clear cached rows on ANY export-directory or source/privacy-tier change
+            // (including nested `R/old -> R` or disabling `rawMemoryIncludeLocalOnly`) so no stale
+            // preview or old archive row can be accessed during the async refresh window.
+            exportedChats = []
         }
         var savedOK = true
         do {
@@ -2175,15 +2177,18 @@ final class AppState: ObservableObject {
         MarkdownExporter.filterMessagesByScope(scope, messages: messages)
     }
 
-    /// Verifies a cached `ExportedChatSummary` row still belongs to the currently active export directory,
-    /// mounted external directories, or enabled Raw Memory Hub (preventing stale row delivery/preview
-    /// during the async list refresh window after switching directories or unmounting sources).
+    /// Verifies a cached `ExportedChatSummary` row still belongs to the exact currently active `<exportRoot>/chats/*.md`
+    /// directory, mounted external directories, or enabled Raw Memory Hub (preventing stale row delivery/preview
+    /// including nested directory switches like `R/old -> R`).
     nonisolated static func isSummaryWithinCurrentSources(_ summary: ExportedChatSummary, settings: AppSettings) -> Bool {
         switch summary.origin {
         case .localArchive:
-            let resolvedRoot = settings.exportDirectoryURL.standardizedFileURL.resolvingSymlinksInPath().path
-            let resolvedFile = summary.fileURL.standardizedFileURL.resolvingSymlinksInPath().path
-            return resolvedFile.hasPrefix(resolvedRoot + "/")
+            let resolvedChatsDir = settings.exportDirectoryURL
+                .appendingPathComponent("chats", isDirectory: true)
+                .standardizedFileURL.resolvingSymlinksInPath().path
+            let resolvedFileURL = summary.fileURL.standardizedFileURL.resolvingSymlinksInPath()
+            return resolvedFileURL.deletingLastPathComponent().path == resolvedChatsDir
+                && resolvedFileURL.pathExtension.lowercased() == "md"
         case .rawMemoryHub:
             return settings.rawMemoryHubEnabled
         case .externalFolder:

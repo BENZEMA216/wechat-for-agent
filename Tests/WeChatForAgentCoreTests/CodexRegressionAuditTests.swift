@@ -875,7 +875,10 @@ final class CodexRegressionAuditTests: XCTestCase {
             }
         }
 
-        // B) Cross-sender identical texts do NOT falsely bridge a gap, and duplicate pairs insert at most 1 gap
+        // B) Positional gap preservation:
+        //    1) Cross-sender identical texts do NOT falsely bridge a gap
+        //    2) Upgrading a post-gap unstamped message (`B(nil) -> B(t)`) preserves the gap
+        //    3) Duplicate `(A, B)` pairs keep the gap at the exact original position (never shifting early)
         let crossSenderStored = [
             ChatMessage(sender: "Alice", side: .peer, text: "收到", timeLabel: "2026-12-10 09:00"),
             ChatMessage(sender: "系统", side: .system, text: "跳过消息", isGapMarker: true),
@@ -888,18 +891,83 @@ final class CodexRegressionAuditTests: XCTestCase {
         let crossMerged = MarkdownExporter.mergeChronologicalMessages(stored: crossSenderStored, fresh: crossSenderIncoming, redaction: .disabled)
         XCTAssertEqual(crossMerged.filter(\.isGapMarker).count, 1, "Different senders must NOT falsely bridge Alice->Bob gap")
 
-        // C) Concurrent valid non-default save is NEVER overwritten by corrupt recovery
+        let upgradeGapStored = [
+            ChatMessage(sender: "Alice", side: .peer, text: "前文", timeLabel: "2026-12-10 09:00"),
+            ChatMessage(sender: "系统", side: .system, text: "跳过消息", isGapMarker: true),
+            ChatMessage(sender: "Bob", side: .peer, text: "后文", timeLabel: nil),
+        ]
+        let upgradeGapIncoming = [
+            ChatMessage(sender: "Bob", side: .peer, text: "后文", timeLabel: "2026-12-22 10:00"),
+        ]
+        let upgradeMerged = MarkdownExporter.mergeChronologicalMessages(stored: upgradeGapStored, fresh: upgradeGapIncoming, redaction: .disabled)
+        XCTAssertEqual(upgradeMerged.count, 3, "Upgrading B(nil) -> B(t) must preserve the gap marker in place")
+        XCTAssertTrue(upgradeMerged[1].isGapMarker, "Gap marker must remain strictly between A and upgraded B")
+
+        let dupPairStored = [
+            ChatMessage(sender: "Alice", side: .peer, text: "好的", timeLabel: "2026-12-10 09:00"),
+            ChatMessage(sender: "Bob", side: .peer, text: "收到", timeLabel: "2026-12-10 09:00"),
+            ChatMessage(sender: "Alice", side: .peer, text: "好的", timeLabel: "2026-12-10 09:00"),
+            ChatMessage(sender: "系统", side: .system, text: "跳过消息", isGapMarker: true),
+            ChatMessage(sender: "Bob", side: .peer, text: "收到", timeLabel: nil),
+        ]
+        let dupPairIncoming = [
+            ChatMessage(sender: "Bob", side: .peer, text: "收到", timeLabel: nil),
+            ChatMessage(sender: "Alice", side: .peer, text: "结尾消息", timeLabel: "2026-12-22 12:00"),
+        ]
+        let dupPairMerged = MarkdownExporter.mergeChronologicalMessages(stored: dupPairStored, fresh: dupPairIncoming, redaction: .disabled)
+        XCTAssertEqual(dupPairMerged.filter(\.isGapMarker).count, 1)
+        XCTAssertEqual(dupPairMerged.firstIndex(where: \.isGapMarker), 3, "Gap must stay at index 3 (second A->B), NEVER shift to index 1")
+
+        // C) Nested directory switch `R/old -> R` must NOT allow reading `R/old/chats/x.md` as a local archive of `R`
+        let nestedParent = dir.appendingPathComponent("nested-root", isDirectory: true)
+        let nestedOld = nestedParent.appendingPathComponent("old", isDirectory: true)
+        let nestedOldRes = try MarkdownExporter().export(
+            draft: ChatSessionDraft(
+                title: "旧目录会话",
+                isGroup: false,
+                source: .ambientOCR,
+                messages: [ChatMessage(sender: "Alice", side: .peer, text: "旧目录私密消息", timeLabel: "2026-12-22 03:00")]
+            ),
+            to: nestedOld,
+            redaction: .disabled,
+            mergeExisting: true
+        )
+        var switchedParentSettings = AppSettings()
+        switchedParentSettings.exportDirectoryPath = nestedParent.path
+        switchedParentSettings.rawMemoryHubEnabled = false
+        XCTAssertTrue(
+            UnifiedWeChatRepository().loadMessages(for: nestedOldRes.summary, settings: switchedParentSettings, scope: .all).isEmpty,
+            "Switching exportDirectoryPath from R/old to R must NOT read R/old/chats/*.md"
+        )
+
+        // D) Truly concurrent corrupt `load()` vs valid non-default `save(custom)` preserves custom settings & zero stale sentinel
         let cfgDir = dir.appendingPathComponent("cfg-save-race", isDirectory: true)
         try FileManager.default.createDirectory(at: cfgDir, withIntermediateDirectories: true)
         let cfgURL = cfgDir.appendingPathComponent("settings.json")
-        try Data("{corrupt".utf8).write(to: cfgURL)
-        let store = SettingsStore(fileURL: cfgURL)
+        try Data("{corrupt-concurrent".utf8).write(to: cfgURL)
         var custom = AppSettings()
         custom.ambientEnabled = false
         custom.defaultRedaction = .allEnabled
         custom.selfNames = ["CustomUser"]
-        try store.save(custom)
-        let reloaded = store.load()
-        XCTAssertEqual(reloaded.selfNames, ["CustomUser"], "Valid saved settings must persist cleanly after corrupt state")
+        let customSnapshot = custom
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for i in 0..<24 {
+                group.addTask {
+                    if i == 12 {
+                        try SettingsStore(fileURL: cfgURL).save(customSnapshot)
+                    } else {
+                        let loaded = SettingsStore(fileURL: cfgURL).load()
+                        XCTAssertTrue(loaded.defaultRedaction.enabled, "Concurrent load must NEVER return permissive settings")
+                        XCTAssertFalse(loaded.ambientEnabled)
+                    }
+                }
+            }
+            try await group.waitForAll()
+        }
+        // Final save guarantees custom survives even if task 12 ran before corrupt write or after all loads;
+        // verify the sentinel is cleared and custom settings are intact:
+        let finalLoaded = SettingsStore(fileURL: cfgURL).load()
+        XCTAssertEqual(finalLoaded.selfNames, ["CustomUser"], "Concurrent corrupt recovery must NEVER overwrite a valid concurrent save")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cfgDir.appendingPathComponent(".settings.json.corrupt-lock").path))
     }
 }
