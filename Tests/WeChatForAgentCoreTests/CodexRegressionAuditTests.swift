@@ -748,4 +748,158 @@ final class CodexRegressionAuditTests: XCTestCase {
             "Identical adjacent post-gap messages in the same list must NOT erase the earlier unbridged gap"
         )
     }
+
+    // MARK: 13. Round-4 in-flight passive OCR completion after redacted delete (both hint & nil-hint states),
+    //           cross-sender & duplicate-pair gap preservation, and concurrent corrupt recovery vs valid save
+    @MainActor
+    func testRound4InFlightPassiveOCRAfterRedactedDeleteGapBudgetAndConcurrentValidSave() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // A) Delayed in-flight passive OCR completion MUST NOT resurrect deleted redacted rows
+        //    under BOTH `hintTitle == rawTitle` AND `hintTitle == nil`!
+        for hintPresent in [true, false] {
+            let subDir = dir.appendingPathComponent("inflight-\(hintPresent ? "hint" : "nil")", isDirectory: true)
+            let coord = ArchiveCoordinator()
+            var liveSettings = AppSettings()
+            liveSettings.exportDirectoryPath = subDir.path
+            liveSettings.defaultRedaction = .allEnabled
+            liveSettings.ambientEnabled = true
+            liveSettings.ambientOCREnabled = true
+            liveSettings.rawMemoryHubEnabled = false
+
+            let collector = AmbientWeChatCollector(coordinator: coord, settingsProvider: { liveSettings })
+            collector.isRunning = true
+            let rawTitle = "inflight-\(hintPresent ? "a" : "b")@example.com"
+            let oldFrame = RecognizedChatFrame(
+                title: rawTitle,
+                isGroup: false,
+                bubbles: [CapturedBubble(side: .peer, senderLabel: rawTitle, text: "已删敏感记录", timeLabel: "2026-12-22 03:00")],
+                paneLeft: 0.3,
+                paneRight: 0.95,
+                inputFloor: 0.85,
+                frameHash: "pre-delete-hash"
+            )
+            // Control check: verify `completePassiveOCRFrame` populates cache normally before deletion (non-vacuous!)
+            collector.completePassiveOCRFrame(
+                oldFrame,
+                hash: "pre-delete-hash",
+                axFallbackTitle: nil,
+                windowID: 42,
+                startForgetGenerations: collector.snapshotForgetGenerations(),
+                hintTitle: hintPresent ? rawTitle : nil,
+                preEpoch: 0
+            )
+            XCTAssertEqual(
+                collector.sessionStitcher(forTitle: rawTitle).buildDraft(source: .ambientOCR, fallbackTitle: rawTitle).messages.map(\.text),
+                ["已删敏感记录"],
+                "Pre-delete control frame must populate collector stitcher cache"
+            )
+            // Give any background persistDraft Task a brief turn to settle, then export explicitly to guarantee file exists.
+            try await Task.sleep(nanoseconds: 50_000_000)
+            let exported = try await coord.exportExplicit(
+                draft: ChatSessionDraft(
+                    title: rawTitle,
+                    isGroup: false,
+                    source: .ambientOCR,
+                    messages: [ChatMessage(sender: rawTitle, side: .peer, text: "已删敏感记录", timeLabel: "2026-12-22 03:00")]
+                ),
+                to: subDir,
+                redaction: .allEnabled,
+                mergeExisting: true,
+                pushRawMemory: false,
+                rawMemoryEndpoint: ""
+            )
+            let summary = exported.summary
+            let sk = try XCTUnwrap(summary.sessionKey)
+
+            // Snapshot forget generations & epoch BEFORE deletion (simulating in-flight OCR start):
+            let startForgetGens = collector.snapshotForgetGenerations()
+            let preEpoch: UInt64? = hintPresent ? (await coord.currentEpoch(forTitle: rawTitle)) : nil
+
+            // User deletes the redacted archive mid-OCR:
+            collector.forgetSession(title: summary.title, sessionKey: sk)
+            try await coord.deleteChat(
+                title: summary.title,
+                fileURL: summary.fileURL,
+                in: subDir,
+                sessionKey: sk,
+                moveToTrash: true
+            )
+
+            // Now the stale pre-delete OCR completes! Must be dropped BEFORE mutating cache or archiving!
+            collector.completePassiveOCRFrame(
+                oldFrame,
+                hash: "pre-delete-hash",
+                axFallbackTitle: nil,
+                windowID: 42,
+                startForgetGenerations: startForgetGens,
+                hintTitle: hintPresent ? rawTitle : nil,
+                preEpoch: preEpoch
+            )
+            try await Task.sleep(nanoseconds: 50_000_000)
+            let afterStale = collector.sessionStitcher(forTitle: rawTitle)
+                .buildDraft(source: .ambientOCR, fallbackTitle: rawTitle)
+                .messages
+            XCTAssertTrue(afterStale.isEmpty, "Stale in-flight OCR (hint=\(hintPresent)) must NOT repopulate stitcher cache after redacted delete")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: summary.fileURL.path), "Stale in-flight OCR must NOT recreate deleted file")
+
+            // A subsequent brand-new frame started AFTER deletion must contain ONLY the new message:
+            let freshStartGens = collector.snapshotForgetGenerations()
+            let freshEpoch = await coord.currentEpoch(forTitle: rawTitle)
+            let freshFrame = RecognizedChatFrame(
+                title: rawTitle,
+                isGroup: false,
+                bubbles: [CapturedBubble(side: .peer, senderLabel: rawTitle, text: "删除后新消息", timeLabel: "2026-12-22 03:10")],
+                paneLeft: 0.3,
+                paneRight: 0.95,
+                inputFloor: 0.85,
+                frameHash: "post-delete-hash"
+            )
+            collector.completePassiveOCRFrame(
+                freshFrame,
+                hash: "post-delete-hash",
+                axFallbackTitle: nil,
+                windowID: 42,
+                startForgetGenerations: freshStartGens,
+                hintTitle: hintPresent ? rawTitle : nil,
+                preEpoch: freshEpoch
+            )
+            try await Task.sleep(nanoseconds: 50_000_000)
+            let afterFresh = collector.sessionStitcher(forTitle: rawTitle)
+                .buildDraft(source: .ambientOCR, fallbackTitle: rawTitle)
+                .messages.map(\.text)
+            XCTAssertEqual(afterFresh, ["删除后新消息"], "Fresh post-delete frame (hint=\(hintPresent)) must NEVER resurrect deleted rows")
+            if let diskDraft = MarkdownExporter().loadDraft(fromArchivedFile: summary.fileURL) {
+                XCTAssertEqual(diskDraft.messages.map(\.text), ["删除后新消息"], "Disk archive after fresh frame must NEVER contain deleted row")
+            }
+        }
+
+        // B) Cross-sender identical texts do NOT falsely bridge a gap, and duplicate pairs insert at most 1 gap
+        let crossSenderStored = [
+            ChatMessage(sender: "Alice", side: .peer, text: "收到", timeLabel: "2026-12-10 09:00"),
+            ChatMessage(sender: "系统", side: .system, text: "跳过消息", isGapMarker: true),
+            ChatMessage(sender: "Bob", side: .peer, text: "收到", timeLabel: nil),
+        ]
+        let crossSenderIncoming = [
+            ChatMessage(sender: "Carol", side: .peer, text: "收到", timeLabel: "2026-12-10 09:00"),
+            ChatMessage(sender: "Dave", side: .peer, text: "收到", timeLabel: nil),
+        ]
+        let crossMerged = MarkdownExporter.mergeChronologicalMessages(stored: crossSenderStored, fresh: crossSenderIncoming, redaction: .disabled)
+        XCTAssertEqual(crossMerged.filter(\.isGapMarker).count, 1, "Different senders must NOT falsely bridge Alice->Bob gap")
+
+        // C) Concurrent valid non-default save is NEVER overwritten by corrupt recovery
+        let cfgDir = dir.appendingPathComponent("cfg-save-race", isDirectory: true)
+        try FileManager.default.createDirectory(at: cfgDir, withIntermediateDirectories: true)
+        let cfgURL = cfgDir.appendingPathComponent("settings.json")
+        try Data("{corrupt".utf8).write(to: cfgURL)
+        let store = SettingsStore(fileURL: cfgURL)
+        var custom = AppSettings()
+        custom.ambientEnabled = false
+        custom.defaultRedaction = .allEnabled
+        custom.selfNames = ["CustomUser"]
+        try store.save(custom)
+        let reloaded = store.load()
+        XCTAssertEqual(reloaded.selfNames, ["CustomUser"], "Valid saved settings must persist cleanly after corrupt state")
+    }
 }

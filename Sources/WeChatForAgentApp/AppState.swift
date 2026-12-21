@@ -288,11 +288,17 @@ final class AppState: ObservableObject {
             || updated.rawMemoryHubEnabled != previous.rawMemoryHubEnabled
             || updated.rawMemoryHubPath != previous.rawMemoryHubPath
             || updated.rawMemoryIncludeLocalOnly != previous.rawMemoryIncludeLocalOnly
+            || updated.rawMemorySyncEnabled != previous.rawMemorySyncEnabled
+            || updated.rawMemoryEndpoint != previous.rawMemoryEndpoint
             || updated.externalSourceDirs != previous.externalSourceDirs
         if privacyOrSourcesChanged {
             privacyPolicyVersion &+= 1
         }
         settings = updated
+        if dirChanged || sourcesChanged {
+            // Immediately drop rows from switched/unmounted origins before async refresh completes.
+            exportedChats = exportedChats.filter { Self.isSummaryWithinCurrentSources($0, settings: updated) }
+        }
         var savedOK = true
         do {
             try settingsStore.save(updated)
@@ -603,6 +609,7 @@ final class AppState: ObservableObject {
             let repo = self.unifiedRepository
 
             var backfill: GrabBackfillResult? = nil
+            var activatedWeChatDuringGrab = false
             let hasScreenPerm = self.refreshPermissions().hasScreenRecording
             if hasScreenPerm {
                 backfill = await self.collector.captureCurrentSessionToScope(
@@ -619,6 +626,9 @@ final class AppState: ObservableObject {
                     markSelfClipboardWrite: { [weak self] changeCount in
                         self?.clipboardWatcher.markSelfClipboardWrite(changeCount: changeCount)
                     },
+                    onWeChatActivated: {
+                        activatedWeChatDuringGrab = true
+                    },
                     onProgress: { [weak self] prog in
                         guard let self else { return }
                         if let statusText = prog.statusText, !statusText.isEmpty {
@@ -634,11 +644,12 @@ final class AppState: ObservableObject {
             }
 
             // If we activated WeChat solely to scroll from an editor/Codex shortcut (`⌥⇧C`), smoothly
-            // return focus to the originating app even when capture failed (`backfill == nil`), unless
-            // the user manually intervened or switched windows away from WeChat.
+            // return focus to the originating app (even if capture failed) ONLY while WeChat is STILL
+            // frontmost — never stealing focus if the user switched to a third app!
             if let orig = originatingApp,
                !orig.isTerminated,
-               (backfill?.didActivateWeChat == true || NSWorkspace.shared.frontmostApplication?.bundleIdentifier == CaptureBoundary.chatBundleID),
+               activatedWeChatDuringGrab,
+               NSWorkspace.shared.frontmostApplication?.bundleIdentifier == CaptureBoundary.chatBundleID,
                backfill?.stopReason != .userIntervened,
                backfill?.stopReason != .windowLost
             {
@@ -981,16 +992,21 @@ final class AppState: ObservableObject {
         scope: CopyMessageScope? = nil,
         forceFileRef: Bool = false
     ) {
+        guard Self.isSummaryWithinCurrentSources(summary, settings: settings) else {
+            showToast("「\(summary.title)」所属来源已切换或移除，请刷新列表", isError: true)
+            refreshExportedChatsAsync()
+            return
+        }
         deliveryGeneration &+= 1
         let myDeliveryGen = deliveryGeneration
         let startPrivacyVer = privacyPolicyVersion
         let effectiveScope = scope ?? settings.quickCopyScope
+        let isDateBounded = (effectiveScope == .today || effectiveScope == .last7Days)
         let useFileRef = forceFileRef || (settings.clipboardOutputMode == .codexFileRef && scope == nil)
 
         if useFileRef {
             // For date-bounded scopes (.today / .last7Days), NEVER hand out an entire full-history file when
             // the requested date window has 0 matching messages — always verify & materialize scoped messages!
-            let isDateBounded = (effectiveScope == .today || effectiveScope == .last7Days)
             let safeToLinkLocalFile = !isDateBounded
                 && summary.origin == .localArchive
                 && FileManager.default.fileExists(atPath: summary.fileURL.path)
@@ -1116,8 +1132,11 @@ final class AppState: ObservableObject {
                     }
                     return .readFailed
                 }
-                // Fail closed on redaction: never point Agent at a file that doesn't satisfy current redaction categories.
-                let safeToLinkLocalFile = summary.origin == .localArchive
+                // Fail closed on BOTH redaction and date-bounded scopes: NEVER attach a full-history
+                // `chats/*.md` file reference when copying `.today` or `.last7Days` plain text!
+                let safeToLinkLocalFile = !isDateBounded
+                    && summary.origin == .localArchive
+                    && Self.isSummaryWithinCurrentSources(summary, settings: snapshot)
                     && FileManager.default.fileExists(atPath: summary.fileURL.path)
                     && summary.satisfiesRedaction(snapshot.defaultRedaction)
                 let fileURL: URL? = safeToLinkLocalFile ? summary.fileURL : nil
@@ -1167,6 +1186,11 @@ final class AppState: ObservableObject {
 
     /// Explicit, menu-only action: copies the bundle as a fallback, then opens the chat in Codex via `codex://`.
     func openChatInCodexDeepLink(_ summary: ExportedChatSummary, scope: CopyMessageScope? = nil) {
+        guard Self.isSummaryWithinCurrentSources(summary, settings: settings) else {
+            showToast("「\(summary.title)」所属来源已切换或移除，请刷新列表", isError: true)
+            refreshExportedChatsAsync()
+            return
+        }
         deliveryGeneration &+= 1
         let myDeliveryGen = deliveryGeneration
         let startPrivacyVer = privacyPolicyVersion
@@ -1534,8 +1558,10 @@ final class AppState: ObservableObject {
 
     func openPreviewForExistingChat(_ summary: ExportedChatSummary) {
         guard summary.origin == .localArchive,
+              Self.isSummaryWithinCurrentSources(summary, settings: settings),
               let loadedDraft = exporter.loadDraft(fromArchivedFile: summary.fileURL) else {
-            showToast("无法读取会话文件", isError: true)
+            showToast("无法读取会话文件（目录可能已切换）", isError: true)
+            refreshExportedChatsAsync()
             return
         }
         onClosePopover?()
@@ -1675,6 +1701,11 @@ final class AppState: ObservableObject {
     }
 
     func copyCodexPrompt(for summary: ExportedChatSummary) {
+        guard Self.isSummaryWithinCurrentSources(summary, settings: settings) else {
+            showToast("「\(summary.title)」所属来源已切换或移除，请刷新列表", isError: true)
+            refreshExportedChatsAsync()
+            return
+        }
         let safeToLinkLocalFile = summary.origin == .localArchive
             && FileManager.default.fileExists(atPath: summary.fileURL.path)
             && summary.satisfiesRedaction(settings.defaultRedaction)
@@ -1691,8 +1722,10 @@ final class AppState: ObservableObject {
     }
 
     func copyFullMarkdown(for summary: ExportedChatSummary) {
-        guard summary.origin == .localArchive else {
-            showToast("无法读取文件内容", isError: true)
+        guard summary.origin == .localArchive,
+              Self.isSummaryWithinCurrentSources(summary, settings: settings) else {
+            showToast("无法读取文件内容（目录可能已切换）", isError: true)
+            refreshExportedChatsAsync()
             return
         }
         if settings.defaultRedaction.enabled && !summary.satisfiesRedaction(settings.defaultRedaction) {
@@ -2140,6 +2173,27 @@ final class AppState: ObservableObject {
 
     nonisolated static func applyScope(_ scope: CopyMessageScope, to messages: [ChatMessage]) -> [ChatMessage] {
         MarkdownExporter.filterMessagesByScope(scope, messages: messages)
+    }
+
+    /// Verifies a cached `ExportedChatSummary` row still belongs to the currently active export directory,
+    /// mounted external directories, or enabled Raw Memory Hub (preventing stale row delivery/preview
+    /// during the async list refresh window after switching directories or unmounting sources).
+    nonisolated static func isSummaryWithinCurrentSources(_ summary: ExportedChatSummary, settings: AppSettings) -> Bool {
+        switch summary.origin {
+        case .localArchive:
+            let resolvedRoot = settings.exportDirectoryURL.standardizedFileURL.resolvingSymlinksInPath().path
+            let resolvedFile = summary.fileURL.standardizedFileURL.resolvingSymlinksInPath().path
+            return resolvedFile.hasPrefix(resolvedRoot + "/")
+        case .rawMemoryHub:
+            return settings.rawMemoryHubEnabled
+        case .externalFolder:
+            let resolvedFile = summary.fileURL.standardizedFileURL.resolvingSymlinksInPath().path
+            return settings.externalSourceDirs.contains { rawDir in
+                let expanded = NSString(string: rawDir).expandingTildeInPath
+                let resolvedDir = URL(fileURLWithPath: expanded).standardizedFileURL.resolvingSymlinksInPath().path
+                return resolvedFile == resolvedDir || resolvedFile.hasPrefix(resolvedDir + "/")
+            }
+        }
     }
 
     /// Writes an ephemeral `0o600` Markdown copy under `<exportRoot>/exports/<slug>_<id>.md` (never `chats/` or `INDEX.md`).

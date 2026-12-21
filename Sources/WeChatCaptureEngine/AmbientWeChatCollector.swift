@@ -82,7 +82,7 @@ public struct GrabBackfillResult: Sendable {
 /// - Shares `ArchiveCoordinator` with `AppState` so excluded/deleted chats can never be resurrected.
 @MainActor
 public final class AmbientWeChatCollector: ObservableObject {
-    @Published public private(set) var isRunning: Bool = false
+    @Published public internal(set) var isRunning: Bool = false
     @Published public private(set) var isWeChatFrontmost: Bool = false
     @Published public private(set) var lastCapturedChat: String? = nil
     @Published public private(set) var lastCapturedAt: Date? = nil
@@ -231,6 +231,18 @@ public final class AmbientWeChatCollector: ObservableObject {
             stitchersBySlug.removeValue(forKey: sk)
         }
         lastFrameHashes.removeAll()
+    }
+
+    func isChatForgottenSince(_ startForgetGenerations: [String: UInt64], forTitle title: String) -> Bool {
+        let slug = TextSanitizer.safeFileSlug(for: title).lowercased()
+        let canonKey = Self.canonicalStitcherKey(forTitle: title)
+        return forgetGenerationsBySlug[slug, default: 0] != startForgetGenerations[slug, default: 0]
+            || forgetGenerationsBySlug[canonKey, default: 0] != startForgetGenerations[canonKey, default: 0]
+    }
+
+    /// Snapshot of current forget generations (used by async OCR tasks and unit tests).
+    func snapshotForgetGenerations() -> [String: UInt64] {
+        forgetGenerationsBySlug
     }
 
     // MARK: - Workspace Lifecycle (Zero CPU Outside WeChat)
@@ -528,6 +540,7 @@ public final class AmbientWeChatCollector: ObservableObject {
         storedMessagesProvider: (@Sendable (String) async -> [ChatMessage])? = nil,
         setClipboardSuppressed: ((Bool) -> Void)? = nil,
         markSelfClipboardWrite: ((Int) -> Void)? = nil,
+        onWeChatActivated: (() -> Void)? = nil,
         onProgress: ((GrabBackfillProgress) -> Void)? = nil
     ) async -> GrabBackfillResult? {
         guard !isBackfilling else { return nil }
@@ -569,6 +582,7 @@ public final class AmbientWeChatCollector: ObservableObject {
         if !initialWin.isFrontmost && canSeekBottom {
             CaptureBoundary.activateWeChat()
             activatedWeChat = true
+            onWeChatActivated?()
             // Wait up to 220ms polling until WeChat actually becomes frontmost on dual-display setups.
             for _ in 0..<8 {
                 if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == CaptureBoundary.chatBundleID {
@@ -711,7 +725,6 @@ public final class AmbientWeChatCollector: ObservableObject {
         }
 
         let initialSlugKey = Self.canonicalStitcherKey(forTitle: targetTitle)
-        let targetSlug = TextSanitizer.safeFileSlug(for: targetTitle).lowercased()
         // Snapshot epoch BEFORE bottom-seek & backfill so a delete/exclude during bottom-seek CANNOT be resurrected!
         let initialEpoch = await coordinator.currentEpoch(forTitle: targetTitle)
         let initialHeaderFp = probeStart.geo.headerFingerprint
@@ -1208,8 +1221,7 @@ public final class AmbientWeChatCollector: ObservableObject {
 
         // Re-read live settings and verify the chat was not deleted/excluded mid-backfill before persisting.
         let liveSettings = settingsProvider()
-        let notForgotten = forgetGenerationsBySlug[targetSlug, default: 0] == startForgetGenerations[targetSlug, default: 0]
-            && forgetGenerationsBySlug[initialSlugKey, default: 0] == startForgetGenerations[initialSlugKey, default: 0]
+        let notForgotten = !isChatForgottenSince(startForgetGenerations, forTitle: targetTitle)
         if !usedFallbackTitle && notForgotten {
             stitchersBySlug[initialSlugKey] = stitcher
         }
@@ -1310,8 +1322,7 @@ public final class AmbientWeChatCollector: ObservableObject {
             return copy
         }
 
-        let slug = TextSanitizer.safeFileSlug(for: frame.title).lowercased()
-        let notForgotten = forgetGenerationsBySlug[slug, default: 0] == startForgetGenerations[slug, default: 0]
+        let notForgotten = !isChatForgottenSince(startForgetGenerations, forTitle: frame.title)
         let stitcher = (frame.usedFallbackTitle || !notForgotten) ? TimelineStitcher() : sessionStitcher(forTitle: frame.title)
         let report = stitcher.ingestFrame(
             title: frame.title,
@@ -1329,12 +1340,17 @@ public final class AmbientWeChatCollector: ObservableObject {
         let liveSettings = settingsProvider()
         if !frame.usedFallbackTitle, notForgotten, liveSettings.allowsAmbientCapture(forTitle: frame.title) {
             let coord = coordinator
-            let sameHintSlug = hintTitle.map { TextSanitizer.safeFileSlug(for: $0).lowercased() == slug } ?? false
+            let frameCanonKey = Self.canonicalStitcherKey(forTitle: frame.title)
+            let sameHintKey = hintTitle.map { Self.canonicalStitcherKey(forTitle: $0) == frameCanonKey } ?? false
             let expectedEpoch: UInt64
-            if sameHintSlug, let preEpoch {
+            if sameHintKey, let preEpoch {
                 expectedEpoch = preEpoch
             } else {
                 expectedEpoch = await coord.currentEpoch(forTitle: draft.title)
+            }
+            // Re-verify forget generation after async epoch read before touching disk.
+            guard !isChatForgottenSince(startForgetGenerations, forTitle: frame.title) else {
+                return (title: frame.title, messages: draft.messages, newlyAdded: 0)
             }
             if let result = await coord.persistAmbient(draft: draft, expectedEpoch: expectedEpoch, settings: liveSettings) {
                 added = result.addedCount
@@ -1475,32 +1491,51 @@ public final class AmbientWeChatCollector: ObservableObject {
                 guard let processed else { return }
 
                 await MainActor.run {
-                    // Re-check paused/enabled/backfill/forget state after async OCR completes so passive scans
-                    // never race with `captureCurrentSessionToScope` or resurrect a deleted/excluded chat.
-                    let liveSettings = self.settingsProvider()
-                    guard self.isRunning, !self.isBackfilling, liveSettings.ambientEnabled, liveSettings.ambientOCREnabled else { return }
-                    self.lastFrameHashes[windowID] = processed.hash
-                    guard let frame = processed.frame else {
-                        // Clear stale previous-chat title on the floating dock pill when switching to a
-                        // pure-emoji contact (or update to AX-recovered emoji title if available).
-                        if self.isWeChatFrontmost {
-                            self.currentWeChatWindowTitle = processed.axFallbackTitle
-                        }
-                        return
-                    }
-                    let slug = TextSanitizer.safeFileSlug(for: frame.title).lowercased()
-                    guard self.forgetGenerationsBySlug[slug, default: 0] == startForgetGenerations[slug, default: 0] else { return }
-                    let matchedEpoch: UInt64? = if let hintTitle, TextSanitizer.safeFileSlug(for: hintTitle).lowercased() == slug {
-                        preEpoch
-                    } else {
-                        nil
-                    }
-                    self.ingestRecognizedOCRFrame(frame, settings: liveSettings, preCapturedEpoch: matchedEpoch)
+                    self.completePassiveOCRFrame(
+                        processed.frame,
+                        hash: processed.hash,
+                        axFallbackTitle: processed.axFallbackTitle,
+                        windowID: windowID,
+                        startForgetGenerations: startForgetGenerations,
+                        hintTitle: hintTitle,
+                        preEpoch: preEpoch
+                    )
                 }
             } catch {
                 // Transient window/capture error; skip cleanly until next tick
             }
         }
+    }
+
+    func completePassiveOCRFrame(
+        _ frame: RecognizedChatFrame?,
+        hash: String,
+        axFallbackTitle: String?,
+        windowID: CGWindowID,
+        startForgetGenerations: [String: UInt64],
+        hintTitle: String?,
+        preEpoch: UInt64?
+    ) {
+        // Re-check paused/enabled/backfill/forget state (BOTH slug and canonical sessionKey!) after async OCR
+        // completes so passive scans NEVER race with `captureCurrentSessionToScope` or resurrect a deleted/excluded
+        // redacted chat into the in-memory stitcher cache or archive.
+        let liveSettings = settingsProvider()
+        guard isRunning, !isBackfilling, liveSettings.ambientEnabled, liveSettings.ambientOCREnabled else { return }
+        lastFrameHashes[windowID] = hash
+        guard let frame else {
+            if isWeChatFrontmost {
+                currentWeChatWindowTitle = axFallbackTitle
+            }
+            return
+        }
+        guard !isChatForgottenSince(startForgetGenerations, forTitle: frame.title) else { return }
+        let frameCanonKey = Self.canonicalStitcherKey(forTitle: frame.title)
+        let matchedEpoch: UInt64? = if let hintTitle, Self.canonicalStitcherKey(forTitle: hintTitle) == frameCanonKey {
+            preEpoch
+        } else {
+            nil
+        }
+        ingestRecognizedOCRFrame(frame, settings: liveSettings, preCapturedEpoch: matchedEpoch)
     }
 
     func ingestRecognizedOCRFrame(_ frame: RecognizedChatFrame, settings: AppSettings, preCapturedEpoch: UInt64? = nil) {
