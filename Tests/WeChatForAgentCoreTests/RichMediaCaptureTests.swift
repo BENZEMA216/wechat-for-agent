@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import ImageIO
 import XCTest
 @testable import WeChatCaptureEngine
 @testable import WeChatForAgentCore
@@ -666,5 +667,351 @@ final class RichMediaCaptureTests: XCTestCase {
         XCTAssertTrue(scroller.isMonitoringUserIntervention)
         scroller.stopMonitoringUserIntervention()
         XCTAssertFalse(scroller.isMonitoringUserIntervention)
+    }
+
+    // MARK: - 7. WeChat 4.x Custom Pasteboard Flavors (appmsg XML, Binary Plist, RTF) & TIFF/Legacy File Image
+
+    @MainActor
+    func testExtractHTTPURLFromWeChatAppMsgXMLBinaryPlistAndCustomFlavors() throws {
+        let pb = NSPasteboard(name: NSPasteboard.Name("wfa.test.appmsg.\(UUID().uuidString)"))
+        defer { pb.releaseGlobally() }
+
+        // 1) WeChat 4.x `appmsg` XML inside custom pasteboard flavor (`com.tencent.xinWeChat.msg`) with
+        //    thumbnail CDN tags BEFORE `<url><![CDATA[...&amp;...]]></url>` and title-only `.string`.
+        let appMsgXML = """
+        <msg>
+          <appmsg appid="" sdkver="0">
+            <title>示例笔记标题</title>
+            <des>卡片摘要</des>
+            <cdnthumburl>https://sns-webpic-qc.xhscdn.com/thumb.jpg</cdnthumburl>
+            <thumburl>https://mmbiz.qpic.cn/mmbiz_jpg/thumb/0</thumburl>
+            <headimgurl>https://wx.qlogo.cn/mmhead/avatar/0</headimgurl>
+            <url><![CDATA[https://www.xiaohongshu.com/user/profile/abc?xsec_token=1&amp;source=share]]></url>
+          </appmsg>
+        </msg>
+        """
+        pb.clearContents()
+        let xmlItem = NSPasteboardItem()
+        xmlItem.setString("示例笔记标题", forType: .string)
+        xmlItem.setData(Data(appMsgXML.utf8), forType: NSPasteboard.PasteboardType("com.tencent.xinWeChat.msg"))
+        pb.writeObjects([xmlItem])
+        XCTAssertEqual(
+            WeChatClipboardWatcher.extractHTTPURL(from: pb),
+            "https://www.xiaohongshu.com/user/profile/abc?xsec_token=1&source=share",
+            "Must extract decoded <url> CDATA and ignore <cdnthumburl>/<thumburl>/<headimgurl>"
+        )
+
+        // 2) UTF-16LE custom flavor with empty `<url />` and populated `<weburl>`
+        let webURLXML = "<msg><appmsg><url /><weburl>https://example.org/docs/design?v=2&amp;lang=zh</weburl></appmsg></msg>"
+        let utf16Data = try XCTUnwrap(webURLXML.data(using: .utf16LittleEndian))
+        pb.clearContents()
+        let utf16Item = NSPasteboardItem()
+        utf16Item.setData(utf16Data, forType: NSPasteboard.PasteboardType("com.tencent.xinWeChat.msg"))
+        pb.writeObjects([utf16Item])
+        XCTAssertEqual(
+            WeChatClipboardWatcher.extractHTTPURL(from: pb),
+            "https://example.org/docs/design?v=2&lang=zh"
+        )
+
+        // 3) Thumbnail-only custom flavor must NEVER return thumbnail CDN URLs
+        let thumbOnlyXML = """
+        <msg><appmsg>
+          <cdnthumburl>https://sns-webpic-qc.xhscdn.com/thumb.jpg</cdnthumburl>
+          <thumburl>https://mmbiz.qpic.cn/mmbiz_png/abc/0</thumburl>
+          <iconurl>https://ci.xiaohongshu.com/icon.png</iconurl>
+        </appmsg></msg>
+        """
+        pb.clearContents()
+        let thumbItem = NSPasteboardItem()
+        thumbItem.setData(Data(thumbOnlyXML.utf8), forType: NSPasteboard.PasteboardType("com.tencent.xinWeChat.msg"))
+        pb.writeObjects([thumbItem])
+        XCTAssertNil(WeChatClipboardWatcher.extractHTTPURL(from: pb))
+
+        // 4) Binary plist custom pasteboard flavor prioritizing link keys and ignoring thumb/icon/cover keys
+        let plistDict: [String: Any] = [
+            "thumbUrl": "https://sns-webpic-qc.xhscdn.com/cover.webp",
+            "iconHref": "https://ci.xiaohongshu.com/app.png",
+            "avatar_url": "https://wx.qlogo.cn/mmhead/ver_1/abc/0",
+            "meta": [
+                "coverLink": "https://example.com/banner.jpg",
+                "weburl": "https://example.com/articles/42?ref=card",
+            ],
+        ]
+        let bplistData = try PropertyListSerialization.data(fromPropertyList: plistDict, format: .binary, options: 0)
+        pb.clearContents()
+        let plistItem = NSPasteboardItem()
+        plistItem.setData(bplistData, forType: NSPasteboard.PasteboardType("com.tencent.xinWeChat.card.plist"))
+        pb.writeObjects([plistItem])
+        XCTAssertEqual(
+            WeChatClipboardWatcher.extractHTTPURL(from: pb),
+            "https://example.com/articles/42?ref=card"
+        )
+
+        // 5) General non-thumbnail fallback in RTF flavor skips image/CDN thumbnails and picks real page URL
+        let rtfPayload = #"{\rtf1\ansi preview https://sns-webpic-qc.xhscdn.com/pic.webp and https://cdn.example.net/img.png link https://example.org/read/99\par}"#
+        pb.clearContents()
+        let rtfItem = NSPasteboardItem()
+        rtfItem.setData(Data(rtfPayload.utf8), forType: .rtf)
+        pb.writeObjects([rtfItem])
+        XCTAssertEqual(
+            WeChatClipboardWatcher.extractHTTPURL(from: pb),
+            "https://example.org/read/99"
+        )
+
+        // 6) Sensitive pasteboards still fail closed even when custom flavors carry valid appmsg XML
+        pb.clearContents()
+        let concealedItem = NSPasteboardItem()
+        concealedItem.setData(Data(appMsgXML.utf8), forType: NSPasteboard.PasteboardType("com.tencent.xinWeChat.msg"))
+        concealedItem.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+        pb.writeObjects([concealedItem])
+        XCTAssertNil(WeChatClipboardWatcher.extractHTTPURL(from: pb))
+
+        // 7) XML PropertyList without a real URL MUST return nil (NEVER leak `apple.com/DTDs/PropertyList-1.0.dtd`)
+        let xmlPlistWithoutURL: [String: Any] = [
+            "type": "sticker",
+            "thumbUrl": "https://sns-webpic-qc.xhscdn.com/sticker.webp",
+            "title": "无链接卡片",
+        ]
+        let xmlPlistData = try PropertyListSerialization.data(fromPropertyList: xmlPlistWithoutURL, format: .xml, options: 0)
+        XCTAssertTrue(String(decoding: xmlPlistData, as: UTF8.self).contains("apple.com/DTDs/PropertyList-1.0.dtd"))
+        pb.clearContents()
+        let xmlPlistItem = NSPasteboardItem()
+        xmlPlistItem.setData(xmlPlistData, forType: NSPasteboard.PasteboardType("com.tencent.xinWeChat.card.xmlplist"))
+        pb.writeObjects([xmlPlistItem])
+        XCTAssertNil(
+            WeChatClipboardWatcher.extractHTTPURL(from: pb),
+            "XML plist without a real content URL must never leak Apple DTD URL"
+        )
+
+        // 8) Plist with `cdnurl` / `mmbiz.qpic.cn` before `weburl` MUST skip thumbnail CDN and pick `weburl`
+        let cdnBeforeWebURL: [String: Any] = [
+            "cdnurl": "https://mmbiz.qpic.cn/mmbiz_jpg/thumb/0?wx_fmt=jpeg",
+            "picUrl": "https://sns-webpic-qc.xhscdn.com/pic.webp",
+            "media": [
+                "url": "https://mmbiz.qpic.cn/mmbiz_png/nested/0",
+            ],
+            "weburl": "https://mp.weixin.qq.com/s/real-article-42",
+        ]
+        let cdnPlistData = try PropertyListSerialization.data(fromPropertyList: cdnBeforeWebURL, format: .binary, options: 0)
+        pb.clearContents()
+        let cdnPlistItem = NSPasteboardItem()
+        cdnPlistItem.setData(cdnPlistData, forType: NSPasteboard.PasteboardType("com.tencent.xinWeChat.card.plist"))
+        pb.writeObjects([cdnPlistItem])
+        XCTAssertEqual(
+            WeChatClipboardWatcher.extractHTTPURL(from: pb),
+            "https://mp.weixin.qq.com/s/real-article-42"
+        )
+
+        // 9) Nested thumbnail CDN `<url>` before real `<weburl>` in XML picks `<weburl>`
+        let xmlThumbURLBeforeWebURL = """
+        <msg><appmsg>
+          <url>https://mmbiz.qpic.cn/mmbiz_jpg/thumb/0</url>
+          <weburl>https://example.org/real-post/7</weburl>
+        </appmsg></msg>
+        """
+        pb.clearContents()
+        let thumbBeforeWebItem = NSPasteboardItem()
+        thumbBeforeWebItem.setData(Data(xmlThumbURLBeforeWebURL.utf8), forType: NSPasteboard.PasteboardType("com.tencent.xinWeChat.msg"))
+        pb.writeObjects([thumbBeforeWebItem])
+        XCTAssertEqual(
+            WeChatClipboardWatcher.extractHTTPURL(from: pb),
+            "https://example.org/real-post/7"
+        )
+
+        // 10) 50 KB adversarial repeated `<url>` ReDoS payload completes in linear time (< 50ms)
+        let redosPayload = String(repeating: "<url>", count: 10_000) + "</url>"
+        pb.clearContents()
+        let redosItem = NSPasteboardItem()
+        redosItem.setData(Data(redosPayload.utf8), forType: NSPasteboard.PasteboardType("com.tencent.xinWeChat.msg"))
+        pb.writeObjects([redosItem])
+        let start = CFAbsoluteTimeGetCurrent()
+        let redosResult = WeChatClipboardWatcher.extractHTTPURL(from: pb)
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+        XCTAssertNil(redosResult)
+        XCTAssertLessThan(elapsedMs, 50.0, "Linear appmsg tag scanner must complete 50 KB adversarial payload in < 50ms, took \(elapsedMs)ms")
+    }
+
+    @MainActor
+    func testExtractImagePayloadTIFFToPNGAndLegacyNSFilenamesPboardType() throws {
+        let pb = NSPasteboard(name: NSPasteboard.Name("wfa.test.tiff.\(UUID().uuidString)"))
+        defer { pb.releaseGlobally() }
+
+        // 1) `public.tiff` only -> decoded via ImageIO and re-encoded as valid PNG (`ext == "png"`)
+        let rep = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 4,
+            pixelsHigh: 4,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ))
+        let tiffData = try XCTUnwrap(rep.representation(using: .tiff, properties: [:]))
+        pb.clearContents()
+        let tiffItem = NSPasteboardItem()
+        tiffItem.setData(tiffData, forType: .tiff)
+        pb.writeObjects([tiffItem])
+
+        let extractedTIFF = try XCTUnwrap(WeChatClipboardWatcher.extractImagePayload(from: pb))
+        XCTAssertEqual(extractedTIFF.ext, "png")
+        XCTAssertTrue(extractedTIFF.data.starts(with: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]))
+        let imgSrc = try XCTUnwrap(CGImageSourceCreateWithData(extractedTIFF.data as CFData, nil))
+        let decodedCG = try XCTUnwrap(CGImageSourceCreateImageAtIndex(imgSrc, 0, nil))
+        XCTAssertEqual(decodedCG.width, 4)
+        XCTAssertEqual(decodedCG.height, 4)
+
+        // 2) Legacy `NSFilenamesPboardType` regular file -> extracted; symlink -> rejected fail-closed
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wfa-legacy-filenames-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let realPNG = tmpDir.appendingPathComponent("sample.png")
+        try extractedTIFF.data.write(to: realPNG)
+        let filenamesType = NSPasteboard.PasteboardType("NSFilenamesPboardType")
+
+        pb.clearContents()
+        XCTAssertTrue(pb.setPropertyList([realPNG.path], forType: filenamesType))
+        let extractedFile = try XCTUnwrap(WeChatClipboardWatcher.extractImagePayload(from: pb))
+        XCTAssertEqual(extractedFile.ext, "png")
+        XCTAssertEqual(extractedFile.data, extractedTIFF.data)
+
+        let symlinkPNG = tmpDir.appendingPathComponent("link.png")
+        try FileManager.default.createSymbolicLink(at: symlinkPNG, withDestinationURL: realPNG)
+        pb.clearContents()
+        XCTAssertTrue(pb.setPropertyList([symlinkPNG.path], forType: filenamesType))
+        XCTAssertNil(WeChatClipboardWatcher.extractImagePayload(from: pb), "Symlink in NSFilenamesPboardType must fail closed")
+    }
+
+    func testRichMediaMenuPolicyMatchesSimplifiedChineseKaobeiLabelsAndRejectsDestructive() {
+        let pt = { (y: CGFloat) in CGPoint(x: 320, y: y) }
+
+        let linkMenu = [
+            RichMediaMenuPolicy.MenuCandidate(label: "拷贝 ⌘C", screenPoint: pt(100)),
+            RichMediaMenuPolicy.MenuCandidate(label: "转发", screenPoint: pt(130)),
+            RichMediaMenuPolicy.MenuCandidate(label: "拷贝链接", screenPoint: pt(160)),
+            RichMediaMenuPolicy.MenuCandidate(label: "删除", screenPoint: pt(190)),
+        ]
+        XCTAssertEqual(
+            RichMediaMenuPolicy.selectBestMenuItem(candidates: linkMenu, for: .linkCard)?.label,
+            "拷贝链接"
+        )
+
+        let linkAddrMenu = [
+            RichMediaMenuPolicy.MenuCandidate(label: "拷贝", screenPoint: pt(100)),
+            RichMediaMenuPolicy.MenuCandidate(label: "拷贝链接地址", screenPoint: pt(130)),
+        ]
+        XCTAssertEqual(
+            RichMediaMenuPolicy.selectBestMenuItem(candidates: linkAddrMenu, for: .linkCard)?.label,
+            "拷贝链接地址"
+        )
+
+        let linkFallbackMenu = [
+            RichMediaMenuPolicy.MenuCandidate(label: "收藏", screenPoint: pt(100)),
+            RichMediaMenuPolicy.MenuCandidate(label: "拷贝 ⌘C", screenPoint: pt(130)),
+            RichMediaMenuPolicy.MenuCandidate(label: "撤回", screenPoint: pt(160)),
+        ]
+        XCTAssertEqual(
+            RichMediaMenuPolicy.selectBestMenuItem(candidates: linkFallbackMenu, for: .linkCard)?.label,
+            "拷贝 ⌘C"
+        )
+
+        let imageMenu = [
+            RichMediaMenuPolicy.MenuCandidate(label: "拷贝", screenPoint: pt(100)),
+            RichMediaMenuPolicy.MenuCandidate(label: "拷贝图片", screenPoint: pt(130)),
+            RichMediaMenuPolicy.MenuCandidate(label: "多选", screenPoint: pt(160)),
+        ]
+        XCTAssertEqual(
+            RichMediaMenuPolicy.selectBestMenuItem(candidates: imageMenu, for: .image)?.label,
+            "拷贝图片"
+        )
+
+        let imageFallbackMenu = [
+            RichMediaMenuPolicy.MenuCandidate(label: "转发", screenPoint: pt(100)),
+            RichMediaMenuPolicy.MenuCandidate(label: "拷贝", screenPoint: pt(130)),
+            RichMediaMenuPolicy.MenuCandidate(label: "删除", screenPoint: pt(160)),
+        ]
+        XCTAssertEqual(
+            RichMediaMenuPolicy.selectBestMenuItem(candidates: imageFallbackMenu, for: .image)?.label,
+            "拷贝"
+        )
+
+        let destructiveOnly = [
+            RichMediaMenuPolicy.MenuCandidate(label: "删除", screenPoint: pt(100)),
+            RichMediaMenuPolicy.MenuCandidate(label: "撤回", screenPoint: pt(130)),
+            RichMediaMenuPolicy.MenuCandidate(label: "转发", screenPoint: pt(160)),
+            RichMediaMenuPolicy.MenuCandidate(label: "多选", screenPoint: pt(190)),
+            RichMediaMenuPolicy.MenuCandidate(label: "收藏", screenPoint: pt(220)),
+            RichMediaMenuPolicy.MenuCandidate(label: "另存为…", screenPoint: pt(250)),
+            RichMediaMenuPolicy.MenuCandidate(label: "Delete", screenPoint: pt(280)),
+        ]
+        XCTAssertNil(RichMediaMenuPolicy.selectBestMenuItem(candidates: destructiveOnly, for: .linkCard))
+        XCTAssertNil(RichMediaMenuPolicy.selectBestMenuItem(candidates: destructiveOnly, for: .image))
+        XCTAssertNil(RichMediaMenuPolicy.selectBestMenuItem(candidates: linkMenu, for: .text))
+    }
+
+    func testAXHeaderTitleSanitizationAndDiscardedSessionCropCleanup() throws {
+        // Pure-emoji contact & emoji group names are accepted; generic chrome is rejected.
+        XCTAssertEqual(AmbientWeChatCollector.sanitizedAXHeaderTitle("🔥🎉"), "🔥🎉")
+        XCTAssertEqual(AmbientWeChatCollector.sanitizedAXHeaderTitle("☀️ (6)"), "☀️ (6)")
+        XCTAssertEqual(AmbientWeChatCollector.extractGroupMemberCount(from: "☀️ (6)"), 6)
+        XCTAssertNil(AmbientWeChatCollector.sanitizedAXHeaderTitle("微信"))
+        XCTAssertNil(AmbientWeChatCollector.sanitizedAXHeaderTitle("WeChat"))
+        XCTAssertNil(AmbientWeChatCollector.sanitizedAXHeaderTitle("当前微信会话"))
+        XCTAssertNil(AmbientWeChatCollector.sanitizedAXHeaderTitle("微信会话"))
+        XCTAssertNil(AmbientWeChatCollector.sanitizedAXHeaderTitle("聊天信息"))
+        XCTAssertNil(AmbientWeChatCollector.sanitizedAXHeaderTitle("全屏"))
+        XCTAssertNil(AmbientWeChatCollector.sanitizedAXHeaderTitle("缩放"))
+        XCTAssertNil(AmbientWeChatCollector.sanitizedAXHeaderTitle("进入全屏"))
+        XCTAssertNil(AmbientWeChatCollector.sanitizedAXHeaderTitle("Full Screen"))
+        XCTAssertNil(AmbientWeChatCollector.sanitizedAXHeaderTitle("窗口置顶"))
+        XCTAssertNil(AmbientWeChatCollector.sanitizedAXHeaderTitle("收藏详情"))
+        XCTAssertNil(AmbientWeChatCollector.sanitizedAXHeaderTitle("消息详情"))
+        XCTAssertNil(AmbientWeChatCollector.sanitizedAXHeaderTitle("资料设置"))
+        XCTAssertNil(AmbientWeChatCollector.sanitizedAXHeaderTitle("朋友权限"))
+        XCTAssertNil(AmbientWeChatCollector.sanitizedAXHeaderTitle("发现"))
+        XCTAssertNil(AmbientWeChatCollector.sanitizedAXHeaderTitle("新建群聊"))
+        XCTAssertNil(AmbientWeChatCollector.sanitizedAXHeaderTitle("选择联系人"))
+        XCTAssertNil(AmbientWeChatCollector.sanitizedAXHeaderTitle("..."))
+        XCTAssertNil(AmbientWeChatCollector.sanitizedAXHeaderTitle("14:20"))
+        XCTAssertNil(AmbientWeChatCollector.sanitizedAXHeaderTitle("(12)"))
+
+        // Standard macOS window-control button subroles are ignored in AX header lookup.
+        XCTAssertTrue(AmbientWeChatCollector.isIgnoredAXHeaderSubrole("AXCloseButton"))
+        XCTAssertTrue(AmbientWeChatCollector.isIgnoredAXHeaderSubrole("AXMinimizeButton"))
+        XCTAssertTrue(AmbientWeChatCollector.isIgnoredAXHeaderSubrole("AXZoomButton"))
+        XCTAssertTrue(AmbientWeChatCollector.isIgnoredAXHeaderSubrole("AXFullScreenButton"))
+        XCTAssertFalse(AmbientWeChatCollector.isIgnoredAXHeaderSubrole("AXStaticText"))
+        XCTAssertFalse(AmbientWeChatCollector.isIgnoredAXHeaderSubrole(nil))
+
+        // Discarded newly-created `img_` crops are removed while retained crops & `orig_` files survive.
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wfa-crop-cleanup-\(UUID().uuidString)", isDirectory: true)
+        let attachDir = tmpRoot.appendingPathComponent("attachments", isDirectory: true)
+        try FileManager.default.createDirectory(at: attachDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let discardedCrop = attachDir.appendingPathComponent("img_111111111111.png")
+        let retainedCrop = attachDir.appendingPathComponent("img_222222222222.png")
+        let originalImg = attachDir.appendingPathComponent("orig_333333333333.png")
+        try Data([0x01]).write(to: discardedCrop)
+        try Data([0x02]).write(to: retainedCrop)
+        try Data([0x03]).write(to: originalImg)
+
+        let retainedMessages = [
+            ChatMessage(sender: "对方", side: .peer, text: "[图片] @\(retainedCrop.path)"),
+            ChatMessage(sender: "我", side: .selfUser, text: "[图片] @\(originalImg.path)"),
+        ]
+        AmbientWeChatCollector.cleanupDiscardedSessionCrops(
+            createdPaths: [discardedCrop.path, retainedCrop.path, originalImg.path],
+            retainedMessages: retainedMessages
+        )
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: discardedCrop.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: retainedCrop.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: originalImg.path))
     }
 }

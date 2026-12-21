@@ -3,6 +3,8 @@ import Combine
 import CryptoKit
 import Darwin
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 import WeChatForAgentCore
 
 /// Zero-permission WeChat clipboard watcher & Capture Basket driver.
@@ -15,6 +17,76 @@ public final class WeChatClipboardWatcher: ObservableObject {
     public static let pollInterval: TimeInterval = 0.35
     public static let defaultStaleTimeout: TimeInterval = 1800
     private static let maxCopyableAttachmentBytes: Int64 = 50 * 1024 * 1024 // 50 MB
+    private static let maxCustomFlavorBytes: Int = 2 * 1024 * 1024 // 2 MB
+    private static let maxCustomFlavorCount: Int = 32
+    private static let maxPlistDepth: Int = 16
+    private static let maxPlistNodes: Int = 2048
+
+    private static let skippedCustomFlavorTypes: Set<String> = [
+        NSPasteboard.PasteboardType.URL.rawValue,
+        NSPasteboard.PasteboardType.html.rawValue,
+        NSPasteboard.PasteboardType.string.rawValue,
+        NSPasteboard.PasteboardType.fileURL.rawValue,
+        NSPasteboard.PasteboardType.png.rawValue,
+        NSPasteboard.PasteboardType.tiff.rawValue,
+        "public.jpeg",
+        "com.compuserve.gif",
+        "org.webmproject.webp",
+        "public.heic",
+        "public.heif",
+        "public.utf16-external-plain-text",
+        "public.utf16-plain-text",
+        "NSStringPboardType",
+        "Apple HTML pasteboard type",
+        "NSURLPboardType",
+        "NSFilenamesPboardType",
+    ]
+
+    private static let appMsgTagNames: [[UInt8]] = [
+        Array("url".utf8),
+        Array("weburl".utf8),
+        Array("lowurl".utf8),
+    ]
+
+    private static let genericHTTPURLRegex = try! NSRegularExpression(
+        pattern: #"(?i)https?://[^\s<>\"'`()\[\]{}\\\u4e00-\u9fff]+"#
+    )
+
+    private static let plistPreferredKeyTokens: [String] = ["url", "weburl", "link", "href"]
+    private static let plistIgnoredKeyTokens: [String] = ["thumb", "icon", "avatar", "headimg", "cover", "img"]
+
+    private static let thumbnailCDNHosts: Set<String> = [
+        "mmbiz.qpic.cn",
+        "wx.qlogo.cn",
+        "thirdwx.qlogo.cn",
+        "sns-webpic-qc.xhscdn.com",
+        "sns-img-qc.xhscdn.com",
+        "sns-avatar-qc.xhscdn.com",
+        "ci.xiaohongshu.com",
+        "picasso-static.xiaohongshu.com",
+    ]
+
+    private static let thumbnailCDNHostSuffixes: [String] = [
+        ".qpic.cn",
+        ".qlogo.cn",
+        ".xhscdn.com",
+    ]
+
+    private static let thumbnailPathExtensions: Set<String> = [
+        "jpg", "jpeg", "png", "webp", "gif", "bmp", "ico", "heic", "avif",
+    ]
+
+    private static let metadataSchemaHosts: Set<String> = [
+        "www.w3.org",
+        "w3.org",
+        "schemas.openxmlformats.org",
+        "ns.adobe.com",
+        "purl.org",
+    ]
+
+    private static let metadataPathExtensions: Set<String> = [
+        "dtd", "xsd", "xsl", "xslt", "rng",
+    ]
 
     /// Pasteboard types indicating passwords, transient automation, or Vault blind-copy secrets that MUST NEVER be captured.
     public static let sensitivePasteboardTypes: Set<String> = [
@@ -446,23 +518,37 @@ public final class WeChatClipboardWatcher: ObservableObject {
     }
 
     /// Extracts a validated `http://` or `https://` URL from a pasteboard (checks `public.url`,
-    /// HTML `<a href>`, and plain text URLs; fails closed on sensitive pasteboards).
+    /// HTML `<a href>`, plain text URLs, and WeChat custom pasteboard flavors such as `appmsg` XML,
+    /// binary/XML plists, and RTF; fails closed on sensitive pasteboards).
     public static func extractHTTPURL(from pb: NSPasteboard) -> String? {
         guard !containsSensitiveContent(in: pb) else { return nil }
         if let companion = extractCompanionWebURLStatic(from: pb) {
             return companion
         }
-        if let plain = pb.string(forType: .string) {
-            if let direct = validatedHTTPURLString(plain) {
+        var plainFallback: String? = nil
+        if let plain = pb.string(forType: .string), plain.utf8.count <= maxCustomFlavorBytes {
+            if let direct = validatedHTTPURLString(plain), !isIgnoredNonTargetURL(direct) {
                 return direct
             }
-            if let first = TextSanitizer.extractFirstURL(from: plain),
-               let valid = validatedHTTPURLString(first)
+            if let appMsg = extractWeChatAppMsgURL(from: plain) {
+                return appMsg
+            }
+            if let nonThumb = extractNonThumbnailHTTPURL(from: plain) {
+                return nonThumb
+            }
+            if let direct = validatedHTTPURLString(plain), !isNonContentMetadataURL(direct) {
+                plainFallback = direct
+            } else if let first = TextSanitizer.extractFirstURL(from: plain),
+                      let valid = validatedHTTPURLString(first),
+                      !isNonContentMetadataURL(valid)
             {
-                return valid
+                plainFallback = valid
             }
         }
-        return nil
+        if let custom = extractCustomFlavorHTTPURLStatic(from: pb) {
+            return custom
+        }
+        return plainFallback
     }
 
     /// Extracts an image payload (`data` + sniffed extension) from a pasteboard's image data or image file URL.
@@ -471,7 +557,7 @@ public final class WeChatClipboardWatcher: ObservableObject {
         if let direct = extractClipboardImageStatic(from: pb) {
             return direct
         }
-        // Some WeChat image copies write a local image fileURL onto the pasteboard.
+        // Some WeChat image copies write a local image fileURL (or legacy NSFilenamesPboardType array) onto the pasteboard.
         var fileURLs: [URL] = []
         if let read = pb.readObjects(
             forClasses: [NSURL.self],
@@ -481,6 +567,16 @@ public final class WeChatClipboardWatcher: ObservableObject {
         }
         if fileURLs.isEmpty, let raw = pb.string(forType: .fileURL), let u = URL(string: raw), u.isFileURL {
             fileURLs.append(u)
+        }
+        if fileURLs.isEmpty {
+            let filenamesType = NSPasteboard.PasteboardType("NSFilenamesPboardType")
+            if let data = pb.data(forType: filenamesType),
+               !data.isEmpty,
+               data.count <= maxCustomFlavorBytes,
+               let paths = (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String]
+            {
+                fileURLs.append(contentsOf: paths.prefix(16).filter { !$0.isEmpty }.map { URL(fileURLWithPath: $0) })
+            }
         }
         for url in fileURLs {
             var statBuf = stat()
@@ -537,11 +633,546 @@ public final class WeChatClipboardWatcher: ObservableObject {
         if let tiff = pb.data(forType: .tiff),
            !tiff.isEmpty,
            Int64(tiff.count) <= Self.maxCopyableAttachmentBytes,
-           let rep = NSBitmapImageRep(data: tiff),
-           let png = rep.representation(using: .png, properties: [:]),
+           let png = encodeTIFFAsPNG(tiff),
+           !png.isEmpty,
            Int64(png.count) <= Self.maxCopyableAttachmentBytes
         {
             return (png, "png")
+        }
+        return nil
+    }
+
+    /// Decodes TIFF pasteboard bytes via thread-safe `ImageIO` (`CGImageSource`) and re-encodes as PNG.
+    private static func encodeTIFFAsPNG(_ data: Data) -> Data? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        else {
+            return nil
+        }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(
+            out as CFMutableData,
+            UTType.png.identifier as CFString,
+            1,
+            nil
+        ) else {
+            return nil
+        }
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        guard CGImageDestinationFinalize(dest) else {
+            return nil
+        }
+        return out as Data
+    }
+
+    private static func extractCustomFlavorHTTPURLStatic(from pb: NSPasteboard) -> String? {
+        guard let items = pb.pasteboardItems, !items.isEmpty else { return nil }
+        var payloads: [(type: NSPasteboard.PasteboardType, data: Data)] = []
+        payloads.reserveCapacity(min(8, maxCustomFlavorCount))
+
+        var inspected = 0
+        outer: for item in items {
+            for type in item.types {
+                guard inspected < maxCustomFlavorCount else { break outer }
+                if skippedCustomFlavorTypes.contains(type.rawValue)
+                    || sensitivePasteboardTypes.contains(type.rawValue)
+                {
+                    continue
+                }
+                inspected += 1
+                let data: Data?
+                if let raw = item.data(forType: type) {
+                    data = raw
+                } else if let str = item.string(forType: type) {
+                    data = Data(str.utf8)
+                } else {
+                    data = nil
+                }
+                guard let data, !data.isEmpty, data.count <= maxCustomFlavorBytes else { continue }
+                payloads.append((type, data))
+            }
+        }
+        guard !payloads.isEmpty else { return nil }
+
+        // Priority 1: WeChat `appmsg` XML tags (`<url>`, `<weburl>`, `<lowurl>`) on non-plist flavors.
+        // Plist flavors (binary or `<?xml ...><plist>`) are handled strictly structurally in Priority 2
+        // so XML DOCTYPE/DTD URLs (e.g. `apple.com/DTDs/PropertyList-1.0.dtd`) never leak into Priority 3.
+        var decodedTexts: [(type: NSPasteboard.PasteboardType, text: String)] = []
+        for (type, data) in payloads {
+            if looksLikePropertyList(data) {
+                continue
+            }
+            if let text = decodeFlavorText(data) {
+                if let appMsgURL = extractWeChatAppMsgURL(from: text) {
+                    return appMsgURL
+                }
+                decodedTexts.append((type, text))
+            }
+        }
+
+        // Priority 2: Binary or XML PropertyList inspection
+        for (_, data) in payloads {
+            if let plistURL = extractPropertyListHTTPURL(from: data) {
+                return plistURL
+            }
+        }
+
+        // Priority 3: General non-thumbnail HTTP(S) URL fallback in non-plist custom/RTF flavors
+        for (type, text) in decodedTexts {
+            if let fallback = extractNonThumbnailHTTPURL(from: text) {
+                return fallback
+            }
+            if type == .rtf {
+                let plainRTF = CaptureBasket.extractPlainText(fromRTF: text)
+                if let fallback = extractNonThumbnailHTTPURL(from: plainRTF) {
+                    return fallback
+                }
+            }
+        }
+
+        return nil
+    }
+
+    private static func decodeFlavorText(_ data: Data) -> String? {
+        guard !data.isEmpty else { return nil }
+        if data.starts(with: [0x62, 0x70, 0x6C, 0x69, 0x73, 0x74]) { // "bplist"
+            return nil
+        }
+        if data.starts(with: [0xEF, 0xBB, 0xBF]),
+           let s = String(data: data.dropFirst(3), encoding: .utf8)
+        {
+            return s
+        }
+        if data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF]),
+           let s = String(data: data, encoding: .utf16)
+        {
+            return s
+        }
+        // Detect BOM-less UTF-16 before `.utf8` because ASCII UTF-16 contains NUL bytes that `.utf8` accepts verbatim.
+        if data.count >= 4 && data.count % 2 == 0 {
+            let sample = [UInt8](data.prefix(256))
+            let pairCount = sample.count / 2
+            var oddZeros = 0
+            var evenZeros = 0
+            for i in 0..<pairCount {
+                if sample[i * 2] == 0 { evenZeros += 1 }
+                if sample[i * 2 + 1] == 0 { oddZeros += 1 }
+            }
+            if oddZeros * 5 >= pairCount && evenZeros * 2 < pairCount,
+               let s = String(data: data, encoding: .utf16LittleEndian)
+            {
+                return s
+            }
+            if evenZeros * 5 >= pairCount && oddZeros * 2 < pairCount,
+               let s = String(data: data, encoding: .utf16BigEndian)
+            {
+                return s
+            }
+        }
+        if let s = String(data: data, encoding: .utf8) {
+            return s
+        }
+        return nil
+    }
+
+    private static func unwrapXMLCDATA(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count >= 12,
+           trimmed.prefix(9).uppercased() == "<![CDATA[",
+           trimmed.hasSuffix("]]>")
+        {
+            return String(trimmed.dropFirst(9).dropLast(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return trimmed
+    }
+
+    private static func isASCIIWhitespace(_ byte: UInt8) -> Bool {
+        byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D
+    }
+
+    private static func asciiLower(_ byte: UInt8) -> UInt8 {
+        (byte >= 0x41 && byte <= 0x5A) ? (byte + 32) : byte
+    }
+
+    private static func matchesASCIIPrefixCaseInsensitive(
+        _ bytes: [UInt8],
+        at index: Int,
+        pattern: [UInt8]
+    ) -> Bool {
+        guard index + pattern.count <= bytes.count else { return false }
+        for offset in 0..<pattern.count {
+            if asciiLower(bytes[index + offset]) != pattern[offset] {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Strict linear-time O(N) scanner for WeChat `appmsg` XML `<url>`, `<weburl>`, and `<lowurl>` tags.
+    /// Avoids regex backtracking (ReDoS), skips self-closing and thumbnail tags (`<cdnthumburl>`, `<thumburl>`,
+    /// `<headimgurl>`, `<avatar>`, `<iconurl>`), unwraps `<![CDATA[...]]>`, decodes XML/HTML entities,
+    /// and prefers non-thumbnail / non-metadata HTTP(S) URLs.
+    private static func extractWeChatAppMsgURL(from text: String) -> String? {
+        guard text.utf8.count <= maxCustomFlavorBytes,
+              text.contains("<"),
+              text.contains("</")
+        else {
+            return nil
+        }
+
+        let bytes = Array(text.utf8)
+        let count = bytes.count
+        let cdataPrefix = Array("<![cdata[".utf8)
+        let maxAttrBytes = 256
+        let maxContentBytes = 4096
+
+        var nonCDNImageFallback: String? = nil
+
+        for tagBytes in appMsgTagNames {
+            var i = 0
+            while i < count {
+                while i < count && bytes[i] != 0x3C { i += 1 }
+                guard i < count else { break }
+
+                var j = i + 1
+                while j < count && isASCIIWhitespace(bytes[j]) { j += 1 }
+
+                guard matchesASCIIPrefixCaseInsensitive(bytes, at: j, pattern: tagBytes) else {
+                    i += 1
+                    continue
+                }
+                let afterName = j + tagBytes.count
+                guard afterName < count,
+                      bytes[afterName] == 0x3E || isASCIIWhitespace(bytes[afterName])
+                else {
+                    i += 1
+                    continue
+                }
+
+                // Scan attributes up to '>' (bounded; abort immediately on nested '<').
+                var gtIdx = afterName
+                let attrLimit = min(count, afterName + maxAttrBytes)
+                var hitNestedLt = false
+                while gtIdx < attrLimit && bytes[gtIdx] != 0x3E {
+                    if bytes[gtIdx] == 0x3C {
+                        hitNestedLt = true
+                        break
+                    }
+                    gtIdx += 1
+                }
+                if hitNestedLt || gtIdx >= attrLimit || bytes[gtIdx] != 0x3E {
+                    i = gtIdx
+                    continue
+                }
+
+                // Skip self-closing `<url ... />`
+                var prevNonWS = gtIdx - 1
+                while prevNonWS >= afterName && isASCIIWhitespace(bytes[prevNonWS]) {
+                    prevNonWS -= 1
+                }
+                if prevNonWS >= afterName && bytes[prevNonWS] == 0x2F {
+                    i = gtIdx + 1
+                    continue
+                }
+
+                // Scan inner content up to matching `</tag>` (bounded).
+                let contentStart = gtIdx + 1
+                let contentLimit = min(count, contentStart + maxContentBytes)
+                var scan = contentStart
+                var closeStart: Int? = nil
+                var closeEnd: Int = contentStart
+                var nestedOpeningLt: Int? = nil
+
+                while scan < contentLimit {
+                    if bytes[scan] != 0x3C {
+                        scan += 1
+                        continue
+                    }
+                    if matchesASCIIPrefixCaseInsensitive(bytes, at: scan, pattern: cdataPrefix) {
+                        var cd = scan + cdataPrefix.count
+                        var foundCDATAEnd = false
+                        while cd + 2 < contentLimit {
+                            if bytes[cd] == 0x5D && bytes[cd + 1] == 0x5D && bytes[cd + 2] == 0x3E {
+                                scan = cd + 3
+                                foundCDATAEnd = true
+                                break
+                            }
+                            cd += 1
+                        }
+                        if foundCDATAEnd {
+                            continue
+                        } else {
+                            scan = contentLimit
+                            break
+                        }
+                    }
+                    if scan + 1 < count && bytes[scan + 1] == 0x2F {
+                        var k = scan + 2
+                        while k < count && isASCIIWhitespace(bytes[k]) { k += 1 }
+                        if matchesASCIIPrefixCaseInsensitive(bytes, at: k, pattern: tagBytes) {
+                            var end = k + tagBytes.count
+                            while end < count && isASCIIWhitespace(bytes[end]) { end += 1 }
+                            if end < count && bytes[end] == 0x3E {
+                                closeStart = scan
+                                closeEnd = end + 1
+                                break
+                            }
+                        }
+                    }
+                    nestedOpeningLt = scan
+                    break
+                }
+
+                if let closeStart {
+                    if closeStart > contentStart,
+                       let inner = String(bytes: bytes[contentStart..<closeStart], encoding: .utf8)
+                    {
+                        let unwrapped = unwrapXMLCDATA(inner)
+                        let decoded = TextSanitizer.decodeEntities(unwrapped)
+                        if let valid = validatedHTTPURLString(decoded),
+                           !isNonContentMetadataURL(valid)
+                        {
+                            if !isLikelyThumbnailURL(valid) {
+                                return valid
+                            }
+                            if nonCDNImageFallback == nil && !isThumbnailCDNHost(valid) {
+                                nonCDNImageFallback = valid
+                            }
+                        }
+                    }
+                    i = closeEnd
+                } else if let nestedOpeningLt {
+                    i = nestedOpeningLt
+                } else {
+                    i = scan
+                }
+            }
+        }
+
+        return nonCDNImageFallback
+    }
+
+    private static func looksLikePropertyList(_ data: Data) -> Bool {
+        if data.starts(with: [0x62, 0x70, 0x6C, 0x69, 0x73, 0x74]) { // "bplist"
+            return true
+        }
+        let head = String(decoding: data.prefix(512), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return (head.hasPrefix("<?xml") && head.contains("<plist")) || head.hasPrefix("<plist")
+    }
+
+    private static func extractPropertyListHTTPURL(from data: Data) -> String? {
+        guard looksLikePropertyList(data),
+              let root = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)
+        else {
+            return nil
+        }
+
+        let maxCumulativeDecodedBytes = maxCustomFlavorBytes * 2
+        var appMsgCandidate: String? = nil
+        var exactKeyCandidate: String? = nil
+        var preferredKeyCandidate: String? = nil
+        var fallbackCandidate: String? = nil
+        var visitedNodes = 0
+        var cumulativeDecodedBytes = 0
+
+        func isIgnoredKey(_ lowerKey: String) -> Bool {
+            plistIgnoredKeyTokens.contains { lowerKey.contains($0) }
+        }
+
+        func keyPriority(_ lowerKey: String) -> Int {
+            if lowerKey == "url" || lowerKey == "weburl" || lowerKey == "link" || lowerKey == "href" {
+                return 2
+            }
+            if plistPreferredKeyTokens.contains(where: { lowerKey.contains($0) }) {
+                return 1
+            }
+            return 0
+        }
+
+        func inspectString(_ str: String, preferredPriority: Int) {
+            if appMsgCandidate == nil,
+               let xmlURL = extractWeChatAppMsgURL(from: str),
+               !isIgnoredNonTargetURL(xmlURL)
+            {
+                appMsgCandidate = xmlURL
+                return
+            }
+            if preferredPriority > 0 {
+                let candidate: String?
+                if let direct = validatedHTTPURLString(str), !isIgnoredNonTargetURL(direct) {
+                    candidate = direct
+                } else {
+                    candidate = extractNonThumbnailHTTPURL(from: str)
+                }
+                if let candidate {
+                    if preferredPriority >= 2, exactKeyCandidate == nil {
+                        exactKeyCandidate = candidate
+                    } else if preferredKeyCandidate == nil {
+                        preferredKeyCandidate = candidate
+                    }
+                }
+                return
+            }
+            if fallbackCandidate == nil {
+                if let direct = validatedHTTPURLString(str), !isIgnoredNonTargetURL(direct) {
+                    fallbackCandidate = direct
+                } else if let found = extractNonThumbnailHTTPURL(from: str) {
+                    fallbackCandidate = found
+                }
+            }
+        }
+
+        func walk(_ node: Any, depth: Int, inheritedKeyPriority: Int) {
+            guard depth <= maxPlistDepth,
+                  visitedNodes < maxPlistNodes,
+                  cumulativeDecodedBytes < maxCumulativeDecodedBytes,
+                  appMsgCandidate == nil,
+                  exactKeyCandidate == nil
+            else {
+                return
+            }
+            visitedNodes += 1
+
+            if let str = node as? String {
+                let byteLen = str.utf8.count
+                guard byteLen <= maxCustomFlavorBytes,
+                      cumulativeDecodedBytes + byteLen <= maxCumulativeDecodedBytes
+                else {
+                    return
+                }
+                cumulativeDecodedBytes += byteLen
+                inspectString(str, preferredPriority: inheritedKeyPriority)
+                return
+            }
+            if let nestedData = node as? Data {
+                guard !nestedData.isEmpty,
+                      nestedData.count <= maxCustomFlavorBytes,
+                      cumulativeDecodedBytes + nestedData.count <= maxCumulativeDecodedBytes
+                else {
+                    return
+                }
+                cumulativeDecodedBytes += nestedData.count
+                if nestedData.starts(with: [0x62, 0x70, 0x6C, 0x69, 0x73, 0x74]), depth < maxPlistDepth,
+                   let nestedPlist = try? PropertyListSerialization.propertyList(from: nestedData, options: [], format: nil)
+                {
+                    walk(nestedPlist, depth: depth + 1, inheritedKeyPriority: inheritedKeyPriority)
+                } else if let text = decodeFlavorText(nestedData) {
+                    inspectString(text, preferredPriority: inheritedKeyPriority)
+                }
+                return
+            }
+            if let array = node as? [Any] {
+                for elem in array {
+                    if visitedNodes >= maxPlistNodes
+                        || cumulativeDecodedBytes >= maxCumulativeDecodedBytes
+                        || appMsgCandidate != nil
+                        || exactKeyCandidate != nil
+                    {
+                        break
+                    }
+                    walk(elem, depth: depth + 1, inheritedKeyPriority: inheritedKeyPriority)
+                }
+                return
+            }
+            if let dict = node as? [String: Any] {
+                let sortedKeys = dict.keys.sorted { a, b in
+                    let la = a.lowercased()
+                    let lb = b.lowercased()
+                    let pa = isIgnoredKey(la) ? -1 : keyPriority(la)
+                    let pb = isIgnoredKey(lb) ? -1 : keyPriority(lb)
+                    if pa != pb { return pa > pb }
+                    return la < lb
+                }
+                for key in sortedKeys {
+                    if visitedNodes >= maxPlistNodes
+                        || cumulativeDecodedBytes >= maxCumulativeDecodedBytes
+                        || appMsgCandidate != nil
+                        || exactKeyCandidate != nil
+                    {
+                        break
+                    }
+                    let lowerKey = key.lowercased()
+                    if isIgnoredKey(lowerKey) { continue }
+                    guard let val = dict[key] else { continue }
+                    walk(val, depth: depth + 1, inheritedKeyPriority: max(inheritedKeyPriority, keyPriority(lowerKey)))
+                }
+                return
+            }
+        }
+
+        walk(root, depth: 0, inheritedKeyPriority: 0)
+        return appMsgCandidate ?? exactKeyCandidate ?? preferredKeyCandidate ?? fallbackCandidate
+    }
+
+    private static func isThumbnailCDNHost(_ urlString: String) -> Bool {
+        guard let host = URLComponents(string: urlString)?.host?.lowercased(), !host.isEmpty else {
+            return false
+        }
+        return thumbnailCDNHosts.contains(host)
+            || thumbnailCDNHostSuffixes.contains(where: { host.hasSuffix($0) })
+    }
+
+    private static func isNonContentMetadataURL(_ urlString: String) -> Bool {
+        guard let comps = URLComponents(string: urlString) else { return false }
+        let host = comps.host?.lowercased() ?? ""
+        let pathLower = comps.path.lowercased()
+        if metadataSchemaHosts.contains(host) {
+            return true
+        }
+        if host == "www.apple.com" && pathLower.hasPrefix("/dtds/") {
+            return true
+        }
+        if !pathLower.isEmpty {
+            let lastSegment = pathLower.split(separator: "/").last.map(String.init) ?? ""
+            let ext = (lastSegment as NSString).pathExtension
+            if metadataPathExtensions.contains(ext) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isIgnoredNonTargetURL(_ urlString: String) -> Bool {
+        isLikelyThumbnailURL(urlString) || isNonContentMetadataURL(urlString)
+    }
+
+    private static func isLikelyThumbnailURL(_ urlString: String) -> Bool {
+        if isThumbnailCDNHost(urlString) {
+            return true
+        }
+        guard let comps = URLComponents(string: urlString) else { return false }
+        let pathLower = comps.path.lowercased()
+        if !pathLower.isEmpty {
+            let lastSegment = pathLower.split(separator: "/").last.map(String.init) ?? ""
+            let baseSegment = lastSegment.split(separator: "!", maxSplits: 1).first.map(String.init) ?? lastSegment
+            let ext = (baseSegment as NSString).pathExtension
+            if thumbnailPathExtensions.contains(ext) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func extractNonThumbnailHTTPURL(from text: String) -> String? {
+        guard text.utf8.count <= maxCustomFlavorBytes,
+              text.range(of: "http", options: .caseInsensitive) != nil
+        else {
+            return nil
+        }
+        let ns = text as NSString
+        let matches = genericHTTPURLRegex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        for match in matches {
+            let raw = ns.substring(with: match.range)
+                .trimmingCharacters(in: CharacterSet(charactersIn: ".,;:!?)'\"`"))
+            let decoded = TextSanitizer.decodeEntities(raw)
+            guard let valid = validatedHTTPURLString(decoded),
+                  !isIgnoredNonTargetURL(valid)
+            else {
+                continue
+            }
+            return valid
         }
         return nil
     }

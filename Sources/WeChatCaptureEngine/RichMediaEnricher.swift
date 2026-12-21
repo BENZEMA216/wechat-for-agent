@@ -119,16 +119,18 @@ public enum RichMediaMenuPolicy: Sendable {
     }
 
     private static let linkCardTier0: Set<String> = [
-        "复制链接", "复制网址", "复制链接地址", "copylink", "copyurl", "copylinkaddress",
+        "复制链接", "复制网址", "复制链接地址",
+        "拷贝链接", "拷贝网址", "拷贝链接地址",
+        "copylink", "copyurl", "copylinkaddress",
     ]
     private static let linkCardTier1: Set<String> = [
-        "复制", "copy",
+        "复制", "拷贝", "copy",
     ]
     private static let imageTier0: Set<String> = [
-        "复制图片", "copyimage",
+        "复制图片", "拷贝图片", "copyimage",
     ]
     private static let imageTier1: Set<String> = [
-        "复制", "copy",
+        "复制", "拷贝", "copy",
     ]
 
     /// Normalizes a menu item title by stripping shortcut hints (`⌘C`, `Ctrl+C`) and whitespace/punctuation
@@ -312,7 +314,7 @@ public final class RichMediaEnricher {
     private var cachedImages: [CachedImageRecord] = []
     private var attemptedImageHashes: [UInt64] = []
 
-    public init(maxActionsPerSession: Int = 12) {
+    public init(maxActionsPerSession: Int = 16) {
         self.maxActionsPerSession = max(0, maxActionsPerSession)
     }
 
@@ -509,9 +511,9 @@ public final class RichMediaEnricher {
                 continue
             }
 
-            // 3. Wait briefly for WeChat to populate NSPasteboard.general.
+            // 3. Wait briefly for WeChat to populate NSPasteboard.general (up to 500ms; breaks immediately on change).
             var updated = false
-            for _ in 0..<11 {
+            for _ in 0..<20 {
                 if pasteboard.changeCount != preChangeCount {
                     updated = true
                     didMutatePasteboard = true

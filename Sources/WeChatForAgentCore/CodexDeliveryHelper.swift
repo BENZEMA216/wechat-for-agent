@@ -10,6 +10,24 @@ public struct CodexDeliveryHelper: Sendable {
         return set
     }()
 
+    private static let genericFallbackSenders: Set<String> = [
+        "当前微信会话",
+        "微信会话",
+    ]
+
+    private static let continuationCollisionPrefixes: [String] = [
+        "--- ",
+        "[微信聊天",
+        "［微信聊天",
+        "文件地址",
+        "我:",
+        "我：",
+        "对方:",
+        "对方：",
+        "…（此处省略",
+        "[附件]",
+    ]
+
     private let homeDirectoryPath: String
 
     public init(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) {
@@ -118,6 +136,22 @@ public struct CodexDeliveryHelper: Sendable {
             lines.append("文件地址: \(ref)")
         }
 
+        var knownSpeakers: Set<String> = []
+        if !cleanTitle.isEmpty
+            && cleanTitle != "我"
+            && cleanTitle != "对方"
+            && cleanTitle != "系统"
+            && !genericFallbackSenders.contains(cleanTitle)
+        {
+            knownSpeakers.insert(cleanTitle)
+        }
+        for msg in processed.messages where !msg.isGapMarker {
+            let resolved = resolvedSender(for: msg)
+            if !resolved.isEmpty && resolved != "我" && resolved != "对方" && resolved != "系统" {
+                knownSpeakers.insert(resolved)
+            }
+        }
+
         var lastTime: String? = nil
         for msg in processed.messages {
             if msg.isGapMarker {
@@ -128,8 +162,9 @@ public struct CodexDeliveryHelper: Sendable {
                 lines.append("--- \(TextSanitizer.singleLine(t)) ---")
                 lastTime = t
             }
-            let sender = msg.side == .selfUser ? "我" : TextSanitizer.singleLine(msg.sender)
-            lines.append("\(sender): \(msg.text)")
+            let sender = resolvedSender(for: msg)
+            let body = formatMessageBodyForBundle(msg.text, knownSpeakers: knownSpeakers)
+            lines.append("\(sender): \(body)")
         }
 
         if !attachments.isEmpty {
@@ -229,6 +264,49 @@ public struct CodexDeliveryHelper: Sendable {
             return "~/" + path.dropFirst(prefix.count)
         }
         return path
+    }
+
+    private static func resolvedSender(for msg: ChatMessage) -> String {
+        let rawSender = msg.side == .selfUser ? "我" : TextSanitizer.singleLine(msg.sender)
+        if msg.side != .selfUser && genericFallbackSenders.contains(rawSender) {
+            return "对方"
+        }
+        return rawSender
+    }
+
+    private static func formatMessageBodyForBundle(_ text: String, knownSpeakers: Set<String>) -> String {
+        guard text.contains("\n") || text.contains("\r") else { return text }
+        let normalized = text.contains("\r")
+            ? text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+            : text
+        let parts = normalized.split(separator: "\n", omittingEmptySubsequences: false)
+        guard parts.count > 1 else { return normalized }
+
+        var formatted: [String] = []
+        formatted.reserveCapacity(parts.count)
+        formatted.append(String(parts[0]))
+        for idx in 1..<parts.count {
+            let line = String(parts[idx])
+            if shouldIndentContinuationLine(line, knownSpeakers: knownSpeakers) {
+                formatted.append("  " + line)
+            } else {
+                formatted.append(line)
+            }
+        }
+        return formatted.joined(separator: "\n")
+    }
+
+    private static func shouldIndentContinuationLine(_ line: String, knownSpeakers: Set<String>) -> Bool {
+        guard !line.isEmpty else { return false }
+        if continuationCollisionPrefixes.contains(where: { line.hasPrefix($0) }) {
+            return true
+        }
+        for speaker in knownSpeakers {
+            if line.hasPrefix("\(speaker):") || line.hasPrefix("\(speaker)：") {
+                return true
+            }
+        }
+        return false
     }
 
     private static func truncate(_ text: String, maxLength: Int) -> String {

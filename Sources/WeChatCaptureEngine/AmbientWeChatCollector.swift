@@ -1,5 +1,7 @@
 import AppKit
+@preconcurrency import ApplicationServices
 import Combine
+import CoreGraphics
 import Foundation
 import WeChatForAgentCore
 
@@ -571,11 +573,41 @@ public final class AmbientWeChatCollector: ObservableObject {
             return nil
         }
 
-        let usedFallbackTitle = first.frame.usedFallbackTitle
-        let targetTitle = first.frame.title
+        let initialOCRUsedFallback = first.frame.usedFallbackTitle
+        var usedFallbackTitle = first.frame.usedFallbackTitle
+        var targetTitle = first.frame.title
+        var isGroup = first.frame.isGroup
+
+        // Recover pure-emoji / symbol-only contact titles via a bounded AX lookup in the header title strip
+        // when Vision OCR couldn't read the header text, keeping the graceful `"当前微信会话"` fallback if unavailable.
+        if usedFallbackTitle && CaptureBoundary.hasAccessibilityPermission() {
+            let winFrame = first.winFrame
+            let pLeft = first.geo.paneLeft
+            let pRight = first.geo.paneRight
+            let hBottom = first.geo.headerBottom
+            let axTitle = await Task.detached(priority: .userInitiated) {
+                Self.findAXHeaderTitle(
+                    ownerPID: ownerPID,
+                    windowFrame: winFrame,
+                    paneLeft: pLeft,
+                    paneRight: pRight,
+                    headerBottom: hBottom
+                )
+            }.value
+            if let axTitle {
+                let display = TextSanitizer.displayTitle(axTitle)
+                if !display.isEmpty {
+                    targetTitle = display
+                    usedFallbackTitle = false
+                    if let count = Self.extractGroupMemberCount(from: axTitle), count >= 2 {
+                        isGroup = true
+                    }
+                }
+            }
+        }
+
         let targetSlug = TextSanitizer.safeFileSlug(for: targetTitle).lowercased()
         let initialHeaderHash = first.geo.headerHash
-        let isGroup = first.frame.isGroup
         // Snapshot the ArchiveCoordinator epoch BEFORE multi-second upward backfill begins so a concurrent
         // delete/exclude during backfill cannot be resurrected when persistAmbient runs at the end!
         let initialEpoch = await coordinator.currentEpoch(forTitle: targetTitle)
@@ -722,7 +754,7 @@ public final class AmbientWeChatCollector: ObservableObject {
                     let nextSlug = TextSanitizer.safeFileSlug(for: next.frame.title).lowercased()
                     if (!nextSlug.isEmpty && nextSlug != targetSlug)
                         || (next.frame.usedFallbackTitle && !initialHeaderHash.isEmpty && !next.geo.headerHash.isEmpty && next.geo.headerHash != initialHeaderHash)
-                        || (usedFallbackTitle != next.frame.usedFallbackTitle)
+                        || (initialOCRUsedFallback != next.frame.usedFallbackTitle)
                     {
                         stopReason = .windowLost
                         break
@@ -799,6 +831,13 @@ public final class AmbientWeChatCollector: ObservableObject {
                 }
             }
         }
+
+        // Clean up any Plan A clipped/superseded `img_` crops created during this backfill session
+        // that were discarded or upgraded during timeline stitching.
+        Self.cleanupDiscardedSessionCrops(
+            createdPaths: sessionCreatedCropPaths,
+            retainedMessages: currentDraft.messages
+        )
 
         // Re-read live settings and verify the chat was not deleted/excluded mid-backfill before persisting.
         let liveSettings = settingsProvider()
@@ -1198,5 +1237,256 @@ public final class AmbientWeChatCollector: ObservableObject {
         df.locale = Locale(identifier: "en_US_POSIX")
         df.dateFormat = "yyyy-MM-dd"
         return df.string(from: Date())
+    }
+
+    // MARK: - Bounded AX Header Title Fallback & Discarded Crop Cleanup
+
+    nonisolated private static let axHeaderIgnoredChrome: Set<String> = [
+        "微信", "wechat", "搜索", "search", "聊天", "通讯录", "收藏", "朋友圈", "视频号",
+        "看一看", "搜一搜", "小程序", "图片查看", "图片与视频", "文件预览", "设置", "偏好设置",
+        "更多", "置顶", "折叠置顶聊天", "聊天记录", "订阅号消息", "服务通知", "微信团队",
+        "腾讯新闻", "微信运动", "微信支付", "wechat pay", "公众号", "微信当前窗口", "登录", "微信登录",
+        "语音通话", "视频通话", "详情", "群聊的聊天记录", "合并转发的聊天记录", "收藏详情",
+        "消息详情", "资料设置", "朋友权限", "发现", "文件", "图片", "视频", "链接", "音乐",
+        "新建群聊", "选择联系人", "聊天信息", "当前微信会话", "微信会话",
+        "关闭", "最小化", "最大化", "缩放", "全屏", "进入全屏", "退出全屏", "窗口置顶", "取消置顶",
+        "返回", "消息免打扰", "对方正在输入", "对方正在输入...", "对方正在输入…",
+        "close", "minimize", "zoom", "full screen", "fullscreen", "enter full screen", "exit full screen",
+        "back", "typing", "typing...",
+        "moments", "channels", "mini program", "settings", "preferences", "favorites",
+    ]
+
+    nonisolated static let axIgnoredWindowControlSubroles: Set<String> = [
+        "AXCloseButton",
+        "AXMinimizeButton",
+        "AXZoomButton",
+        "AXFullScreenButton",
+    ]
+
+    nonisolated static func isIgnoredAXHeaderSubrole(_ subrole: String?) -> Bool {
+        guard let subrole, !subrole.isEmpty else { return false }
+        return axIgnoredWindowControlSubroles.contains(subrole)
+    }
+
+    nonisolated static func sanitizedAXHeaderTitle(_ raw: String) -> String? {
+        let single = TextSanitizer.singleLine(TextSanitizer.sanitize(raw, as: .ocrTitle))
+        guard !single.isEmpty, single.count <= 32 else { return nil }
+        let display = TextSanitizer.displayTitle(single)
+        guard !display.isEmpty, display.count <= 32 else { return nil }
+        let lower = display.lowercased()
+        guard !axHeaderIgnoredChrome.contains(lower),
+              !display.hasSuffix("的聊天记录"),
+              display.range(of: #"^\d{1,2}:\d{2}$"#, options: .regularExpression) == nil
+        else {
+            return nil
+        }
+        let hasMeaningfulScalar = display.unicodeScalars.contains { scalar in
+            CharacterSet.alphanumerics.contains(scalar)
+                || (scalar.value >= 0x4E00 && scalar.value <= 0x9FFF)
+                || (scalar.value >= 0x3040 && scalar.value <= 0x30FF)
+                || (scalar.value >= 0xAC00 && scalar.value <= 0xD7AF)
+                || (0x1F300...0x1FAFF).contains(scalar.value)
+                || (scalar.value >= 0x2600 && scalar.properties.isEmoji)
+                || scalar.properties.isEmojiPresentation
+        }
+        guard hasMeaningfulScalar else { return nil }
+        return single
+    }
+
+    nonisolated static func extractGroupMemberCount(from raw: String) -> Int? {
+        let stripped = TextSanitizer.stripIconArtifacts(raw)
+        guard let regex = try? NSRegularExpression(pattern: #"[（(](\d+)[）)]$"#),
+              let match = regex.firstMatch(in: stripped, range: NSRange(stripped.startIndex..<stripped.endIndex, in: stripped)),
+              let range = Range(match.range(at: 1), in: stripped)
+        else {
+            return nil
+        }
+        return Int(stripped[range])
+    }
+
+    /// Bounded Accessibility lookup for the chat header title when Vision OCR returned empty
+    /// (for example, pure-emoji contact names). Scans static-text/title elements inside the header
+    /// title region (`x in [paneLeft..paneLeft+0.45*paneW]`, `y in [0..headerBottom]`).
+    nonisolated private static func findAXHeaderTitle(
+        ownerPID: pid_t,
+        windowFrame: CGRect,
+        paneLeft: Double,
+        paneRight: Double,
+        headerBottom: Double
+    ) -> String? {
+        guard windowFrame.width > 100, windowFrame.height > 100 else { return nil }
+        let paneW = max(0.0, paneRight - paneLeft)
+        guard paneW > 0.1, headerBottom > 0.01, headerBottom < 0.35 else { return nil }
+
+        let regionMinX = windowFrame.minX + CGFloat(paneLeft) * windowFrame.width
+        let regionMaxX = windowFrame.minX + CGFloat(paneLeft + 0.45 * paneW) * windowFrame.width
+        let paneMaxX = windowFrame.minX + CGFloat(paneRight) * windowFrame.width
+        let regionMinY = windowFrame.minY
+        let regionMaxY = windowFrame.minY + CGFloat(headerBottom) * windowFrame.height
+
+        let appAX = AXUIElementCreateApplication(ownerPID)
+        _ = AXUIElementSetMessagingTimeout(appAX, 0.25)
+
+        func attr(_ el: AXUIElement, _ name: String) -> AnyObject? {
+            var val: AnyObject?
+            return AXUIElementCopyAttributeValue(el, name as CFString, &val) == .success ? val : nil
+        }
+
+        func elementRect(_ el: AXUIElement) -> CGRect? {
+            var pos = CGPoint.zero
+            var sz = CGSize.zero
+            guard let pVal = attr(el, kAXPositionAttribute as String), CFGetTypeID(pVal) == AXValueGetTypeID(),
+                  let sVal = attr(el, kAXSizeAttribute as String), CFGetTypeID(sVal) == AXValueGetTypeID()
+            else {
+                return nil
+            }
+            guard AXValueGetValue(pVal as! AXValue, .cgPoint, &pos),
+                  AXValueGetValue(sVal as! AXValue, .cgSize, &sz),
+                  pos.x.isFinite, pos.y.isFinite,
+                  sz.width.isFinite, sz.height.isFinite,
+                  sz.width > 0, sz.height > 0
+            else {
+                return nil
+            }
+            return CGRect(origin: pos, size: sz)
+        }
+
+        let headerSearchRect = CGRect(
+            x: regionMinX - 8,
+            y: regionMinY - 4,
+            width: max(1, (paneMaxX - regionMinX) + 16),
+            height: max(1, (regionMaxY - regionMinY) + 12)
+        )
+
+        struct Candidate {
+            let text: String
+            let rolePriority: Int
+            let minX: CGFloat
+            let minY: CGFloat
+        }
+
+        var candidates: [Candidate] = []
+        var visited = 0
+
+        func walk(_ el: AXUIElement, depth: Int) {
+            guard depth <= 8, visited < 220, candidates.count < 8 else { return }
+            visited += 1
+
+            let rect = elementRect(el)
+            if let rect, !rect.intersects(headerSearchRect) {
+                return
+            }
+
+            let subrole = (attr(el, kAXSubroleAttribute as String) as? String) ?? ""
+            if isIgnoredAXHeaderSubrole(subrole) {
+                return
+            }
+
+            let role = (attr(el, kAXRoleAttribute as String) as? String) ?? ""
+            let rolePriority: Int?
+            if role == (kAXStaticTextRole as String) || role == "AXHeading" {
+                rolePriority = 0
+            } else if role == (kAXTextFieldRole as String) {
+                rolePriority = 1
+            } else if role == (kAXButtonRole as String) {
+                rolePriority = 2
+            } else {
+                rolePriority = nil
+            }
+
+            if let rolePriority, let rect,
+               rect.width >= 4, rect.height >= 8,
+               rect.minX >= regionMinX - 4,
+               rect.minX <= regionMaxX,
+               rect.midY >= regionMinY,
+               rect.midY <= regionMaxY,
+               rect.maxX <= paneMaxX + 8
+            {
+                let rawTexts: [String?] = [
+                    attr(el, kAXValueAttribute as String) as? String,
+                    attr(el, kAXTitleAttribute as String) as? String,
+                    attr(el, kAXDescriptionAttribute as String) as? String,
+                ]
+                for raw in rawTexts {
+                    if let raw, let cleaned = sanitizedAXHeaderTitle(raw) {
+                        candidates.append(Candidate(
+                            text: cleaned,
+                            rolePriority: rolePriority,
+                            minX: rect.minX,
+                            minY: rect.minY
+                        ))
+                        break
+                    }
+                }
+            }
+
+            if let children = attr(el, kAXChildrenAttribute as String) as? [AXUIElement] {
+                for child in children {
+                    if visited >= 220 || candidates.count >= 8 { break }
+                    walk(child, depth: depth + 1)
+                }
+            }
+        }
+
+        guard let windows = attr(appAX, kAXWindowsAttribute as String) as? [AXUIElement], !windows.isEmpty else {
+            return nil
+        }
+
+        let matchingWindows = windows.filter { win in
+            guard let r = elementRect(win) else { return true }
+            return abs(r.minX - windowFrame.minX) <= 24
+                && abs(r.minY - windowFrame.minY) <= 24
+                && abs(r.width - windowFrame.width) <= 24
+                && abs(r.height - windowFrame.height) <= 24
+        }
+        let targetWindows = matchingWindows.isEmpty ? Array(windows.prefix(1)) : matchingWindows
+        for win in targetWindows {
+            walk(win, depth: 0)
+            if !candidates.isEmpty { break }
+        }
+
+        candidates.sort { a, b in
+            if a.rolePriority != b.rolePriority { return a.rolePriority < b.rolePriority }
+            if abs(a.minY - b.minY) > 6 { return a.minY < b.minY }
+            return a.minX < b.minX
+        }
+        return candidates.first?.text
+    }
+
+    /// Removes newly created Plan A `/attachments/img_` crops that were superseded or discarded
+    /// while stitching the backfill timeline (never touches `orig_` or retained images).
+    nonisolated static func cleanupDiscardedSessionCrops(
+        createdPaths: Set<String>,
+        retainedMessages: [ChatMessage]
+    ) {
+        guard !createdPaths.isEmpty else { return }
+        var retainedPaths = Set<String>()
+        var retainedFilenames = Set<String>()
+        for msg in retainedMessages where !msg.isGapMarker {
+            guard msg.text.hasPrefix("[图片] @") else { continue }
+            let rawToken = String(msg.text.dropFirst("[图片] @".count))
+                .split(whereSeparator: \.isNewline)
+                .first
+                .map(String.init)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !rawToken.isEmpty else { continue }
+            let expanded = (rawToken as NSString).expandingTildeInPath
+            retainedPaths.insert(expanded)
+            retainedPaths.insert(URL(fileURLWithPath: expanded).standardizedFileURL.path)
+            retainedFilenames.insert(URL(fileURLWithPath: expanded).lastPathComponent)
+        }
+        let fm = FileManager.default
+        for path in createdPaths {
+            guard path.contains("/attachments/img_") else { continue }
+            let stdPath = URL(fileURLWithPath: path).standardizedFileURL.path
+            let fileName = URL(fileURLWithPath: path).lastPathComponent
+            if retainedPaths.contains(path)
+                || retainedPaths.contains(stdPath)
+                || retainedFilenames.contains(fileName)
+            {
+                continue
+            }
+            try? fm.removeItem(atPath: path)
+        }
     }
 }

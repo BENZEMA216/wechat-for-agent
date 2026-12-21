@@ -19,7 +19,29 @@ public final class TimelineStitcher {
         public let upgradedCount: Int
         public let totalMessages: Int
         public let gapCount: Int
+        public let discardedMediaPaths: [String]
+
+        public init(
+            direction: ScrollDirection,
+            addedCount: Int,
+            upgradedCount: Int,
+            totalMessages: Int,
+            gapCount: Int,
+            discardedMediaPaths: [String] = []
+        ) {
+            self.direction = direction
+            self.addedCount = addedCount
+            self.upgradedCount = upgradedCount
+            self.totalMessages = totalMessages
+            self.gapCount = gapCount
+            self.discardedMediaPaths = discardedMediaPaths
+        }
     }
+
+    private static let genericFallbackSessionTitles: Set<String> = [
+        "当前微信会话",
+        "微信会话",
+    ]
 
     private struct Entry {
         var bubble: CapturedBubble
@@ -116,13 +138,14 @@ public final class TimelineStitcher {
 
         // 1. Check whether the entire frame matches a contiguous slice already in `entries` (stationary/jitter).
         if let interiorIdx = findContainedIndex(frame: filtered) {
-            let upgraded = upgradeSlice(entriesStart: interiorIdx, frame: filtered, frameStart: 0, count: filtered.count)
+            let (upgraded, discarded) = upgradeSlice(entriesStart: interiorIdx, frame: filtered, frameStart: 0, count: filtered.count)
             return FrameMergeReport(
                 direction: .unchanged,
                 addedCount: 0,
                 upgradedCount: upgraded,
                 totalMessages: messageCount,
-                gapCount: gapCount
+                gapCount: gapCount,
+                discardedMediaPaths: finalizeDiscardedMediaPaths(discarded)
             )
         }
 
@@ -154,7 +177,7 @@ public final class TimelineStitcher {
 
             if chooseUp {
                 let k = upOverlap
-                let upgraded = upgradeSlice(entriesStart: 0, frame: filtered, frameStart: filtered.count - k, count: k)
+                let (upgraded, discarded) = upgradeSlice(entriesStart: 0, frame: filtered, frameStart: filtered.count - k, count: k)
                 let newPrefix = Array(filtered.prefix(filtered.count - k))
                 if !newPrefix.isEmpty {
                     entries.insert(contentsOf: newPrefix, at: 0)
@@ -165,11 +188,12 @@ public final class TimelineStitcher {
                     addedCount: newPrefix.count,
                     upgradedCount: upgraded,
                     totalMessages: messageCount,
-                    gapCount: gapCount
+                    gapCount: gapCount,
+                    discardedMediaPaths: finalizeDiscardedMediaPaths(discarded)
                 )
             } else {
                 let k = downOverlap
-                let upgraded = upgradeSlice(entriesStart: entries.count - k, frame: filtered, frameStart: 0, count: k)
+                let (upgraded, discarded) = upgradeSlice(entriesStart: entries.count - k, frame: filtered, frameStart: 0, count: k)
                 let newSuffix = Array(filtered.dropFirst(k))
                 if !newSuffix.isEmpty {
                     entries.append(contentsOf: newSuffix)
@@ -180,24 +204,48 @@ public final class TimelineStitcher {
                     addedCount: newSuffix.count,
                     upgradedCount: upgraded,
                     totalMessages: messageCount,
-                    gapCount: gapCount
+                    gapCount: gapCount,
+                    discardedMediaPaths: finalizeDiscardedMediaPaths(discarded)
                 )
             }
         }
 
-        // 4. Clipped-edge fallback alignment: tolerate 1 clipped sliver at a boundary when >= 2 interior bubbles match.
-        if let clippedUp = findClippedUpwardAnchor(frame: filtered) {
-            let upgraded = upgradeSlice(
+        // 4. Clipped-edge fallback alignment: tolerate 1 clipped sliver at a boundary when >= 2 interior bubbles match,
+        // or 1 strong single anchor when trimming a single trailing/leading clipped boundary bubble from the new frame.
+        let clippedUp = findClippedUpwardAnchor(frame: filtered)
+        let clippedDown = findClippedDownwardAnchor(frame: filtered)
+        let chooseClippedUp: Bool = {
+            switch (clippedUp, clippedDown) {
+            case let (.some(u), .some(d)):
+                if u.matchCount != d.matchCount { return u.matchCount > d.matchCount }
+                return defaultGapDirection != .down
+            case (.some, .none):
+                return true
+            default:
+                return false
+            }
+        }()
+
+        if chooseClippedUp, let clippedUp {
+            let (upgraded, sliceDiscarded) = upgradeSlice(
                 entriesStart: clippedUp.timelineStart,
                 frame: filtered,
                 frameStart: clippedUp.frameStart,
                 count: clippedUp.matchCount
             )
-            let replaceCount = clippedUp.timelineStart // 1 clipped sliver at head of timeline
+            var discarded = sliceDiscarded
+            let trimmedFrameStart = clippedUp.frameStart + clippedUp.matchCount
+            if trimmedFrameStart < filtered.count {
+                discarded.append(contentsOf: imageMediaPaths(in: filtered[trimmedFrameStart..<filtered.count]))
+            }
+            let replaceCount = clippedUp.timelineStart // 1 clipped sliver at head of timeline (or 0)
             let replacementPrefix = Array(filtered.prefix(clippedUp.frameStart))
             // Only replace a top-clipped head sliver when the new frame actually provides replacement prefix entries;
             // NEVER silently delete `entries[0]` when `replacementPrefix` is empty!
             if replaceCount == 0 || !replacementPrefix.isEmpty {
+                if replaceCount > 0 {
+                    discarded.append(contentsOf: imageMediaPaths(in: entries[0..<replaceCount]))
+                }
                 entries.replaceSubrange(0..<replaceCount, with: replacementPrefix)
                 defaultGapDirection = .up
                 return FrameMergeReport(
@@ -205,7 +253,8 @@ public final class TimelineStitcher {
                     addedCount: max(0, replacementPrefix.count - replaceCount),
                     upgradedCount: upgraded + replaceCount,
                     totalMessages: messageCount,
-                    gapCount: gapCount
+                    gapCount: gapCount,
+                    discardedMediaPaths: finalizeDiscardedMediaPaths(discarded)
                 )
             }
             return FrameMergeReport(
@@ -213,20 +262,28 @@ public final class TimelineStitcher {
                 addedCount: 0,
                 upgradedCount: upgraded,
                 totalMessages: messageCount,
-                gapCount: gapCount
+                gapCount: gapCount,
+                discardedMediaPaths: finalizeDiscardedMediaPaths(discarded)
             )
         }
-        if let clippedDown = findClippedDownwardAnchor(frame: filtered) {
-            let upgraded = upgradeSlice(
+        if let clippedDown {
+            let (upgraded, sliceDiscarded) = upgradeSlice(
                 entriesStart: clippedDown.timelineStart,
                 frame: filtered,
                 frameStart: clippedDown.frameStart,
                 count: clippedDown.matchCount
             )
+            var discarded = sliceDiscarded
+            if clippedDown.frameStart > 0 {
+                discarded.append(contentsOf: imageMediaPaths(in: filtered[0..<clippedDown.frameStart]))
+            }
             let suffixStartInTimeline = clippedDown.timelineStart + clippedDown.matchCount
             let replacedTailCount = entries.count - suffixStartInTimeline
             let replacementSuffix = Array(filtered.dropFirst(clippedDown.frameStart + clippedDown.matchCount))
             if replacedTailCount == 0 || !replacementSuffix.isEmpty {
+                if replacedTailCount > 0 {
+                    discarded.append(contentsOf: imageMediaPaths(in: entries[suffixStartInTimeline..<entries.count]))
+                }
                 entries.replaceSubrange(suffixStartInTimeline..<entries.count, with: replacementSuffix)
                 defaultGapDirection = .down
                 return FrameMergeReport(
@@ -234,7 +291,8 @@ public final class TimelineStitcher {
                     addedCount: max(0, replacementSuffix.count - replacedTailCount),
                     upgradedCount: upgraded + replacedTailCount,
                     totalMessages: messageCount,
-                    gapCount: gapCount
+                    gapCount: gapCount,
+                    discardedMediaPaths: finalizeDiscardedMediaPaths(discarded)
                 )
             }
             return FrameMergeReport(
@@ -242,7 +300,8 @@ public final class TimelineStitcher {
                 addedCount: 0,
                 upgradedCount: upgraded,
                 totalMessages: messageCount,
-                gapCount: gapCount
+                gapCount: gapCount,
+                discardedMediaPaths: finalizeDiscardedMediaPaths(discarded)
             )
         }
 
@@ -254,7 +313,7 @@ public final class TimelineStitcher {
             let tailSegment = Array(entries[segStart...])
             let segUp = bestSuffixPrefixOverlap(frame: filtered, timeline: tailSegment)
             if segUp > 0 {
-                let upgraded = upgradeSlice(entriesStart: segStart, frame: filtered, frameStart: filtered.count - segUp, count: segUp)
+                let (upgraded, discarded) = upgradeSlice(entriesStart: segStart, frame: filtered, frameStart: filtered.count - segUp, count: segUp)
                 let newPrefix = Array(filtered.prefix(filtered.count - segUp))
                 if !newPrefix.isEmpty {
                     entries.insert(contentsOf: newPrefix, at: segStart)
@@ -265,7 +324,8 @@ public final class TimelineStitcher {
                     addedCount: newPrefix.count,
                     upgradedCount: upgraded,
                     totalMessages: messageCount,
-                    gapCount: gapCount
+                    gapCount: gapCount,
+                    discardedMediaPaths: finalizeDiscardedMediaPaths(discarded)
                 )
             }
         }
@@ -273,7 +333,7 @@ public final class TimelineStitcher {
         // 5. Check partial interior overlap (e.g., frame covers entire current timeline plus extensions on one/both sides).
         if let partial = findPartialBoundaryAnchor(frame: filtered) {
             let originalEntriesCount = entries.count
-            let upgraded = upgradeSlice(entriesStart: partial.timelineIdx, frame: filtered, frameStart: partial.frameIdx, count: partial.count)
+            let (upgraded, discarded) = upgradeSlice(entriesStart: partial.timelineIdx, frame: filtered, frameStart: partial.frameIdx, count: partial.count)
             var added = 0
             var dir: ScrollDirection = .unchanged
             if partial.frameIdx > 0 && partial.timelineIdx == 0 {
@@ -290,13 +350,15 @@ public final class TimelineStitcher {
                 added += newSuffix.count
                 dir = added > 0 && dir == .unchanged ? .down : dir
             }
-            if added > 0 || upgraded > 0 {
+            let finalDiscarded = finalizeDiscardedMediaPaths(discarded)
+            if added > 0 || upgraded > 0 || !finalDiscarded.isEmpty {
                 return FrameMergeReport(
                     direction: dir,
                     addedCount: added,
                     upgradedCount: upgraded,
                     totalMessages: messageCount,
-                    gapCount: gapCount
+                    gapCount: gapCount,
+                    discardedMediaPaths: finalDiscarded
                 )
             }
         }
@@ -361,7 +423,15 @@ public final class TimelineStitcher {
             case .selfUser:
                 sender = "我"
             case .peer:
-                sender = b.senderLabel ?? (isGroup ? "群成员" : finalTitle)
+                if let label = b.senderLabel, !label.isEmpty {
+                    sender = label
+                } else if isGroup {
+                    sender = "群成员"
+                } else if Self.genericFallbackSessionTitles.contains(TextSanitizer.singleLine(finalTitle)) {
+                    sender = "对方"
+                } else {
+                    sender = finalTitle
+                }
             case .system:
                 sender = "系统"
             }
@@ -419,11 +489,62 @@ public final class TimelineStitcher {
         var strong = 0
         var chars = 0
         for i in 0..<count {
-            let len = min(frame[frameStart + i].norm.count, timeline[timelineStart + i].norm.count)
+            let f = frame[frameStart + i]
+            let t = timeline[timelineStart + i]
+            // Relaxed clipped-image pairs rely on an accompanying strict neighbor and must not
+            // inflate strong-anchor/character scores over genuine strict overlaps.
+            if !entriesMatch(f, t) && isRelaxedClippedImagePair(f, t) {
+                continue
+            }
+            let len = min(f.norm.count, t.norm.count)
             chars += len
             if len >= 6 { strong += 1 }
         }
         return OverlapScore(strongAnchors: strong, matchedChars: chars, count: count)
+    }
+
+    private func isRelaxedClippedImagePair(_ a: Entry, _ b: Entry) -> Bool {
+        guard !a.isGapMarker && !b.isGapMarker else { return false }
+        guard a.bubble.kind == .image && b.bubble.kind == .image else { return false }
+        guard a.bubble.side == b.bubble.side else { return false }
+        return a.bubble.isTopClipped || a.bubble.isBottomClipped || b.bubble.isTopClipped || b.bubble.isBottomClipped
+    }
+
+    private func overlapSliceMatches(
+        frame: [Entry],
+        frameStart: Int,
+        timeline: [Entry],
+        timelineStart: Int,
+        count k: Int
+    ) -> Bool {
+        if k == 1 {
+            return isStrongSingleAnchor(frame[frameStart], timeline[timelineStart], frameCount: frame.count)
+        }
+        var hasRelaxed = false
+        var strictCount = 0
+        var hasStrongStrict = false
+        for i in 0..<k {
+            let f = frame[frameStart + i]
+            let t = timeline[timelineStart + i]
+            if entriesMatch(f, t) {
+                strictCount += 1
+                if !hasStrongStrict {
+                    if isStrongSingleAnchor(f, t, frameCount: max(3, frame.count))
+                        || min(f.norm.count, t.norm.count) >= 6
+                    {
+                        hasStrongStrict = true
+                    }
+                }
+            } else if isRelaxedClippedImagePair(f, t) {
+                hasRelaxed = true
+            } else {
+                return false
+            }
+        }
+        if hasRelaxed {
+            return strictCount >= 2 || hasStrongStrict
+        }
+        return true
     }
 
     private func findContainedIndex(frame: [Entry]) -> Int? {
@@ -447,17 +568,15 @@ public final class TimelineStitcher {
         let maxK = min(frame.count, timeline.count)
         guard maxK > 0 else { return 0 }
         for k in stride(from: maxK, through: 1, by: -1) {
-            if k == 1 && !isStrongSingleAnchor(frame[frame.count - 1], timeline[0], frameCount: frame.count) {
-                continue
+            if overlapSliceMatches(
+                frame: frame,
+                frameStart: frame.count - k,
+                timeline: timeline,
+                timelineStart: 0,
+                count: k
+            ) {
+                return k
             }
-            var ok = true
-            for i in 0..<k {
-                if !entriesMatch(frame[frame.count - k + i], timeline[i]) {
-                    ok = false
-                    break
-                }
-            }
-            if ok { return k }
         }
         return 0
     }
@@ -467,71 +586,113 @@ public final class TimelineStitcher {
         let maxK = min(frame.count, timeline.count)
         guard maxK > 0 else { return 0 }
         for k in stride(from: maxK, through: 1, by: -1) {
-            if k == 1 && !isStrongSingleAnchor(frame[0], timeline[timeline.count - 1], frameCount: frame.count) {
-                continue
+            if overlapSliceMatches(
+                frame: frame,
+                frameStart: 0,
+                timeline: timeline,
+                timelineStart: timeline.count - k,
+                count: k
+            ) {
+                return k
             }
-            var ok = true
-            for i in 0..<k {
-                if !entriesMatch(frame[i], timeline[timeline.count - k + i]) {
-                    ok = false
-                    break
-                }
-            }
-            if ok { return k }
         }
         return 0
     }
 
     private func findClippedUpwardAnchor(frame: [Entry]) -> (timelineStart: Int, frameStart: Int, matchCount: Int)? {
-        // Case A: timeline[0] was a top-clipped sliver that failed fuzzy match, while timeline[1...] aligns with frame's tail.
-        guard entries.count >= 3, frame.count >= 2 else { return nil }
-        let timelineSkip = entries[0].bubble.isTopClipped ? 1 : 0
-        let frameEndTrim = frame.last?.bubble.isBottomClipped == true ? 1 : 0
-        guard timelineSkip > 0 || frameEndTrim > 0 else { return nil }
+        guard !entries.isEmpty, frame.count >= 2 else { return nil }
+        let hasTimelineTopClip = entries[0].bubble.isTopClipped
+        let hasFrameBottomClip = frame.last?.bubble.isBottomClipped == true
+        guard hasTimelineTopClip || hasFrameBottomClip else { return nil }
 
-        let usableTimeline = entries.count - timelineSkip
-        let usableFrame = frame.count - frameEndTrim
-        let maxK = min(usableTimeline, usableFrame)
-        guard maxK >= 2 else { return nil }
-
-        for k in stride(from: maxK, through: 2, by: -1) {
-            let fStart = usableFrame - k
-            var ok = true
-            for i in 0..<k {
-                if !entriesMatch(frame[fStart + i], entries[timelineSkip + i]) {
-                    ok = false
-                    break
+        func matchAtLeastTwo(timelineSkip: Int, frameEndTrim: Int) -> (Int, Int, Int)? {
+            let usableTimeline = entries.count - timelineSkip
+            let usableFrame = frame.count - frameEndTrim
+            let maxK = min(usableTimeline, usableFrame)
+            guard maxK >= 2 else { return nil }
+            for k in stride(from: maxK, through: 2, by: -1) {
+                let fStart = usableFrame - k
+                if overlapSliceMatches(
+                    frame: frame,
+                    frameStart: fStart,
+                    timeline: entries,
+                    timelineStart: timelineSkip,
+                    count: k
+                ) {
+                    return (timelineSkip, fStart, k)
                 }
             }
-            if ok {
-                return (timelineSkip, fStart, k)
+            return nil
+        }
+
+        if hasFrameBottomClip, let match = matchAtLeastTwo(timelineSkip: 0, frameEndTrim: 1) {
+            return match
+        }
+        if hasTimelineTopClip && hasFrameBottomClip, let match = matchAtLeastTwo(timelineSkip: 1, frameEndTrim: 1) {
+            return match
+        }
+        if hasTimelineTopClip, let match = matchAtLeastTwo(timelineSkip: 1, frameEndTrim: 0) {
+            return match
+        }
+
+        // Allow k == 1 ONLY when trimming a single trailing bottom-clipped boundary bubble (`frameEndTrim == 1`,
+        // `timelineSkip == 0`) whose preceding bubble strongly anchors against `entries[0]`.
+        if hasFrameBottomClip {
+            let usableFrame = frame.count - 1
+            if usableFrame >= 1,
+               isStrongSingleAnchor(frame[usableFrame - 1], entries[0], frameCount: max(3, frame.count))
+            {
+                return (0, usableFrame - 1, 1)
             }
         }
         return nil
     }
 
     private func findClippedDownwardAnchor(frame: [Entry]) -> (timelineStart: Int, frameStart: Int, matchCount: Int)? {
-        guard entries.count >= 3, frame.count >= 2 else { return nil }
-        let timelineEndTrim = entries.last?.bubble.isBottomClipped == true ? 1 : 0
-        let frameStartSkip = frame.first?.bubble.isTopClipped == true ? 1 : 0
-        guard timelineEndTrim > 0 || frameStartSkip > 0 else { return nil }
+        guard !entries.isEmpty, frame.count >= 2 else { return nil }
+        let hasTimelineBottomClip = entries[entries.count - 1].bubble.isBottomClipped
+        let hasFrameTopClip = frame[0].bubble.isTopClipped
+        guard hasTimelineBottomClip || hasFrameTopClip else { return nil }
 
-        let usableTimeline = entries.count - timelineEndTrim
-        let usableFrame = frame.count - frameStartSkip
-        let maxK = min(usableTimeline, usableFrame)
-        guard maxK >= 2 else { return nil }
-
-        for k in stride(from: maxK, through: 2, by: -1) {
-            let tStart = usableTimeline - k
-            var ok = true
-            for i in 0..<k {
-                if !entriesMatch(frame[frameStartSkip + i], entries[tStart + i]) {
-                    ok = false
-                    break
+        func matchAtLeastTwo(timelineEndTrim: Int, frameStartSkip: Int) -> (Int, Int, Int)? {
+            let usableTimeline = entries.count - timelineEndTrim
+            let usableFrame = frame.count - frameStartSkip
+            let maxK = min(usableTimeline, usableFrame)
+            guard maxK >= 2 else { return nil }
+            for k in stride(from: maxK, through: 2, by: -1) {
+                let tStart = usableTimeline - k
+                if overlapSliceMatches(
+                    frame: frame,
+                    frameStart: frameStartSkip,
+                    timeline: entries,
+                    timelineStart: tStart,
+                    count: k
+                ) {
+                    return (tStart, frameStartSkip, k)
                 }
             }
-            if ok {
-                return (tStart, frameStartSkip, k)
+            return nil
+        }
+
+        if hasFrameTopClip, let match = matchAtLeastTwo(timelineEndTrim: 0, frameStartSkip: 1) {
+            return match
+        }
+        if hasTimelineBottomClip && hasFrameTopClip, let match = matchAtLeastTwo(timelineEndTrim: 1, frameStartSkip: 1) {
+            return match
+        }
+        if hasTimelineBottomClip, let match = matchAtLeastTwo(timelineEndTrim: 1, frameStartSkip: 0) {
+            return match
+        }
+
+        // Symmetric k == 1 anchor ONLY when trimming a single leading top-clipped boundary bubble
+        // (`frameStartSkip == 1`, `timelineEndTrim == 0`) and `frame[1]` strongly anchors against `entries.last!`.
+        if hasFrameTopClip {
+            let usableFrame = frame.count - 1
+            if usableFrame >= 1,
+               let lastEntry = entries.last,
+               isStrongSingleAnchor(frame[1], lastEntry, frameCount: max(3, frame.count))
+            {
+                return (entries.count - 1, 1, 1)
             }
         }
         return nil
@@ -698,8 +859,43 @@ public final class TimelineStitcher {
         return nil
     }
 
-    private func upgradeSlice(entriesStart: Int, frame: [Entry], frameStart: Int, count: Int) -> Int {
+    private func imageMediaPaths(in slice: ArraySlice<Entry>) -> [String] {
+        slice.compactMap { entry in
+            guard entry.bubble.kind == .image,
+                  let path = entry.bubble.mediaPath,
+                  !path.isEmpty
+            else { return nil }
+            return path
+        }
+    }
+
+    private func finalizeDiscardedMediaPaths(_ rawPaths: [String]) -> [String] {
+        guard !rawPaths.isEmpty else { return [] }
+        let activePaths = Set(entries.compactMap { entry -> String? in
+            guard entry.bubble.kind == .image,
+                  let path = entry.bubble.mediaPath,
+                  !path.isEmpty
+            else { return nil }
+            return path
+        })
+        var seen: Set<String> = []
+        var result: [String] = []
+        for path in rawPaths where !path.isEmpty && !activePaths.contains(path) {
+            if seen.insert(path).inserted {
+                result.append(path)
+            }
+        }
+        return result
+    }
+
+    private func upgradeSlice(
+        entriesStart: Int,
+        frame: [Entry],
+        frameStart: Int,
+        count: Int
+    ) -> (upgraded: Int, discardedMediaPaths: [String]) {
         var upgraded = 0
+        var discardedMediaPaths: [String] = []
         for i in 0..<count {
             let eIdx = entriesStart + i
             let candidate = frame[frameStart + i]
@@ -713,20 +909,42 @@ public final class TimelineStitcher {
             // Image bubbles: prefer Plan B full-resolution original over Plan A screen crop,
             // and unclipped crop over clipped edge crop.
             if existing.bubble.kind == .image && candidate.bubble.kind == .image {
+                let existingHasPath = !(existing.bubble.mediaPath ?? "").isEmpty
+                let candidateHasPath = !(candidate.bubble.mediaPath ?? "").isEmpty
                 let candidateBeatsExisting = (candidate.bubble.isOriginalMedia && !existing.bubble.isOriginalMedia)
-                    || (existingClipped && !candidateClipped && existing.bubble.isOriginalMedia == candidate.bubble.isOriginalMedia)
+                    || (existing.bubble.isOriginalMedia == candidate.bubble.isOriginalMedia && existingClipped && !candidateClipped)
+                    || (existing.bubble.isOriginalMedia == candidate.bubble.isOriginalMedia
+                        && existingClipped == candidateClipped
+                        && !existingHasPath
+                        && candidateHasPath)
                 if candidateBeatsExisting {
+                    let oldPath = existing.bubble.mediaPath
+                    let newPath = candidate.bubble.mediaPath ?? existing.bubble.mediaPath
                     merged.bubble.text = candidate.bubble.text
-                    merged.bubble.mediaPath = candidate.bubble.mediaPath ?? existing.bubble.mediaPath
+                    merged.bubble.mediaPath = newPath
                     merged.bubble.mediaHash = candidate.bubble.mediaHash ?? existing.bubble.mediaHash
                     merged.bubble.isOriginalMedia = candidate.bubble.isOriginalMedia
                     merged.bubble.isTopClipped = candidate.bubble.isTopClipped
                     merged.bubble.isBottomClipped = candidate.bubble.isBottomClipped
                     merged.norm = candidate.norm
                     changed = true
-                } else if merged.bubble.mediaHash == nil, let h = candidate.bubble.mediaHash {
-                    merged.bubble.mediaHash = h
-                    changed = true
+                    if let oldPath, !oldPath.isEmpty, oldPath != newPath {
+                        discardedMediaPaths.append(oldPath)
+                    }
+                } else {
+                    if merged.bubble.mediaHash == nil,
+                       (!candidateClipped || existingClipped),
+                       let h = candidate.bubble.mediaHash
+                    {
+                        merged.bubble.mediaHash = h
+                        changed = true
+                    }
+                    if let candPath = candidate.bubble.mediaPath,
+                       !candPath.isEmpty,
+                       candPath != merged.bubble.mediaPath
+                    {
+                        discardedMediaPaths.append(candPath)
+                    }
                 }
             } else if existingClipped && !candidateClipped && candidate.norm.count >= existing.norm.count {
                 merged.bubble.text = candidate.bubble.text
@@ -809,7 +1027,7 @@ public final class TimelineStitcher {
                 upgraded += 1
             }
         }
-        return upgraded
+        return (upgraded, discardedMediaPaths)
     }
 
     private func diceBigramSimilarity(_ a: String, _ b: String) -> Double {

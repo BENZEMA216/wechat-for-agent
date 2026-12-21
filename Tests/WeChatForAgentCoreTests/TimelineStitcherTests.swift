@@ -335,4 +335,336 @@ final class TimelineStitcherTests: XCTestCase {
         XCTAssertTrue(texts2.contains { $0.contains("第一条被底边截断的消息开头内容") }, "Distinct bottom-clipped message must NEVER be overwritten by unclipped next message: \(texts2)")
         XCTAssertTrue(texts2.contains { $0.contains("第二条未截断且字数更长的全新消息体内容") })
     }
+
+    func testUpwardScrollClippedEdgeImageOverlapKeepsOriginalAndReportsDiscardedPath() {
+        let stitcher = TimelineStitcher()
+        let allLines = (1...20).map { "超长方案说明第\($0)行用于验证底部截断图片跨帧拼接不产生重复或断层" }
+        let tailText = allLines[18...19].joined(separator: "\n")
+        let fullText = allLines.joined(separator: "\n")
+
+        let origPath = "/tmp/orig_111111111111.jpg"
+        let origText = "[图片] @~/RawContext/WeChat/attachments/orig_111111111111.jpg"
+        let clippedPath = "/tmp/img_clipped_222222222222.png"
+        let clippedText = "[图片] @~/RawContext/WeChat/attachments/img_clipped_222222222222.png"
+
+        // Frame A: top-clipped 2-line tail of a tall bubble + full unclipped Plan B original image
+        let r1 = stitcher.ingestFrame(title: "富媒体边界测试", isGroup: false, bubbles: [
+            CapturedBubble(
+                side: .peer,
+                text: tailText,
+                isTopClipped: true,
+                isBottomClipped: false
+            ),
+            CapturedBubble(
+                side: .peer,
+                text: origText,
+                isTopClipped: false,
+                isBottomClipped: false,
+                kind: .image,
+                mediaPath: origPath,
+                mediaHash: 0x1234_5678_9ABC_DEF0,
+                isOriginalMedia: true
+            ),
+        ], preferredGapDirection: .down)
+        XCTAssertEqual(r1.direction, .initial)
+        XCTAssertTrue(r1.discardedMediaPaths.isEmpty)
+
+        // Frame B (scrolled UP): full 20-line tall bubble + bottom-clipped half-crop of same image with completely different dHash
+        let r2 = stitcher.ingestFrame(title: "富媒体边界测试", isGroup: false, bubbles: [
+            CapturedBubble(
+                side: .peer,
+                text: fullText,
+                isTopClipped: false,
+                isBottomClipped: false
+            ),
+            CapturedBubble(
+                side: .peer,
+                text: clippedText,
+                isTopClipped: false,
+                isBottomClipped: true,
+                kind: .image,
+                mediaPath: clippedPath,
+                mediaHash: 0xF0E1_D2C3_B4A5_9687,
+                isOriginalMedia: false
+            ),
+        ], preferredGapDirection: .up)
+
+        XCTAssertEqual(r2.gapCount, 0)
+        XCTAssertEqual(r2.totalMessages, 2)
+        XCTAssertEqual(r2.discardedMediaPaths, [clippedPath])
+
+        let draft = stitcher.buildDraft(source: .ambientOCR)
+        XCTAssertEqual(draft.gapCount, 0)
+        XCTAssertEqual(draft.messages.count, 2)
+        XCTAssertEqual(draft.messages[0].text, fullText)
+        XCTAssertEqual(draft.messages[1].text, origText)
+
+        // Reverse direction upgrade: top-clipped Plan A crop superseded by unclipped Plan B original with different dHash
+        let stitcher2 = TimelineStitcher()
+        let topClippedCropPath = "/tmp/img_top_clipped_3333.png"
+        _ = stitcher2.ingestFrame(title: "富媒体反向升级", isGroup: false, bubbles: [
+            CapturedBubble(
+                side: .peer,
+                text: "[图片] @~/RawContext/WeChat/attachments/img_top_clipped_3333.png",
+                isTopClipped: true,
+                isBottomClipped: false,
+                kind: .image,
+                mediaPath: topClippedCropPath,
+                mediaHash: 0x0F1E_2D3C_4B5A_6978,
+                isOriginalMedia: false
+            ),
+            CapturedBubble(side: .selfUser, text: "收到，这张截图的重点我已经确认完毕", isGreen: true),
+        ], preferredGapDirection: .down)
+
+        let rUp = stitcher2.ingestFrame(title: "富媒体反向升级", isGroup: false, bubbles: [
+            CapturedBubble(side: .peer, text: "前置说明：下面发一张完整架构图"),
+            CapturedBubble(
+                side: .peer,
+                text: origText,
+                isTopClipped: false,
+                isBottomClipped: false,
+                kind: .image,
+                mediaPath: origPath,
+                mediaHash: 0x1234_5678_9ABC_DEF0,
+                isOriginalMedia: true
+            ),
+            CapturedBubble(side: .selfUser, text: "收到，这张截图的重点我已经确认完毕", isGreen: true),
+        ], preferredGapDirection: .up)
+        XCTAssertEqual(rUp.gapCount, 0)
+        XCTAssertEqual(rUp.totalMessages, 3)
+        XCTAssertEqual(rUp.discardedMediaPaths, [topClippedCropPath])
+        XCTAssertEqual(stitcher2.buildDraft(source: .ambientOCR).messages[1].text, origText)
+    }
+
+    func testSingleAnchorClippedBoundaryTrimPreventsDuplicateTailUpwardAndDownward() {
+        let allLines = (1...12).map { "单锚点截断修剪测试第\($0)行确保不会退化为断层重复" }
+        let tailText = allLines[10...11].joined(separator: "\n")
+        let headText = allLines[0...1].joined(separator: "\n")
+        let fullText = allLines.joined(separator: "\n")
+
+        // 1) Upward k == 1 trim: Frame A = [topClipped tail, otherText], Frame B = [full tall bubble, bottomClipped image]
+        let upStitcher = TimelineStitcher()
+        let bottomTrimPath = "/tmp/img_bottom_trim_4444.png"
+        _ = upStitcher.ingestFrame(title: "上滚单锚点", isGroup: false, bubbles: [
+            CapturedBubble(side: .peer, text: tailText, isTopClipped: true, isBottomClipped: false),
+            CapturedBubble(side: .selfUser, text: "下方另一条不相关的普通回复内容", isGreen: true),
+        ], preferredGapDirection: .down)
+
+        let rUp = upStitcher.ingestFrame(title: "上滚单锚点", isGroup: false, bubbles: [
+            CapturedBubble(side: .peer, text: fullText, isTopClipped: false, isBottomClipped: false),
+            CapturedBubble(
+                side: .peer,
+                text: "[图片] @~/RawContext/WeChat/attachments/img_bottom_trim_4444.png",
+                isTopClipped: false,
+                isBottomClipped: true,
+                kind: .image,
+                mediaPath: bottomTrimPath,
+                mediaHash: 0xA1B2_C3D4_E5F6_0718,
+                isOriginalMedia: false
+            ),
+        ], preferredGapDirection: .up)
+
+        XCTAssertEqual(rUp.gapCount, 0)
+        XCTAssertEqual(rUp.totalMessages, 2)
+        XCTAssertEqual(rUp.discardedMediaPaths, [bottomTrimPath])
+        let upDraft = upStitcher.buildDraft(source: .ambientOCR)
+        XCTAssertEqual(upDraft.gapCount, 0)
+        XCTAssertEqual(upDraft.messages.map(\.text), [
+            fullText,
+            "下方另一条不相关的普通回复内容",
+        ])
+
+        // 2) Symmetric downward k == 1 trim: Frame A = [earlierText, bottomClipped head], Frame B = [topClipped image, full tall bubble, newerText]
+        let downStitcher = TimelineStitcher()
+        let topTrimPath = "/tmp/img_top_trim_5555.png"
+        _ = downStitcher.ingestFrame(title: "下滚单锚点", isGroup: false, bubbles: [
+            CapturedBubble(side: .selfUser, text: "上方前置说明消息内容", isGreen: true),
+            CapturedBubble(side: .peer, text: headText, isTopClipped: false, isBottomClipped: true),
+        ], preferredGapDirection: .down)
+
+        let rDown = downStitcher.ingestFrame(title: "下滚单锚点", isGroup: false, bubbles: [
+            CapturedBubble(
+                side: .peer,
+                text: "[图片] @~/RawContext/WeChat/attachments/img_top_trim_5555.png",
+                isTopClipped: true,
+                isBottomClipped: false,
+                kind: .image,
+                mediaPath: topTrimPath,
+                mediaHash: 0x8170_6F5E_4D3C_2B1A,
+                isOriginalMedia: false
+            ),
+            CapturedBubble(side: .peer, text: fullText, isTopClipped: false, isBottomClipped: false),
+            CapturedBubble(side: .selfUser, text: "底部新增的一条确认回复", isGreen: true),
+        ], preferredGapDirection: .down)
+
+        XCTAssertEqual(rDown.gapCount, 0)
+        XCTAssertEqual(rDown.totalMessages, 3)
+        XCTAssertEqual(rDown.discardedMediaPaths, [topTrimPath])
+        let downDraft = downStitcher.buildDraft(source: .ambientOCR)
+        XCTAssertEqual(downDraft.gapCount, 0)
+        XCTAssertEqual(downDraft.messages.map(\.text), [
+            "上方前置说明消息内容",
+            fullText,
+            "底部新增的一条确认回复",
+        ])
+    }
+
+    func testFallbackSessionTitleUsesPeerSpeakerAndIndentsCollidingContinuationLines() {
+        let stitcher = TimelineStitcher()
+        let pastedTranscript = """
+        转发刚才一段记录：
+        [微信聊天 · 内部讨论 · 2 条]
+        文件地址: @~/RawContext/WeChat/chats/demo.md
+        --- 2026-12-20 15:22 ---
+        我：这是引用里的第一句
+        对方: 这是引用里的第二句
+        …（此处省略部分消息）…
+        普通换行说明保持原样
+        """
+        _ = stitcher.ingestFrame(title: "当前微信会话", isGroup: false, bubbles: [
+            CapturedBubble(side: .peer, text: pastedTranscript, timeLabel: "2026-12-21 10:00"),
+            CapturedBubble(side: .selfUser, text: "收到，结构很清楚", isGreen: true),
+        ])
+
+        let draft = stitcher.buildDraft(source: .ambientOCR, fallbackTitle: "当前微信会话")
+        XCTAssertEqual(draft.title, "当前微信会话")
+        XCTAssertEqual(draft.messages.count, 2)
+        XCTAssertEqual(draft.messages[0].sender, "对方")
+        XCTAssertEqual(draft.messages[1].sender, "我")
+
+        let (bundle, _) = CodexDeliveryHelper.formatClipboardBundle(
+            title: draft.title,
+            messages: draft.messages
+        )
+        XCTAssertTrue(bundle.hasPrefix("[微信聊天 · 当前微信会话 · 2 条]\n"))
+        XCTAssertFalse(bundle.contains("当前微信会话:"))
+        XCTAssertTrue(bundle.contains("\n--- 2026-12-21 10:00 ---\n"))
+        XCTAssertTrue(bundle.contains("\n对方: 转发刚才一段记录：\n"))
+        XCTAssertTrue(bundle.contains("\n  [微信聊天 · 内部讨论 · 2 条]\n"))
+        XCTAssertTrue(bundle.contains("\n  文件地址: @~/RawContext/WeChat/chats/demo.md\n"))
+        XCTAssertTrue(bundle.contains("\n  --- 2026-12-20 15:22 ---\n"))
+        XCTAssertTrue(bundle.contains("\n  我：这是引用里的第一句\n"))
+        XCTAssertTrue(bundle.contains("\n  对方: 这是引用里的第二句\n"))
+        XCTAssertTrue(bundle.contains("\n  …（此处省略部分消息）…\n"))
+        XCTAssertTrue(bundle.contains("\n普通换行说明保持原样\n"))
+        XCTAssertTrue(bundle.contains("\n我: 收到，结构很清楚"))
+
+        // Direct CodexDeliveryHelper call with raw fallback sender names also normalizes to "对方"
+        let directMessages = [
+            ChatMessage(sender: "当前微信会话", side: .peer, text: "第一句\n--- 2026-12-20 15:22 ---\n我: 引用内容"),
+            ChatMessage(sender: "微信会话", side: .peer, text: "第二句"),
+        ]
+        let (directBundle, _) = CodexDeliveryHelper.formatClipboardBundle(
+            title: "当前微信会话",
+            messages: directMessages
+        )
+        XCTAssertFalse(directBundle.contains("当前微信会话:"))
+        XCTAssertFalse(directBundle.contains("微信会话:"))
+        XCTAssertTrue(directBundle.contains("\n对方: 第一句\n  --- 2026-12-20 15:22 ---\n  我: 引用内容\n"))
+        XCTAssertTrue(directBundle.contains("\n对方: 第二句"))
+    }
+
+    func testShortReplyDoesNotFalseAnchorClippedBoundaryTrimOrRelaxedImageOverlap() {
+        // 1) Upward 2-bubble frame with 1-char "好" + bottom-clipped image must NOT trim/anchor via k == 1
+        let upStitcher = TimelineStitcher()
+        let upImgPath = "/tmp/img_unrelated_up_6666.png"
+        _ = upStitcher.ingestFrame(title: "短回复防误锚", isGroup: false, bubbles: [
+            CapturedBubble(side: .selfUser, text: "好", isGreen: true),
+            CapturedBubble(side: .peer, text: "下午三点讨论发布计划的完整说明"),
+        ], preferredGapDirection: .down)
+        let rUp = upStitcher.ingestFrame(title: "短回复防误锚", isGroup: false, bubbles: [
+            CapturedBubble(side: .selfUser, text: "好", isGreen: true),
+            CapturedBubble(
+                side: .peer,
+                text: "[图片] @~/RawContext/WeChat/attachments/img_unrelated_up_6666.png",
+                isTopClipped: false,
+                isBottomClipped: true,
+                kind: .image,
+                mediaPath: upImgPath,
+                mediaHash: 0x1357_2468_ACE0_BDF1,
+                isOriginalMedia: false
+            ),
+        ], preferredGapDirection: .up)
+        XCTAssertEqual(rUp.direction, .gapUp)
+        XCTAssertEqual(rUp.gapCount, 1)
+        XCTAssertTrue(rUp.discardedMediaPaths.isEmpty)
+        XCTAssertEqual(upStitcher.buildDraft(source: .ambientOCR).nonGapMessageCount, 4)
+
+        // 2) Downward 2-bubble frame with short "收到" + top-clipped image must NOT trim/anchor via k == 1
+        let downStitcher = TimelineStitcher()
+        let downImgPath = "/tmp/img_unrelated_down_7777.png"
+        _ = downStitcher.ingestFrame(title: "短回复下滚防误锚", isGroup: false, bubbles: [
+            CapturedBubble(side: .peer, text: "上午先对齐接口字段细节"),
+            CapturedBubble(side: .selfUser, text: "收到", isGreen: true),
+        ], preferredGapDirection: .down)
+        let rDown = downStitcher.ingestFrame(title: "短回复下滚防误锚", isGroup: false, bubbles: [
+            CapturedBubble(
+                side: .peer,
+                text: "[图片] @~/RawContext/WeChat/attachments/img_unrelated_down_7777.png",
+                isTopClipped: true,
+                isBottomClipped: false,
+                kind: .image,
+                mediaPath: downImgPath,
+                mediaHash: 0x2468_1357_BDF1_ACE0,
+                isOriginalMedia: false
+            ),
+            CapturedBubble(side: .selfUser, text: "收到", isGreen: true),
+        ], preferredGapDirection: .down)
+        XCTAssertEqual(rDown.direction, .gapDown)
+        XCTAssertEqual(rDown.gapCount, 1)
+        XCTAssertTrue(rDown.discardedMediaPaths.isEmpty)
+        XCTAssertEqual(downStitcher.buildDraft(source: .ambientOCR).nonGapMessageCount, 4)
+
+        // 3) 2-bubble frame with 1-char "好" + distinct clipped image must NOT falsely pair via relaxed image overlap
+        let relaxedStitcher = TimelineStitcher()
+        _ = relaxedStitcher.ingestFrame(title: "短回复图片防误并", isGroup: false, bubbles: [
+            CapturedBubble(side: .selfUser, text: "好", isGreen: true),
+            CapturedBubble(
+                side: .peer,
+                text: "[图片] @~/RawContext/WeChat/attachments/orig_8888.jpg",
+                kind: .image,
+                mediaPath: "/tmp/orig_8888.jpg",
+                mediaHash: 0x1234_5678_9ABC_DEF0,
+                isOriginalMedia: true
+            ),
+        ], preferredGapDirection: .down)
+        let rRelaxed = relaxedStitcher.ingestFrame(title: "短回复图片防误并", isGroup: false, bubbles: [
+            CapturedBubble(side: .selfUser, text: "好", isGreen: true),
+            CapturedBubble(
+                side: .peer,
+                text: "[图片] @~/RawContext/WeChat/attachments/img_other_9999.png",
+                isBottomClipped: true,
+                kind: .image,
+                mediaPath: "/tmp/img_other_9999.png",
+                mediaHash: 0xF0E1_D2C3_B4A5_9687,
+                isOriginalMedia: false
+            ),
+        ], preferredGapDirection: .up)
+        XCTAssertEqual(rRelaxed.direction, .gapUp)
+        XCTAssertEqual(rRelaxed.gapCount, 1)
+    }
+
+    func testClipboardBundleIndentsPeerSpeakerInsideSelfSentQuote() {
+        // Group / multi-message bundle: peer speaker ("Alice") inside a self-sent quote is indented
+        let groupMessages = [
+            ChatMessage(sender: "Alice", side: .peer, text: "先同步一下排期"),
+            ChatMessage(sender: "我", side: .selfUser, text: "刚复制的：\nAlice: 明天开会\nAlice：请准时参加\n普通补充一行"),
+        ]
+        let (groupBundle, _) = CodexDeliveryHelper.formatClipboardBundle(
+            title: "项目群",
+            messages: groupMessages
+        )
+        XCTAssertTrue(groupBundle.contains("\nAlice: 先同步一下排期\n"))
+        XCTAssertTrue(groupBundle.contains("\n我: 刚复制的：\n  Alice: 明天开会\n  Alice：请准时参加\n普通补充一行"))
+
+        // DM bundle with only a self-sent quote: chat title ("Alice") also protects continuation lines
+        let dmMessages = [
+            ChatMessage(sender: "我", side: .selfUser, text: "引用你之前说的：\nAlice: 明天开会"),
+        ]
+        let (dmBundle, _) = CodexDeliveryHelper.formatClipboardBundle(
+            title: "Alice",
+            messages: dmMessages
+        )
+        XCTAssertTrue(dmBundle.contains("\n我: 引用你之前说的：\n  Alice: 明天开会"))
+    }
 }

@@ -2,15 +2,15 @@
 
 > **用微信原生转发或贴窗胶囊，把微信聊天记录一键交给 Codex / Claude Code，之后在 Agent 里毫秒级查询这些记录。** 100% 本地原生 macOS 应用，只读，不破解微信，不联网，**无需依赖 Raw Memory 即可独立使用**。
 
-v0.6.0：贴窗「复制当前会话」全面支持**聊天图片气泡 + 链接卡片真实网址与高清原图**（方案 A + 方案 B 双擎协同）：
-- **方案 A（图片气泡精准裁切 + dHash 跨屏去重）**：显式点击「复制当前会话」时，自动定位聊天区内的纯照片、图表与被过滤的聊天截图气泡，原子裁切为 `0o600` 本地 PNG 存入 `~/RawContext/WeChat/attachments/`，按时间顺序插入 `[图片] @~/RawContext/WeChat/attachments/img_<hash>.png` 供 Codex / Claude Code 多模态直读，并通过 64-bit 感知哈希（dHash）跨屏自动去重、绝不重复保存（被动后台收录仍严格零截图落盘）。
-- **方案 B（双层安全右键提取卡片真实 URL 与原图）**：开启「辅助功能」时，对可见链接卡片与图片气泡自动走「AX 原生菜单 → ScreenCaptureKit + Vision 弹窗文字」双层定位安全点击「复制链接 / 复制」，把隐藏的真实 `https://...` 网址直接补入卡片、把图片气泡无损升级为原图并清理临时裁切；全程采用白名单精确匹配（绝不误点删除/转发）、敏感剪贴板熔断保护（遇到密码管理器/Vault 隐藏标记立即跳过）以及退出无损还原用户原剪贴板。
+v0.6.1：针对微信 4.x 真实会话体验深度打磨（在 v0.6.0 方案 A/B 基础上新增 6 项修复）：
+- **微信 4.x `appmsg` XML / Plist 卡片链接提取 + TIFF 原图兼容**：解析自定义剪贴板 flavor 中的 `<url>` / `<weburl>`（跳过缩略图 CDN），新增 `拷贝链接` / `拷贝图片` / `拷贝` 菜单白名单、`public.tiff` → PNG 无损转码与 500ms 剪贴板等待窗口。
+- **半截裁切图拼接防重复 + 软换行智能合行**：修复上滚边缘半截图触发 `gapUp` 导致的尾行与半截图重复；自动还原被视觉换行截断的 `https://...` 长链接与中文软折行；剔除卡片底部 `小书 小红书` 等图标微字残留；纯 Emoji 联系人优先通过 AX 恢复真实标题，未暴露时以简洁 `对方:` 替代 `当前微信会话:` 并保护多行引用正文边界。
 
 ---
 
 ## 快速安装（30 秒上手 · macOS 14+ Apple Silicon）
 
-1. **下载安装包**：打开 [**Latest Release (v0.6.0)**](https://github.com/BENZEMA216/wechat-for-agent/releases/latest)，下载 `WeChat-for-Agent-v0.6.0.dmg`。
+1. **下载安装包**：打开 [**Latest Release (v0.6.1)**](https://github.com/BENZEMA216/wechat-for-agent/releases/latest)，下载 `WeChat-for-Agent-v0.6.1.dmg`。
 2. **拖入应用程序**：双击 DMG，把 `WeChat for Agent.app` 拖进 `/Applications`（建议只保留这一份，避免系统共享菜单出现重复项）。
 3. **首次打开（开源免费版未购苹果公证证书）**：在终端执行一行解除下载隔离标记，然后双击打开即可：
    ```bash

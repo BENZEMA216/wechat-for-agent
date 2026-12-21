@@ -52,6 +52,17 @@ public final class WeChatFrameRecognizer: Sendable {
         "语音通话", "视频通话", "置顶", "更多", "折叠置顶聊天", "以下为新消息", "查看更多消息", "...", "···",
     ]
     private static let timeDividerPattern = #"^(?:(?:昨天|今天|前天|星期[一二三四五六日天]|周[一二三四五六日天]|\d{4}年\d{1,2}月\d{1,2}日|\d{1,2}月\d{1,2}日)\s*|(?:(?:\d{4}[/-])?\d{1,2}[/-]\d{1,2})\s+)?(?:上午|下午|晚上|凌晨|中午)?\s*\d{1,2}:\d{2}$"#
+    private static let cardFooterPlatformBadges: Set<String> = [
+        "小红书", "微信公众号", "微信公众平台", "哔哩哔哩", "知乎", "抖音", "微博", "小程序",
+    ]
+    private static let urlDelimiterSuffixes: Set<Character> = ["-", "/", "_", "=", "?", "&", ".", "%"]
+    private static let urlPathQuerySeparators: Set<Character> = ["/", "?", "&", "=", "#", "_", "%"]
+    private static let cjkNoJoinTrailing: Set<Character> = [
+        "。", "！", "？", "!", "?", "：", ":", "；", ";", "）", ")",
+    ]
+    private static let cjkJoinLeadingPunctuation: Set<Character> = [
+        "，", "。", "、", "？", "！", "）", "」", "”",
+    ]
 
     public enum SurfaceKind: Equatable, Sendable {
         case greenBubble
@@ -1478,6 +1489,47 @@ public final class WeChatFrameRecognizer: Sendable {
                 if greenCount * 100 >= totalSamples * 85 && lumaSpread < 20 { continue }
                 guard overlapsDroppedScreenshot || maxChroma >= 12 || lumaSpread >= 24 else { continue }
 
+                // Skip clipped monochrome peer text-bubble slivers whose half-sliced glyphs were dropped
+                // or unreadable by Vision, while still cropping colorful photos/charts and filtered screenshots.
+                if !overlapsDroppedScreenshot && maxChroma < 16 && (isTopClipped || isBotClipped) {
+                    let pInsetX = min(Int((3.0 * scale).rounded()), max(1, (boxR - boxL) / 12))
+                    let pInsetY = min(Int((3.0 * scale).rounded()), max(1, (boxB - boxT) / 12))
+                    let pL = min(boxR, boxL + pInsetX)
+                    let pR = max(pL, boxR - pInsetX)
+                    let pT = min(boxB, boxT + pInsetY)
+                    let pB = max(pT, boxB - pInsetY)
+
+                    @inline(__always)
+                    func isPeerPerim(_ px: Int, _ py: Int) -> Bool {
+                        let idx = (py * width + px) * 4
+                        let r = Int(bytes[idx]), g = Int(bytes[idx + 1]), b = Int(bytes[idx + 2])
+                        let luma = (r + g + b) / 3
+                        let chroma = max(r, max(g, b)) - min(r, min(g, b))
+                        return isPeerBubbleLuma(luma, chroma: chroma)
+                    }
+
+                    var perimPeerHits = 0
+                    var perimTotal = 0
+                    for k in 1...7 {
+                        let xk = pL + ((pR - pL) * k) / 8
+                        let yk = pT + ((pB - pT) * k) / 8
+                        if !isTopClipped {
+                            if isPeerPerim(xk, pT) { perimPeerHits += 1 }
+                            perimTotal += 1
+                        }
+                        if !isBotClipped {
+                            if isPeerPerim(xk, pB) { perimPeerHits += 1 }
+                            perimTotal += 1
+                        }
+                        if isPeerPerim(pL, yk) { perimPeerHits += 1 }
+                        if isPeerPerim(pR, yk) { perimPeerHits += 1 }
+                        perimTotal += 2
+                    }
+                    if perimTotal > 0 && perimPeerHits * 100 >= perimTotal * 75 {
+                        continue
+                    }
+                }
+
                 let dHash = computeDHash(boxL: boxL, boxR: boxR, boxT: boxT, boxB: boxB)
                 let winRect = windowNormalizedRect(boxL: boxL, boxR: boxR, boxT: boxT, boxB: boxB)
                 let visionYTop = Double(area.minY) + (1.0 - Double(boxT) / Double(height)) * Double(area.height)
@@ -2254,6 +2306,306 @@ public final class WeChatFrameRecognizer: Sendable {
         return sawExplicitNonChatTitle ? .rejectedNonChat : .empty
     }
 
+    @inline(__always)
+    private static func isASCIIURLScalar(_ scalar: UnicodeScalar) -> Bool {
+        switch scalar.value {
+        case 0x30...0x39, // 0-9
+             0x41...0x5A, // A-Z
+             0x61...0x7A: // a-z
+            return true
+        case 0x21, // !
+             0x23...0x2B, // # $ % & ' ( ) * +
+             0x2C...0x2F, // , - . /
+             0x3A, 0x3B, 0x3D, 0x3F, 0x40, // : ; = ? @
+             0x5B, 0x5D, 0x5F, 0x7E: // [ ] _ ~
+            return true
+        default:
+            return false
+        }
+    }
+
+    @inline(__always)
+    private static func isCJKScalar(_ scalar: UnicodeScalar) -> Bool {
+        switch scalar.value {
+        case 0x2E80...0x9FFF, 0xF900...0xFAFF, 0xFE30...0xFE4F, 0xFF00...0xFFEF, 0x20000...0x2FA1F:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func startsWithHardStructuredMarker(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return false }
+
+        let prefixes = ["- ", "•", "▪", "▫", "◦", "* ", "---", "───", "===", "[", "［", "补充", ">"]
+        if prefixes.contains(where: { trimmed.hasPrefix($0) }) {
+            return true
+        }
+        // Markdown headings ("# Title", "## Subtitle") require whitespace after `#` so URL `#anchor` is preserved.
+        if trimmed.range(of: #"^#{1,6}\s"#, options: .regularExpression) != nil {
+            return true
+        }
+        // Ordered lists: "1. ", "2.中文", "1、", "1)", "1）", "(1)", "（1）", "一、"
+        if trimmed.range(
+            of: #"^(?:\d{1,3}(?:[、\)）]|\.(?:\s|$|[^\x00-\x7F]))|[（(]\d{1,3}[）)]|[一二三四五六七八九十]{1,3}[、\.])"#,
+            options: .regularExpression
+        ) != nil {
+            return true
+        }
+        // Chinese ordinal section markers: "第一...", "第二...", "第1行...", "第十..."
+        if trimmed.range(
+            of: #"^第[一二三四五六七八九十百千万\d]+"#,
+            options: .regularExpression
+        ) != nil {
+            return true
+        }
+        return false
+    }
+
+    private static func startsWithSpeakerPrefix(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return false }
+        // Transcript speaker or key-value header prefix: "<speaker>:" or "<speaker>："
+        return trimmed.range(
+            of: #"^[^\s#?:：，。？！、；,.?!;/\\\[\]［］()（）][^\s:：，。？！、；,.?!;/\\\[\]［］()（）]{0,11}(?:\s[^\s:：，。？！、；,.?!;/\\\[\]［］()（）]{1,10})?(?:：|:(?:\s|$|[^\x00-\x7F]))"#,
+            options: .regularExpression
+        ) != nil
+    }
+
+    private static func shouldJoinBrokenURL(
+        accumulated: String,
+        prevLine: String,
+        nextLine: String,
+        prevRight: Double,
+        maxLineRight: Double,
+        urlWrapTolNorm: Double,
+        bubbleWidthPt: Double,
+        minWrapWidthPt: Double,
+        requireDelimiterSuffix: Bool
+    ) -> Bool {
+        guard !prevLine.isEmpty, !nextLine.isEmpty else { return false }
+
+        // Check the last whitespace-delimited token of the accumulated string so both 2-line URLs
+        // and 3+ line URLs continuing an earlier line are handled seamlessly.
+        guard let lastTokenSub = accumulated.split(whereSeparator: \.isWhitespace).last else { return false }
+        let lastToken = String(lastTokenSub)
+        guard let urlRange = lastToken.range(
+            of: #"(?i)https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*$"#,
+            options: .regularExpression
+        ) else {
+            return false
+        }
+        let activeURL = String(lastToken[urlRange])
+        guard let schemeSep = activeURL.range(of: "://") else { return false }
+        let afterScheme = activeURL[schemeSep.upperBound...]
+
+        // Do not glue a separate new http(s):// URL on the next line unless prevLine ended with `=`.
+        let nextLower = nextLine.lowercased()
+        if (nextLower.hasPrefix("http://") || nextLower.hasPrefix("https://")) && prevLine.last != "=" {
+            return false
+        }
+
+        var leadingEnd = nextLine.unicodeScalars.startIndex
+        while leadingEnd < nextLine.unicodeScalars.endIndex,
+              isASCIIURLScalar(nextLine.unicodeScalars[leadingEnd]) {
+            leadingEnd = nextLine.unicodeScalars.index(after: leadingEnd)
+        }
+        guard leadingEnd > nextLine.unicodeScalars.startIndex else { return false }
+        let leadingURLSegment = String(nextLine.unicodeScalars[..<leadingEnd])
+
+        let endsWithDelimiter = prevLine.last.map { urlDelimiterSuffixes.contains($0) } ?? false
+        if requireDelimiterSuffix {
+            guard endsWithDelimiter else { return false }
+        } else if endsWithDelimiter {
+            return false
+        }
+
+        // Guard bare-host URLs (no `/`, `?`, `#` after scheme+host, e.g. `https://rawmemory.app`,
+        // `https://example.com`) unless nextLine starts with `/`, `?`, `#`, or `:` (with ASCII URL
+        // content after it) or continues a wrapped subdomain (`https://docs.` + `github.com/en`).
+        let isBareHostURL = !afterScheme.contains("/") && !afterScheme.contains("?") && !afterScheme.contains("#")
+        if isBareHostURL {
+            let firstNext = nextLine.first
+            let startsWithHostContinuation = (firstNext == "/" || firstNext == "?" || firstNext == "#" || firstNext == ":")
+                && leadingURLSegment.count >= 2
+            let isSubdomainWrap = (prevLine.last == "." || prevLine.last == "-")
+                && !afterScheme.dropLast().contains(".")
+                && leadingURLSegment.range(of: #"^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/.*)?$"#, options: .regularExpression) != nil
+            guard startsWithHostContinuation || isSubdomainWrap else { return false }
+        }
+
+        let remainder = String(nextLine.unicodeScalars[leadingEnd...])
+
+        if endsWithDelimiter {
+            // Never swallow a genuine single-word speaker line like `"Alice: 明天开会"`.
+            if leadingURLSegment.hasSuffix(":"),
+               remainder.isEmpty || remainder.hasPrefix(" "),
+               !leadingURLSegment.dropLast().contains(where: { urlPathQuerySeparators.contains($0) || $0 == "-" || $0 == "." })
+            {
+                return false
+            }
+            // Avoid gluing a new capitalized English prose sentence after a sentence-final "." on a short line.
+            let followedByEnglishProse = remainder.hasPrefix(" ")
+                && remainder.dropFirst().unicodeScalars.first.map { CharacterSet.letters.contains($0) && $0.isASCII } == true
+            let isPlainCapitalizedWord = leadingURLSegment.range(of: #"^[A-Z][a-z]+$"#, options: .regularExpression) != nil
+            if isPlainCapitalizedWord && followedByEnglishProse && prevLine.last == "." && prevRight < (maxLineRight - urlWrapTolNorm) {
+                return false
+            }
+            return true
+        }
+
+        // Non-delimiter join requires the previous line to reach near the right wrap edge.
+        let reachedRightEdge = prevRight >= (maxLineRight - urlWrapTolNorm)
+        guard reachedRightEdge else { return false }
+
+        // Reject lone structural prefixes (e.g. `#` before CJK `#话题`).
+        if leadingURLSegment == "#" || leadingURLSegment == "?" || leadingURLSegment == "/" {
+            return false
+        }
+
+        // Require a real wrap width unless nextLine explicitly starts a URL fragment or query (`#anchor` / `?query`).
+        let startsWithExplicitAnchorOrQuery = (nextLine.first == "#" || nextLine.first == "?") && leadingURLSegment.count >= 2
+        if !startsWithExplicitAnchorOrQuery {
+            guard bubbleWidthPt >= minWrapWidthPt else { return false }
+        }
+
+        // Only join non-delimiter continuations if the leading URL token carries a path/query separator
+        // (`/`, `?`, `&`, `=`, `#`, `_`, `%`) or continues a path segment after an existing `/` with no
+        // whitespace/prose following it (preventing joins onto `macOS 客户端`, `v0.6.1 已发布`, `API 价格`).
+        let hasURLSeparator = leadingURLSegment.contains(where: { urlPathQuerySeparators.contains($0) })
+        let isPurePathContinuation = !isBareHostURL && leadingEnd == nextLine.unicodeScalars.endIndex
+        return hasURLSeparator || isPurePathContinuation
+    }
+
+    private static func shouldJoinSoftWrappedCJK(
+        prevLine: String,
+        nextLine: String,
+        prevRight: Double,
+        maxLineRight: Double,
+        cjkWrapTolNorm: Double,
+        bubbleWidthPt: Double
+    ) -> Bool {
+        guard bubbleWidthPt >= 180.0 else { return false }
+        guard prevRight >= (maxLineRight - cjkWrapTolNorm) else { return false }
+        guard let prevLastChar = prevLine.last,
+              let prevLastScalar = prevLine.unicodeScalars.last,
+              let nextFirstChar = nextLine.first,
+              let nextFirstScalar = nextLine.unicodeScalars.first else {
+            return false
+        }
+        guard !cjkNoJoinTrailing.contains(prevLastChar) else { return false }
+        guard isCJKScalar(prevLastScalar) else { return false }
+        guard isCJKScalar(nextFirstScalar) || cjkJoinLeadingPunctuation.contains(nextFirstChar) else {
+            return false
+        }
+        return true
+    }
+
+    /// Assembles multi-line bubble text while unwrapping soft-wrapped broken URLs and CJK prose lines,
+    /// preserving explicit paragraph breaks, structured list/header/speaker markers, and compact cards.
+    public static func joinBubbleLines(
+        lines: [String],
+        lineBoxes: [CGRect],
+        paneWidth: Double,
+        logicalWindowWidthPt: Double,
+        containerWidthPt: Double? = nil,
+        preserveLineBreaks: Bool = false
+    ) -> String {
+        guard lines.count >= 2 else {
+            return lines.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        }
+        if preserveLineBreaks || lineBoxes.count != lines.count {
+            return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let safeWindowW = max(320.0, logicalWindowWidthPt)
+        let safePaneW = max(0.15, min(1.0, paneWidth))
+        let avgLineH = lineBoxes.reduce(0.0) { $0 + Double($1.height) } / Double(lineBoxes.count)
+        let minLineLeft = lineBoxes.map { Double($0.minX) }.min() ?? 0.0
+        let maxLineRight = lineBoxes.map { Double($0.maxX) }.max() ?? 0.0
+        let textSpanPt = (maxLineRight - minLineLeft) * safeWindowW
+        let bubbleWidthPt = containerWidthPt ?? textSpanPt
+
+        let urlWrapTolNorm = 40.0 / safeWindowW
+        let urlMinWrapWidthPt = max(240.0, min(320.0, safePaneW * safeWindowW * 0.45))
+        let cjkWrapTolNorm = max(26.0 / safeWindowW, min(32.0 / safeWindowW, 0.032 * safePaneW))
+
+        var result = lines[0].trimmingCharacters(in: .whitespacesAndNewlines)
+        for i in 1..<lines.count {
+            let prevRaw = lines[i - 1].trimmingCharacters(in: .whitespacesAndNewlines)
+            let nextRaw = lines[i].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !nextRaw.isEmpty else { continue }
+            if result.isEmpty {
+                result = nextRaw
+                continue
+            }
+
+            let prevBox = lineBoxes[i - 1]
+            let nextBox = lineBoxes[i]
+            let gapNorm = Double(prevBox.minY - nextBox.maxY)
+
+            if (avgLineH > 0 && gapNorm > avgLineH * 1.15) || startsWithHardStructuredMarker(nextRaw) {
+                result += "\n" + nextRaw
+                continue
+            }
+
+            let prevRight = Double(prevBox.maxX)
+
+            // Evaluate explicit delimiter-ended broken URLs before generic `<word>:` speaker checks
+            // so e.g. `"https://github.com/org/wechat-\nfor-agent 说明：详情"` unwraps cleanly.
+            if shouldJoinBrokenURL(
+                accumulated: result,
+                prevLine: prevRaw,
+                nextLine: nextRaw,
+                prevRight: prevRight,
+                maxLineRight: maxLineRight,
+                urlWrapTolNorm: urlWrapTolNorm,
+                bubbleWidthPt: bubbleWidthPt,
+                minWrapWidthPt: urlMinWrapWidthPt,
+                requireDelimiterSuffix: true
+            ) {
+                result += nextRaw
+                continue
+            }
+
+            if startsWithSpeakerPrefix(nextRaw) {
+                result += "\n" + nextRaw
+                continue
+            }
+
+            if shouldJoinBrokenURL(
+                accumulated: result,
+                prevLine: prevRaw,
+                nextLine: nextRaw,
+                prevRight: prevRight,
+                maxLineRight: maxLineRight,
+                urlWrapTolNorm: urlWrapTolNorm,
+                bubbleWidthPt: bubbleWidthPt,
+                minWrapWidthPt: urlMinWrapWidthPt,
+                requireDelimiterSuffix: false
+            ) {
+                result += nextRaw
+                continue
+            }
+
+            if shouldJoinSoftWrappedCJK(
+                prevLine: prevRaw,
+                nextLine: nextRaw,
+                prevRight: prevRight,
+                maxLineRight: maxLineRight,
+                cjkWrapTolNorm: cjkWrapTolNorm,
+                bubbleWidthPt: bubbleWidthPt
+            ) {
+                result += nextRaw
+                continue
+            }
+
+            result += "\n" + nextRaw
+        }
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     public func buildBubbles(
         observations: [ObsItem],
         paneLeft: Double,
@@ -2310,6 +2662,7 @@ public final class WeChatFrameRecognizer: Sendable {
         let minNormalizedHeight: Double
         let avatarGutterRatio: Double
         let logicalHeightPt: Double
+        let logicalWidthPt: Double
         if let rgba, rgba.area.height > 0.05, rgba.area.width > 0.05 {
             let fullPixelH = Double(rgba.height) / Double(rgba.area.height)
             let fullPixelW = Double(rgba.width) / Double(rgba.area.width)
@@ -2320,6 +2673,7 @@ public final class WeChatFrameRecognizer: Sendable {
                 scale = (fullPixelW >= 1500 || fullPixelH >= 1200) ? 2.0 : 1.0
             }
             logicalHeightPt = fullPixelH / scale
+            logicalWidthPt = fullPixelW / scale
             // Reject only ultra-tiny sub-6.5pt text inside thumbnails at pre-filter; message bubbles further enforce
             // >= 9.5pt below to drop shrunk same-theme WeChat-in-WeChat screenshot mini-bubbles (~7pt).
             minNormalizedHeight = (6.5 * scale) / max(1.0, fullPixelH)
@@ -2328,7 +2682,8 @@ public final class WeChatFrameRecognizer: Sendable {
         } else {
             minNormalizedHeight = 0.0
             avatarGutterRatio = 0.062
-            logicalHeightPt = 800.0
+            logicalHeightPt = logicalWindowSize.map { Double($0.height) } ?? 800.0
+            logicalWidthPt = logicalWindowSize.map { Double($0.width) } ?? 1200.0
         }
 
         // Estimate the chat's actual body text line height (`refBodyLinePt`) using the MEDIAN of crisp,
@@ -2449,17 +2804,36 @@ public final class WeChatFrameRecognizer: Sendable {
                    prev.isGreen == ob.isGreen,
                    prev.surface == ob.surface
                 {
-                    // Drop tiny low-confidence app-icon micro-text strictly inside compact non-green cards
-                    // directly left of a full-size footer label (e.g. 10pt logo "小红书" beside 23pt "小红书"),
-                    // never touching green bubbles or normal prose prefixes like "no 我不同意".
+                    // Drop tiny app-icon micro-text strictly inside compact non-green cards directly left of
+                    // a full-size footer label (e.g. 10pt logo "小红书" or high-conf icon OCR "小书" beside
+                    // "小红书"), never touching green bubbles or normal prose prefixes like "no 我不同意".
                     let gapX = ob.x - (prev.x + prev.w)
                     let prevPt = prev.h * logicalHeightPt
-                    if !prev.isGreen && (prev.container?.isCardSized ?? false)
+                    let isCardSized = (prev.container?.isCardSized ?? ob.container?.isCardSized ?? false)
+                    let isGenericMicroIcon = !prev.isGreen && isCardSized
                         && gapX <= 0.025
                         && ob.confidence >= 0.70
                         && prev.h < ob.h * 0.62 && prev.w <= ob.w * 0.70 && prev.confidence <= 0.50
                         && (prev.text == ob.text || (prevPt <= 12.0 && prev.text.count <= 3))
-                    {
+                    let prevTrim = prev.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let obTrim = ob.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let isCompactPlatformBadge: Bool = {
+                        guard !prev.isGreen && isCardSized
+                            && gapX <= 0.035
+                            && ob.confidence >= 0.65
+                            && !prevTrim.isEmpty && prevTrim.count <= 3
+                            && Self.cardFooterPlatformBadges.contains(obTrim) else {
+                            return false
+                        }
+                        if prevTrim == obTrim { return true }
+                        let obScalars = Set(obTrim.unicodeScalars.filter { !$0.properties.isWhitespace })
+                        let prevNonWS = prevTrim.unicodeScalars.filter { !$0.properties.isWhitespace }
+                        if !prevNonWS.isEmpty && prevNonWS.allSatisfy({ obScalars.contains($0) }) {
+                            return true
+                        }
+                        return prev.h <= ob.h * 0.85 && prev.w <= ob.w * 0.85 && prevPt <= 15.0
+                    }()
+                    if isGenericMicroIcon || isCompactPlatformBadge {
                         var replacement = ob
                         if replacement.container == nil { replacement.container = prev.container }
                         rowLines[rowLines.count - 1] = replacement
@@ -2487,6 +2861,7 @@ public final class WeChatFrameRecognizer: Sendable {
             var side: BubbleSide
             var senderLabel: String?
             var lines: [String]
+            var lineBoxes: [CGRect]
             var lineHeightsPt: [Double]
             var confidences: [Float]
             var yTop: Double
@@ -2689,6 +3064,7 @@ public final class WeChatFrameRecognizer: Sendable {
                !(rgba?.hasBubbleGap(prevBox: prev.lastBox, nextBox: lineBox, isGreen: ln.isGreen) ?? false)
             {
                 prev.lines.append(txt)
+                prev.lineBoxes.append(lineBox)
                 prev.lineHeightsPt.append(linePt)
                 prev.confidences.append(ln.confidence)
                 prev.yBottom = min(prev.yBottom, ln.y)
@@ -2712,7 +3088,7 @@ public final class WeChatFrameRecognizer: Sendable {
                         let pBox = CGRect(x: paneLeft, y: p.y, width: paneWidth * 0.25, height: 0.02)
                         working.append(WorkingBubble(
                             side: .peer, senderLabel: nil, lines: [p.text],
-                            lineHeightsPt: [14.0], confidences: [1.0],
+                            lineBoxes: [pBox], lineHeightsPt: [14.0], confidences: [1.0],
                             yTop: p.y + 0.02, yBottom: p.y, lastBox: pBox,
                             isGreen: false, isQuoteChip: false, maxRelWidth: 0.25, maxLinePt: 14.0,
                             minRelLeft: 0.0, maxRelRight: 0.25, container: nil,
@@ -2723,7 +3099,7 @@ public final class WeChatFrameRecognizer: Sendable {
                 }
                 working.append(WorkingBubble(
                     side: side, senderLabel: senderLbl, lines: [txt],
-                    lineHeightsPt: [linePt], confidences: [ln.confidence],
+                    lineBoxes: [lineBox], lineHeightsPt: [linePt], confidences: [ln.confidence],
                     yTop: yTop, yBottom: ln.y, lastBox: lineBox,
                     isGreen: ln.isGreen, isQuoteChip: isQuoteChip, maxRelWidth: relWidth, maxLinePt: linePt,
                     minRelLeft: relLeft, maxRelRight: relRight, container: ln.container,
@@ -2738,7 +3114,7 @@ public final class WeChatFrameRecognizer: Sendable {
             let pBox = CGRect(x: paneLeft, y: p.y, width: paneWidth * 0.25, height: 0.02)
             working.append(WorkingBubble(
                 side: .peer, senderLabel: nil, lines: [p.text],
-                lineHeightsPt: [14.0], confidences: [1.0],
+                lineBoxes: [pBox], lineHeightsPt: [14.0], confidences: [1.0],
                 yTop: p.y + 0.02, yBottom: p.y, lastBox: pBox,
                 isGreen: false, isQuoteChip: false, maxRelWidth: 0.25, maxLinePt: 14.0,
                 minRelLeft: 0.0, maxRelRight: 0.25, container: nil,
@@ -2807,7 +3183,20 @@ public final class WeChatFrameRecognizer: Sendable {
         var droppedMediaBoxes: [(boxL: Int, boxR: Int, boxT: Int, boxB: Int)] = []
         surviving.reserveCapacity(working.count)
         for b in working {
-            let body = b.lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            let isCompactCard = !b.isGreen && (
+                looksLikeForwardCard(b.lines)
+                || looksLikeFileAttachmentCard(b.lines)
+                || ((b.container?.isCardSized ?? false)
+                    && (b.container?.hasRightAccent == true || looksLikeLinkCardFooter(b.lines)))
+            )
+            let body = Self.joinBubbleLines(
+                lines: b.lines,
+                lineBoxes: b.lineBoxes,
+                paneWidth: paneWidth,
+                logicalWindowWidthPt: logicalWidthPt,
+                containerWidthPt: b.container?.widthPt,
+                preserveLineBreaks: isCompactCard
+            )
             guard !body.isEmpty,
                   !TextSanitizer.isSystemOrStickerNoise(body),
                   !(body.contains("撤回了一条消息") && body.hasSuffix("重新编辑")),

@@ -2109,4 +2109,400 @@ final class OCRQARegressionTests: XCTestCase {
             }
         }
     }
+
+    func testCompactCardPlatformBadgeDedupStripsMicroIconTextAndPreservesProse() {
+        let rec = WeChatFrameRecognizer()
+        let paneLeft = 0.25
+        let paneW = 0.75
+        let inputFloor = 0.20
+        let chatTopY = 0.925
+
+        let compactCard = WeChatFrameRecognizer.ContainerMetrics(
+            boxL: 140, boxR: 680, boxT: 120, boxB: 360,
+            isTopClipped: false, isBotClipped: false,
+            hasRightAccent: true, hasInteriorVLine: false,
+            targetLuma: 47, displayScale: 2.0
+        )
+        let wideProseBubble = WeChatFrameRecognizer.ContainerMetrics(
+            boxL: 140, boxR: 980, boxT: 420, boxB: 520,
+            isTopClipped: false, isBotClipped: false,
+            hasRightAccent: false, hasInteriorVLine: false,
+            targetLuma: 47, displayScale: 2.0
+        )
+
+        let obs: [WeChatFrameRecognizer.ObsItem] = [
+            // Card 1: Xiaohongshu card with high-confidence icon OCR "小书" (~0.72x height) beside "小红书"
+            .init(
+                text: "本地优先记忆引擎架构拆解",
+                x: paneLeft + paneW * 0.08, y: 0.76, w: paneW * 0.26, h: 0.026,
+                confidence: 0.95, isGreen: false, surface: .peerBubble, container: compactCard
+            ),
+            .init(
+                text: "小书",
+                x: paneLeft + paneW * 0.08, y: 0.722, w: paneW * 0.032, h: 0.018,
+                confidence: 0.80, isGreen: false, surface: .peerBubble, container: compactCard
+            ),
+            .init(
+                text: "小红书",
+                x: paneLeft + paneW * 0.128, y: 0.718, w: paneW * 0.062, h: 0.025,
+                confidence: 0.92, isGreen: false, surface: .peerBubble, container: compactCard
+            ),
+            // Prose bubble (non-card wide bubble): "去 小红书" at matching line height MUST stay intact
+            .init(
+                text: "去",
+                x: paneLeft + paneW * 0.08, y: 0.48, w: paneW * 0.022, h: 0.025,
+                confidence: 0.90, isGreen: false, surface: .peerBubble, container: wideProseBubble
+            ),
+            .init(
+                text: "小红书",
+                x: paneLeft + paneW * 0.112, y: 0.48, w: paneW * 0.062, h: 0.025,
+                confidence: 0.95, isGreen: false, surface: .peerBubble, container: wideProseBubble
+            ),
+        ]
+
+        let bubbles = rec.buildBubbles(
+            observations: obs,
+            paneLeft: paneLeft,
+            paneRight: 1.0,
+            inputFloor: inputFloor,
+            chatTopY: chatTopY,
+            isGroup: false,
+            rgba: nil,
+            logicalWindowSize: CGSize(width: 1200, height: 800)
+        )
+        XCTAssertEqual(bubbles.count, 2, "Expected 1 link card + 1 prose bubble, got: \(bubbles)")
+        if bubbles.count == 2 {
+            XCTAssertFalse(bubbles[0].text.contains("小书"), "Compact card icon micro-text '小书' must be stripped: \(bubbles[0].text)")
+            XCTAssertEqual(bubbles[0].text, "本地优先记忆引擎架构拆解\n小红书")
+            XCTAssertEqual(bubbles[1].text, "去 小红书")
+        }
+    }
+
+    func testSoftWrapUnwrapsBrokenURLsAndCJKSentencesWhilePreservingParagraphsAndCards() {
+        let rec = WeChatFrameRecognizer()
+        let paneLeft = 0.25
+        let paneW = 0.75
+        let windowSize = CGSize(width: 1200, height: 800)
+
+        // 1) Broken URL wrapped at "-" with trailing space + text unwraps into intact URL + sharedURL
+        let urlObs: [WeChatFrameRecognizer.ObsItem] = [
+            .init(
+                text: "Latest Release: https://github.com/example/wechat-",
+                x: 0.30, y: 0.74, w: 0.36, h: 0.022,
+                confidence: 0.95, isGreen: false, surface: .peerBubble
+            ),
+            .init(
+                text: "for-agent/releases/latest 说明",
+                x: 0.30, y: 0.714, w: 0.22, h: 0.022,
+                confidence: 0.95, isGreen: false, surface: .peerBubble
+            ),
+        ]
+        let urlBubbles = rec.buildBubbles(
+            observations: urlObs,
+            paneLeft: paneLeft,
+            paneRight: 1.0,
+            inputFloor: 0.20,
+            chatTopY: 0.925,
+            isGroup: false,
+            rgba: nil,
+            logicalWindowSize: windowSize
+        )
+        XCTAssertEqual(urlBubbles.count, 1)
+        XCTAssertEqual(
+            urlBubbles.first?.text,
+            "Latest Release: https://github.com/example/wechat-for-agent/releases/latest 说明"
+        )
+        XCTAssertEqual(
+            urlBubbles.first?.sharedURL,
+            "https://github.com/example/wechat-for-agent/releases/latest"
+        )
+
+        // 2) 3-line URL continuation + two distinct URLs on consecutive lines
+        let threeLineURL = WeChatFrameRecognizer.joinBubbleLines(
+            lines: [
+                "https://github.com/example/wechat-",
+                "for-agent/releases/download/v0.6.0/",
+                "bundle.dmg v0.6",
+            ],
+            lineBoxes: [
+                CGRect(x: 0.30, y: 0.74, width: 0.34, height: 0.022),
+                CGRect(x: 0.30, y: 0.714, width: 0.34, height: 0.022),
+                CGRect(x: 0.30, y: 0.688, width: 0.16, height: 0.022),
+            ],
+            paneWidth: paneW,
+            logicalWindowWidthPt: 1200
+        )
+        XCTAssertEqual(threeLineURL, "https://github.com/example/wechat-for-agent/releases/download/v0.6.0/bundle.dmg v0.6")
+
+        let twoSeparateURLs = WeChatFrameRecognizer.joinBubbleLines(
+            lines: [
+                "https://github.com/example/repo-one",
+                "https://github.com/example/repo-two",
+            ],
+            lineBoxes: [
+                CGRect(x: 0.30, y: 0.74, width: 0.34, height: 0.022),
+                CGRect(x: 0.30, y: 0.714, width: 0.34, height: 0.022),
+            ],
+            paneWidth: paneW,
+            logicalWindowWidthPt: 1200
+        )
+        XCTAssertEqual(twoSeparateURLs, "https://github.com/example/repo-one\nhttps://github.com/example/repo-two")
+
+        // 2b) Short unwrapped URLs followed by ASCII/mixed-case/version prose MUST stay split with "\n"
+        //     (in both narrow bubbles AND wide bubbles)
+        let unwrappedURLProseCases: [(String, String, CGFloat)] = [
+            ("https://rawmemory.app", "macOS 客户端官网", 0.16),
+            ("https://rawmemory.app", "macOS 客户端官网", 0.34),
+            ("https://github.com/org/repo", "v0.6.1 已发布", 0.20),
+            ("https://github.com/org/repo", "v0.6.1 已发布", 0.34),
+            ("https://example.com", "API 价格降了", 0.16),
+            ("https://example.com", "API 价格降了", 0.34),
+        ]
+        for (urlLine, proseLine, lineW) in unwrappedURLProseCases {
+            let joined = WeChatFrameRecognizer.joinBubbleLines(
+                lines: [urlLine, proseLine],
+                lineBoxes: [
+                    CGRect(x: 0.30, y: 0.74, width: lineW, height: 0.022),
+                    CGRect(x: 0.30, y: 0.714, width: 0.14, height: 0.022),
+                ],
+                paneWidth: paneW,
+                logicalWindowWidthPt: 1200
+            )
+            XCTAssertEqual(joined, "\(urlLine)\n\(proseLine)", "Unwrapped URL must not glue onto prose '\(proseLine)'")
+        }
+
+        // 2c) URL `#anchor` continuation and delimiter-ended URL before `<word>：` unwrap cleanly,
+        //     while markdown heading `# 标题` and genuine single-word speaker `Alice: ...` keep "\n"
+        let anchorJoined = WeChatFrameRecognizer.joinBubbleLines(
+            lines: ["https://example.com/doc", "#install"],
+            lineBoxes: [
+                CGRect(x: 0.30, y: 0.74, width: 0.22, height: 0.022),
+                CGRect(x: 0.30, y: 0.714, width: 0.08, height: 0.022),
+            ],
+            paneWidth: paneW,
+            logicalWindowWidthPt: 1200
+        )
+        XCTAssertEqual(anchorJoined, "https://example.com/doc#install")
+
+        let headingAfterURL = WeChatFrameRecognizer.joinBubbleLines(
+            lines: ["https://example.com/doc", "# 安装说明"],
+            lineBoxes: [
+                CGRect(x: 0.30, y: 0.74, width: 0.34, height: 0.022),
+                CGRect(x: 0.30, y: 0.714, width: 0.12, height: 0.022),
+            ],
+            paneWidth: paneW,
+            logicalWindowWidthPt: 1200
+        )
+        XCTAssertEqual(headingAfterURL, "https://example.com/doc\n# 安装说明")
+
+        let delimURLBeforeColonLabel = WeChatFrameRecognizer.joinBubbleLines(
+            lines: ["https://github.com/org/wechat-", "for-agent 说明：详情"],
+            lineBoxes: [
+                CGRect(x: 0.30, y: 0.74, width: 0.30, height: 0.022),
+                CGRect(x: 0.30, y: 0.714, width: 0.18, height: 0.022),
+            ],
+            paneWidth: paneW,
+            logicalWindowWidthPt: 1200
+        )
+        XCTAssertEqual(delimURLBeforeColonLabel, "https://github.com/org/wechat-for-agent 说明：详情")
+
+        let delimURLBeforeSpeaker = WeChatFrameRecognizer.joinBubbleLines(
+            lines: ["https://github.com/org/wechat-", "Alice: 明天开会"],
+            lineBoxes: [
+                CGRect(x: 0.30, y: 0.74, width: 0.30, height: 0.022),
+                CGRect(x: 0.30, y: 0.714, width: 0.14, height: 0.022),
+            ],
+            paneWidth: paneW,
+            logicalWindowWidthPt: 1200
+        )
+        XCTAssertEqual(delimURLBeforeSpeaker, "https://github.com/org/wechat-\nAlice: 明天开会")
+
+        // 3) Soft-wrapped CJK sentence unwraps cleanly with zero inserted space or newline
+        let cjkObs: [WeChatFrameRecognizer.ObsItem] = [
+            .init(
+                text: "然后我在弄个自动化获取链接的功能 这样一来 就能复制全部内容",
+                x: 0.30, y: 0.62, w: 0.36, h: 0.022,
+                confidence: 0.95, isGreen: false, surface: .peerBubble
+            ),
+            .init(
+                text: "了除了视频号",
+                x: 0.30, y: 0.594, w: 0.10, h: 0.022,
+                confidence: 0.95, isGreen: false, surface: .peerBubble
+            ),
+        ]
+        let cjkBubbles = rec.buildBubbles(
+            observations: cjkObs,
+            paneLeft: paneLeft,
+            paneRight: 1.0,
+            inputFloor: 0.20,
+            chatTopY: 0.925,
+            isGroup: false,
+            rgba: nil,
+            logicalWindowSize: windowSize
+        )
+        XCTAssertEqual(cjkBubbles.count, 1)
+        XCTAssertEqual(
+            cjkBubbles.first?.text,
+            "然后我在弄个自动化获取链接的功能 这样一来 就能复制全部内容了除了视频号"
+        )
+
+        // 4) Explicit vertical paragraph break (gapNorm > avgLineH * 1.15) preserves "\n"
+        let paraJoined = WeChatFrameRecognizer.joinBubbleLines(
+            lines: [
+                "第一段内容写到右边边缘没有加标点符号继续往下",
+                "第二段隔了一行空白段距必须保留换行符",
+            ],
+            lineBoxes: [
+                CGRect(x: 0.30, y: 0.62, width: 0.36, height: 0.022),
+                CGRect(x: 0.30, y: 0.562, width: 0.32, height: 0.022), // gap = 0.036 > 0.022 * 1.15
+            ],
+            paneWidth: paneW,
+            logicalWindowWidthPt: 1200
+        )
+        XCTAssertEqual(
+            paraJoined,
+            "第一段内容写到右边边缘没有加标点符号继续往下\n第二段隔了一行空白段距必须保留换行符"
+        )
+
+        // 5) Structured markers & sentence-final punctuation preserve "\n"
+        let structuredJoined = WeChatFrameRecognizer.joinBubbleLines(
+            lines: [
+                "这次版本整理涵盖以下模块说明。",
+                "接下来同步详细排期安排",
+                "- 第一项完成底层索引优化",
+                "2. 补齐全部回归测试用例",
+                "补充：明早九点前提交验证结果",
+                "Alice: 收到我会按时跟进",
+            ],
+            lineBoxes: [
+                CGRect(x: 0.30, y: 0.70, width: 0.36, height: 0.022),
+                CGRect(x: 0.30, y: 0.674, width: 0.36, height: 0.022),
+                CGRect(x: 0.30, y: 0.648, width: 0.30, height: 0.022),
+                CGRect(x: 0.30, y: 0.622, width: 0.30, height: 0.022),
+                CGRect(x: 0.30, y: 0.596, width: 0.32, height: 0.022),
+                CGRect(x: 0.30, y: 0.570, width: 0.28, height: 0.022),
+            ],
+            paneWidth: paneW,
+            logicalWindowWidthPt: 1200
+        )
+        XCTAssertEqual(structuredJoined.split(separator: "\n").count, 6, "Structured lines must preserve newlines: \(structuredJoined)")
+
+        // 6) Compact link card always preserves "\n" even when consecutive CJK lines align at the right edge
+        let compactCard = WeChatFrameRecognizer.ContainerMetrics(
+            boxL: 140, boxR: 680, boxT: 100, boxB: 320,
+            isTopClipped: false, isBotClipped: false,
+            hasRightAccent: true, hasInteriorVLine: false,
+            targetLuma: 47, displayScale: 2.0
+        )
+        let cardObs: [WeChatFrameRecognizer.ObsItem] = [
+            .init(
+                text: "深入拆解多智能体本地记忆引擎设计",
+                x: 0.30, y: 0.74, w: 0.22, h: 0.024,
+                confidence: 0.95, isGreen: false, surface: .peerBubble, container: compactCard
+            ),
+            .init(
+                text: "全面覆盖索引构建与增量更新实践",
+                x: 0.30, y: 0.710, w: 0.22, h: 0.020,
+                confidence: 0.92, isGreen: false, surface: .peerBubble, container: compactCard
+            ),
+            .init(
+                text: "小红书",
+                x: 0.30, y: 0.678, w: 0.06, h: 0.018,
+                confidence: 0.95, isGreen: false, surface: .peerBubble, container: compactCard
+            ),
+        ]
+        let cardBubbles = rec.buildBubbles(
+            observations: cardObs,
+            paneLeft: paneLeft,
+            paneRight: 1.0,
+            inputFloor: 0.20,
+            chatTopY: 0.925,
+            isGroup: false,
+            rgba: nil,
+            logicalWindowSize: windowSize
+        )
+        XCTAssertEqual(cardBubbles.count, 1)
+        XCTAssertEqual(
+            cardBubbles.first?.text,
+            "深入拆解多智能体本地记忆引擎设计\n全面覆盖索引构建与增量更新实践\n小红书"
+        )
+    }
+
+    func testDetectMediaRegionsSkipsClippedMonochromePeerTextSliverWhileKeepingPhotosAndScreenshots() throws {
+        for theme in [QATheme.wechat421Light, QATheme.wechat421Dark] {
+            let tag = "\(theme.name)@2x"
+            let cfg = RenderConfig(
+                title: "裁切文字残片防误裁",
+                theme: theme,
+                scale: 2.0,
+                logicalWidth: 1200,
+                logicalHeight: 800,
+                sidebarWidth: 300,
+                headerHeight: 66,
+                inputHeight: 180
+            )
+            let img = renderWindow(cfg) { d in
+                // 1) Top-clipped monochrome peer text bubble sliver (~52pt visible below header)
+                let sliverW: CGFloat = 340
+                let sliverH: CGFloat = 72
+                let sliverX = d.paneX + 66
+                let sliverTopY = cfg.headerHeight - 16
+                theme.peerBubbleBG.setFill()
+                NSBezierPath(roundedRect: d.topRect(sliverX, sliverTopY, sliverW, sliverH), xRadius: 6, yRadius: 6).fill()
+                ("顶部被裁切的黑白文字残片第一行测试" as NSString).draw(
+                    in: d.topRect(sliverX + 16, cfg.headerHeight + 6, sliverW - 32, 22),
+                    withAttributes: [.font: NSFont.boldSystemFont(ofSize: 16), .foregroundColor: theme.peerText]
+                )
+                ("顶部被裁切的黑白文字残片第二行测试" as NSString).draw(
+                    in: d.topRect(sliverX + 16, cfg.headerHeight + 28, sliverW - 32, 22),
+                    withAttributes: [.font: NSFont.boldSystemFont(ofSize: 16), .foregroundColor: theme.peerText]
+                )
+
+                // 2) Bottom-clipped colorful photo bubble (~56pt visible above input box) -> MUST still be detected!
+                let photoW: CGFloat = 180
+                let photoH: CGFloat = 80
+                let photoX = d.paneX + d.paneW - 66 - photoW
+                let photoTopY = d.chatBottomY - 56
+                let rect = d.topRect(photoX, photoTopY, photoW, photoH)
+                let grad = NSGradient(
+                    starting: NSColor(srgbRed: 0.14, green: 0.50, blue: 0.88, alpha: 1),
+                    ending: NSColor(srgbRed: 0.94, green: 0.42, blue: 0.22, alpha: 1)
+                )
+                grad?.draw(in: rect, angle: 35)
+            }
+
+            let paneLeft = Double(cfg.sidebarWidth / cfg.logicalWidth)
+            let inputFloor = Double(cfg.inputHeight / cfg.logicalHeight) + 0.004
+            let chatTopY = 1.0 - Double(cfg.headerHeight / cfg.logicalHeight) - 0.004
+            let area = CGRect(x: paneLeft, y: inputFloor, width: 1.0 - paneLeft, height: chatTopY - inputFloor)
+            let cropRect = CGRect(
+                x: ceil(area.minX * CGFloat(img.width)),
+                y: ceil((1.0 - area.maxY) * CGFloat(img.height)),
+                width: floor(area.maxX * CGFloat(img.width)) - ceil(area.minX * CGFloat(img.width)),
+                height: floor((1.0 - area.minY) * CGFloat(img.height)) - ceil((1.0 - area.maxY) * CGFloat(img.height))
+            )
+            let cropped = try XCTUnwrap(img.cropping(to: cropRect))
+            let rgba = try XCTUnwrap(WeChatFrameRecognizer.RGBABuffer(cgImage: cropped, area: area, displayScale: 2.0))
+
+            // Without droppedMediaBoxes: top-clipped monochrome peer sliver is skipped; colorful clipped photo is kept!
+            let regionsNoDrop = rgba.detectMediaRegions(
+                occupiedBoxes: [],
+                excludedYRanges: [],
+                droppedMediaBoxes: []
+            )
+            XCTAssertEqual(regionsNoDrop.count, 1, "[\(tag)] clipped monochrome peer text sliver must not be cropped as image, got: \(regionsNoDrop)")
+            XCTAssertEqual(regionsNoDrop.first?.isBottomClipped, true, "[\(tag)] bottom-clipped colorful photo must still be detected")
+            XCTAssertEqual(regionsNoDrop.first?.side, .selfUser, "[\(tag)] colorful photo side")
+
+            // When the same top-clipped monochrome box overlaps a filtered screenshot (`droppedMediaBoxes`), it IS still cropped!
+            let droppedBox = (boxL: 120, boxR: 820, boxT: 0, boxB: 110)
+            let regionsWithDrop = rgba.detectMediaRegions(
+                occupiedBoxes: [],
+                excludedYRanges: [],
+                droppedMediaBoxes: [droppedBox]
+            )
+            XCTAssertEqual(regionsWithDrop.count, 2, "[\(tag)] filtered clipped screenshot overlapping droppedMediaBoxes must still be cropped, got: \(regionsWithDrop)")
+            XCTAssertTrue(regionsWithDrop.contains(where: { $0.isTopClipped && $0.side == .peer }), "[\(tag)] expected top-clipped dropped screenshot region")
+        }
+    }
 }
