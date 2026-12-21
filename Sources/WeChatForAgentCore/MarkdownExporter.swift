@@ -219,7 +219,12 @@ public final class MarkdownExporter {
         let chatsDir = rootDir.appendingPathComponent("chats", isDirectory: true)
         try fm.createDirectory(at: chatsDir, withIntermediateDirectories: true)
 
-        let sessionKey = Self.computeSessionKey(forRawTitle: draft.title)
+        let sessionKey: String = {
+            if let explicitKey = draft.sessionKey, !explicitKey.isEmpty {
+                return explicitKey
+            }
+            return Self.computeSessionKey(forRawTitle: draft.title)
+        }()
         let effectiveTitleForPath = effectiveTitleForFilename(draftTitle: draft.title, redaction: redaction)
         let (fileURL, relativePath) = resolveTargetFile(
             forTitle: effectiveTitleForPath,
@@ -494,7 +499,8 @@ public final class MarkdownExporter {
             isGroup: summary.isGroup,
             source: summary.source,
             messages: msgs,
-            exportedAt: summary.exportedAt
+            exportedAt: summary.exportedAt,
+            sessionKey: summary.sessionKey
         )
     }
 
@@ -694,38 +700,38 @@ public final class MarkdownExporter {
         fresh: [ChatMessage],
         redaction: RedactionOptions = .disabled
     ) -> (merged: [ChatMessage], alignedFresh: [ChatMessage]) {
-        let storedClean = stored.filter { !$0.isGapMarker }
-        let freshClean = fresh.filter { !$0.isGapMarker }
-        guard !freshClean.isEmpty else { return (storedClean, []) }
+        let storedHasReal = stored.contains { !$0.isGapMarker }
+        let freshHasReal = fresh.contains { !$0.isGapMarker }
+        guard freshHasReal else { return (stored, []) }
 
         let exporter = MarkdownExporter()
-        if storedClean.isEmpty {
+        if !storedHasReal {
             if redaction.enabled {
-                let draft = ChatSessionDraft(title: "", isGroup: false, source: .ambientOCR, messages: freshClean)
+                let draft = ChatSessionDraft(title: "", isGroup: false, source: .ambientOCR, messages: fresh)
                 let redacted = PrivacyRedactor().redact(draft, options: redaction).0.messages
                 return (redacted, redacted)
             }
-            return (freshClean, freshClean)
+            return (fresh, fresh)
         }
 
         let effectiveStored: [ChatMessage]
         let effectiveFresh: [ChatMessage]
         if redaction.enabled {
-            let existingMax = PrivacyRedactor.maxPlaceholderIndices(in: storedClean)
+            let existingMax = PrivacyRedactor.maxPlaceholderIndices(in: stored)
             if existingMax.isEmpty {
-                let d1 = ChatSessionDraft(title: "", isGroup: false, source: .ambientOCR, messages: storedClean)
-                let d2 = ChatSessionDraft(title: "", isGroup: false, source: .ambientOCR, messages: freshClean)
+                let d1 = ChatSessionDraft(title: "", isGroup: false, source: .ambientOCR, messages: stored)
+                let d2 = ChatSessionDraft(title: "", isGroup: false, source: .ambientOCR, messages: fresh)
                 let pair = PrivacyRedactor().redactPair(first: d1, second: d2, options: redaction)
                 effectiveStored = pair.first.messages
                 effectiveFresh = pair.second.messages
             } else {
-                let d2 = ChatSessionDraft(title: "", isGroup: false, source: .ambientOCR, messages: freshClean)
-                effectiveStored = storedClean
+                let d2 = ChatSessionDraft(title: "", isGroup: false, source: .ambientOCR, messages: fresh)
+                effectiveStored = stored
                 effectiveFresh = PrivacyRedactor().redact(d2, options: redaction, startingCounters: existingMax).0.messages
             }
         } else {
-            effectiveStored = storedClean
-            effectiveFresh = freshClean
+            effectiveStored = stored
+            effectiveFresh = fresh
         }
 
         let output = exporter.mergeMessages(
@@ -737,24 +743,74 @@ public final class MarkdownExporter {
     }
 
     /// Filters chronological messages by `CopyMessageScope`, never leaking unstamped (`timeLabel == nil`)
-    /// historical messages into `.today` or `.last7Days`.
+    /// historical messages into `.today` or `.last7Days` while preserving internal unbridged gap markers.
     public static func filterMessagesByScope(
         _ scope: CopyMessageScope,
         messages: [ChatMessage],
         referenceDate: Date = Date()
     ) -> [ChatMessage] {
-        let clean = messages.filter { !$0.isGapMarker }
+        func trimOrphanGapMarkers(_ list: [ChatMessage]) -> [ChatMessage] {
+            var out: [ChatMessage] = []
+            var pendingGap: ChatMessage? = nil
+            for msg in list {
+                if msg.isGapMarker {
+                    if !out.isEmpty { pendingGap = msg }
+                } else {
+                    if let gap = pendingGap {
+                        out.append(gap)
+                        pendingGap = nil
+                    }
+                    out.append(msg)
+                }
+            }
+            return out
+        }
+
+        func suffixByNonGapLimit(_ limit: Int) -> [ChatMessage] {
+            var collected: [ChatMessage] = []
+            var nonGapCount = 0
+            for msg in messages.reversed() {
+                if msg.isGapMarker {
+                    if nonGapCount > 0 && nonGapCount < limit {
+                        collected.append(msg)
+                    }
+                } else {
+                    if nonGapCount >= limit { break }
+                    collected.append(msg)
+                    nonGapCount += 1
+                }
+            }
+            return trimOrphanGapMarkers(collected.reversed())
+        }
+
+        func filterPreservingInternalGaps(_ predicate: (ChatMessage) -> Bool) -> [ChatMessage] {
+            var out: [ChatMessage] = []
+            var pendingGap: ChatMessage? = nil
+            for msg in messages {
+                if msg.isGapMarker {
+                    if !out.isEmpty { pendingGap = msg }
+                } else if predicate(msg) {
+                    if let gap = pendingGap {
+                        out.append(gap)
+                        pendingGap = nil
+                    }
+                    out.append(msg)
+                }
+            }
+            return out
+        }
+
         switch scope {
         case .last30:
-            return Array(clean.suffix(30))
+            return suffixByNonGapLimit(30)
         case .last50:
-            return Array(clean.suffix(50))
+            return suffixByNonGapLimit(50)
         case .last100:
-            return Array(clean.suffix(100))
+            return suffixByNonGapLimit(100)
         case .today:
             let todayPrefix = Self.formatDayPrefix(referenceDate)
             let startOfDayMs = Int64(Calendar.current.startOfDay(for: referenceDate).timeIntervalSince1970 * 1000.0)
-            return clean.filter { msg in
+            return filterPreservingInternalGaps { msg in
                 if let ts = msg.timestampMs { return ts >= startOfDayMs }
                 guard let t = msg.timeLabel, !t.isEmpty else { return false }
                 return t.hasPrefix(todayPrefix) || t.hasPrefix("今天")
@@ -764,7 +820,7 @@ public final class MarkdownExporter {
                 ?? referenceDate.addingTimeInterval(-7.0 * 86_400.0)
             let cutoffMs = Int64(cutoffDate.timeIntervalSince1970 * 1000.0)
             let cutoffPrefix = Self.formatDayPrefix(cutoffDate)
-            return clean.filter { msg in
+            return filterPreservingInternalGaps { msg in
                 if let ts = msg.timestampMs { return ts >= cutoffMs }
                 guard let t = msg.timeLabel, !t.isEmpty else { return false }
                 if t.hasPrefix("今天") || t.hasPrefix("昨天") || t.hasPrefix("前天") { return true }
@@ -777,7 +833,7 @@ public final class MarkdownExporter {
                 return false
             }
         case .all:
-            return clean
+            return trimOrphanGapMarkers(messages)
         }
     }
 
@@ -1108,13 +1164,32 @@ public final class MarkdownExporter {
         incoming: [ChatMessage],
         alignRedactedPlaceholders: Bool = false
     ) -> MergeOutput {
-        let existingReal = existing.filter { !$0.isGapMarker }
-        let incomingReal = incoming.filter { !$0.isGapMarker }
+        func extractRealAndGaps(_ msgs: [ChatMessage]) -> (real: [ChatMessage], gapBefore: [Int: ChatMessage]) {
+            var real: [ChatMessage] = []
+            real.reserveCapacity(msgs.count)
+            var gapBefore: [Int: ChatMessage] = [:]
+            var pendingGap: ChatMessage? = nil
+            for msg in msgs {
+                if msg.isGapMarker {
+                    if !real.isEmpty { pendingGap = msg }
+                } else {
+                    if let gap = pendingGap {
+                        gapBefore[real.count] = gap
+                        pendingGap = nil
+                    }
+                    real.append(msg)
+                }
+            }
+            return (real, gapBefore)
+        }
+
+        let (existingReal, existingGapBefore) = extractRealAndGaps(existing)
+        let (incomingReal, incomingGapBefore) = extractRealAndGaps(incoming)
         guard !incomingReal.isEmpty else {
             return MergeOutput(merged: existing, addedMessages: [], upgradedCount: 0, alignedIncoming: [])
         }
         guard !existingReal.isEmpty else {
-            return MergeOutput(merged: incoming, addedMessages: incomingReal, upgradedCount: 0, alignedIncoming: incomingReal)
+            return MergeOutput(merged: incoming, addedMessages: incomingReal, upgradedCount: 0, alignedIncoming: incoming)
         }
 
         let existingNorms = existingReal.map {
@@ -1124,11 +1199,15 @@ public final class MarkdownExporter {
             TextSanitizer.normalizeForDedup(alignRedactedPlaceholders ? Self.normalizePlaceholdersForMatch($0.text) : $0.text)
         }
 
-        func buildEffectiveComparableTimes(_ msgs: [ChatMessage]) -> [String?] {
+        func buildEffectiveComparableTimes(_ msgs: [ChatMessage], gapBefore: [Int: ChatMessage]) -> [String?] {
             var out: [String?] = []
             out.reserveCapacity(msgs.count)
             var current: String? = nil
-            for m in msgs {
+            for (idx, m) in msgs.enumerated() {
+                // Never carry a pre-gap timestamp across an unbridged scroll jump.
+                if gapBefore[idx] != nil {
+                    current = nil
+                }
                 if let t = m.timeLabel, isComparableFullDate(t) {
                     current = t
                 }
@@ -1220,6 +1299,71 @@ public final class MarkdownExporter {
             return (out, upgraded)
         }
 
+        func finalizeOutput(_ raw: MergeOutput) -> MergeOutput {
+            guard !existingGapBefore.isEmpty || !incomingGapBefore.isEmpty else { return raw }
+
+            func normOf(_ msg: ChatMessage) -> String {
+                TextSanitizer.normalizeForDedup(alignRedactedPlaceholders ? Self.normalizePlaceholdersForMatch(msg.text) : msg.text)
+            }
+
+            func isContiguousIn(
+                _ left: ChatMessage,
+                _ leftNorm: String,
+                _ right: ChatMessage,
+                _ rightNorm: String,
+                in list: [ChatMessage],
+                norms: [String],
+                gapBefore: [Int: ChatMessage]
+            ) -> Bool {
+                guard list.count >= 2 else { return false }
+                for i in 0..<(list.count - 1) {
+                    if gapBefore[i + 1] != nil { continue }
+                    if msgsMatch(left, leftNorm, list[i], norms[i]) && msgsMatch(right, rightNorm, list[i + 1], norms[i + 1]) {
+                        return true
+                    }
+                }
+                return false
+            }
+
+            // Collect every post-gap anchor from `existing` and `incoming`.
+            var postGapAnchors: [(msg: ChatMessage, norm: String, marker: ChatMessage)] = []
+            for (rIdx, marker) in existingGapBefore where rIdx > 0 && rIdx < existingReal.count {
+                postGapAnchors.append((existingReal[rIdx], existingNorms[rIdx], marker))
+            }
+            for (inIdx, marker) in incomingGapBefore where inIdx > 0 && inIdx < incomingReal.count {
+                postGapAnchors.append((incomingReal[inIdx], incomingNorms[inIdx], marker))
+            }
+
+            func reinsertGaps(into realList: [ChatMessage]) -> [ChatMessage] {
+                guard realList.count >= 2, !postGapAnchors.isEmpty else { return realList }
+                let listNorms = realList.map(normOf)
+                var out: [ChatMessage] = [realList[0]]
+                out.reserveCapacity(realList.count + postGapAnchors.count)
+                for i in 1..<realList.count {
+                    let left = realList[i - 1]
+                    let leftNorm = listNorms[i - 1]
+                    let right = realList[i]
+                    let rightNorm = listNorms[i]
+                    let provenContiguous = isContiguousIn(left, leftNorm, right, rightNorm, in: existingReal, norms: existingNorms, gapBefore: existingGapBefore)
+                        || isContiguousIn(left, leftNorm, right, rightNorm, in: incomingReal, norms: incomingNorms, gapBefore: incomingGapBefore)
+                    if !provenContiguous,
+                       let anchor = postGapAnchors.first(where: { msgsMatch($0.msg, $0.norm, right, rightNorm) })
+                    {
+                        out.append(anchor.marker)
+                    }
+                    out.append(right)
+                }
+                return out
+            }
+
+            var adjusted = raw
+            adjusted.merged = reinsertGaps(into: raw.merged)
+            if !incomingGapBefore.isEmpty && raw.alignedIncoming.count == incomingReal.count {
+                adjusted.alignedIncoming = reinsertGaps(into: raw.alignedIncoming)
+            }
+            return adjusted
+        }
+
         // 1. Incoming completely contained inside existing
         if incomingReal.count <= existingReal.count {
             let limit = existingReal.count - incomingReal.count
@@ -1248,7 +1392,7 @@ public final class MarkdownExporter {
                         updated[start + i] = m
                         if didUpgrade { upgrades += 1 }
                     }
-                    return MergeOutput(merged: updated, addedMessages: [], upgradedCount: upgrades, alignedIncoming: remappedIncoming)
+                    return finalizeOutput(MergeOutput(merged: updated, addedMessages: [], upgradedCount: upgrades, alignedIncoming: remappedIncoming))
                 }
             }
         }
@@ -1302,7 +1446,7 @@ public final class MarkdownExporter {
                     }
                     result.append(contentsOf: tailSlice)
                     let added = prefixSlice + tailSlice
-                    return MergeOutput(merged: result, addedMessages: added, upgradedCount: upgrades, alignedIncoming: remappedIncoming)
+                    return finalizeOutput(MergeOutput(merged: result, addedMessages: added, upgradedCount: upgrades, alignedIncoming: remappedIncoming))
                 }
             }
         }
@@ -1408,7 +1552,7 @@ public final class MarkdownExporter {
                 }
                 let tail = Array(remappedIncoming.dropFirst(appendOverlap))
                 merged.append(contentsOf: tail)
-                return MergeOutput(merged: merged, addedMessages: tail, upgradedCount: upgrades, alignedIncoming: remappedIncoming)
+                return finalizeOutput(MergeOutput(merged: merged, addedMessages: tail, upgradedCount: upgrades, alignedIncoming: remappedIncoming))
             } else {
                 var remap: [String: String] = [:]
                 if alignRedactedPlaceholders {
@@ -1428,12 +1572,12 @@ public final class MarkdownExporter {
                 }
                 let head = Array(remappedIncoming.prefix(remappedIncoming.count - prependOverlap))
                 merged.insert(contentsOf: head, at: 0)
-                return MergeOutput(merged: merged, addedMessages: head, upgradedCount: upgrades, alignedIncoming: remappedIncoming)
+                return finalizeOutput(MergeOutput(merged: merged, addedMessages: head, upgradedCount: upgrades, alignedIncoming: remappedIncoming))
             }
         }
 
-        let existingEffectiveTimes = buildEffectiveComparableTimes(existingReal)
-        let incomingEffectiveTimes = buildEffectiveComparableTimes(incomingReal)
+        let existingEffectiveTimes = buildEffectiveComparableTimes(existingReal, gapBefore: existingGapBefore)
+        let incomingEffectiveTimes = buildEffectiveComparableTimes(incomingReal, gapBefore: incomingGapBefore)
 
         func effectiveTimesCompatible(_ eIdx: Int, _ inIdx: Int) -> Bool {
             if let et = existingEffectiveTimes[eIdx], let it = incomingEffectiveTimes[inIdx], et != it {
@@ -1520,10 +1664,10 @@ public final class MarkdownExporter {
                 let scanFloor = max(0, eStart - max(200, remappedIncoming.count * 2))
                 var dropFrom = eStart
                 var matchedIncomingPrefix = Set<Int>()
-                var usedTailDupIndices = Set<Int>()
                 var pendingPrefixUpgrades: [(pIdx: Int, msg: ChatMessage, didUpgrade: Bool)] = []
 
-                for idx in stride(from: eStart - 1, through: scanFloor, by: -1) {
+                var idx = eStart - 1
+                while idx >= scanFloor {
                     let eMsg = existingReal[idx]
                     let eNorm = existingNorms[idx]
 
@@ -1552,19 +1696,36 @@ public final class MarkdownExporter {
                             || mergedItem.timeLabel != eMsg.timeLabel
                         pendingPrefixUpgrades.append((pIdx, mergedItem, existingUpgraded))
                         dropFrom = idx
+                        idx -= 1
                         continue
                     }
 
-                    // 2) Or check explicit-timestamp-confirmed repeated tail block duplicate (heals old duplicated tails),
-                    //    consuming each tail candidate at most 1-to-1 so consecutive identical replies in the same minute survive!
-                    if let tailDupIdx = (bestInStart..<remappedIncoming.count).first(where: { rIdx in
-                        guard !usedTailDupIndices.contains(rIdx) else { return false }
-                        guard let et = eMsg.timeLabel, let rt = remappedIncoming[rIdx].timeLabel, et == rt else { return false }
-                        return msgsMatch(eMsg, eNorm, remappedIncoming[rIdx], remappedNorms[rIdx], requireTimeCompat: true)
-                    }) {
-                        usedTailDupIndices.insert(tailDupIdx)
-                        dropFrom = idx
-                        continue
+                    // 2) Only heal a multi-message repeated tail block (`bestK >= 2` with >= 2 distinct lines)
+                    //    where the FULL preceding `bestK` messages match `remappedIncoming[bestInStart..<(bestInStart+bestK)]`
+                    //    in lockstep — NEVER dropping genuine consecutive identical replies like two/four "收到" in one minute!
+                    if bestK >= 2, idx >= bestK - 1,
+                       Set((0..<bestK).map { remappedNorms[bestInStart + $0] }).count >= 2
+                    {
+                        let blockStart = idx - bestK + 1
+                        let isFullRepeatedTailBlock = (0..<bestK).allSatisfy { offset in
+                            let eIndex = blockStart + offset
+                            let rIndex = bestInStart + offset
+                            guard let et = existingReal[eIndex].timeLabel,
+                                  let rt = remappedIncoming[rIndex].timeLabel,
+                                  et == rt else { return false }
+                            return msgsMatch(
+                                existingReal[eIndex],
+                                existingNorms[eIndex],
+                                remappedIncoming[rIndex],
+                                remappedNorms[rIndex],
+                                requireTimeCompat: true
+                            )
+                        }
+                        if isFullRepeatedTailBlock {
+                            dropFrom = blockStart
+                            idx = blockStart - 1
+                            continue
+                        }
                     }
 
                     break
@@ -1618,12 +1779,12 @@ public final class MarkdownExporter {
                     }
                     let merged = cleanedPrefix + incomingPrefix + upgradedOverlap + incomingSuffix
                     let aligned = incomingPrefix + upgradedOverlap + incomingSuffix
-                    return MergeOutput(
+                    return finalizeOutput(MergeOutput(
                         merged: merged,
                         addedMessages: trulyNewPrefix + incomingSuffix,
                         upgradedCount: upgrades,
                         alignedIncoming: aligned
-                    )
+                    ))
                 }
             }
         }
@@ -1758,7 +1919,7 @@ public final class MarkdownExporter {
 
         let genuinelyNew = newIndices.map { remappedIncoming[$0] }
         guard !genuinelyNew.isEmpty else {
-            return MergeOutput(merged: merged, addedMessages: [], upgradedCount: upgrades, alignedIncoming: remappedIncoming)
+            return finalizeOutput(MergeOutput(merged: merged, addedMessages: [], upgradedCount: upgrades, alignedIncoming: remappedIncoming))
         }
 
         // Map incoming indices to matched existing indices so unstamped new messages sandwiched between
@@ -1817,7 +1978,7 @@ public final class MarkdownExporter {
                 } else {
                     runs.append(TimeRun(anchor: .afterTime(t), messages: [msg]))
                 }
-            } else if !runs.isEmpty {
+            } else if !runs.isEmpty && incomingGapBefore[inIdx] == nil {
                 runs[runs.count - 1].messages.append(msg)
             } else {
                 leadingUnstamped.append((inIdx, msg))
@@ -1878,12 +2039,12 @@ public final class MarkdownExporter {
             assembled.append(contentsOf: buckets[merged.count])
         }
 
-        return MergeOutput(
+        return finalizeOutput(MergeOutput(
             merged: assembled,
             addedMessages: genuinelyNew,
             upgradedCount: upgrades,
             alignedIncoming: remappedIncoming
-        )
+        ))
     }
 
     /// O(1) ASCII validator for canonical comparable full timestamps (`YYYY-MM-DD HH:mm...`).

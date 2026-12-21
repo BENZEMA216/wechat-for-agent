@@ -42,6 +42,7 @@ public struct GrabBackfillResult: Sendable {
     public let upgradedOriginalImageCount: Int
     public let initialEpoch: UInt64
     public let didActivateWeChat: Bool
+    public let wasForgottenDuringCapture: Bool
 
     public init(
         title: String,
@@ -55,7 +56,8 @@ public struct GrabBackfillResult: Sendable {
         enrichedLinkCount: Int = 0,
         upgradedOriginalImageCount: Int = 0,
         initialEpoch: UInt64 = 0,
-        didActivateWeChat: Bool = false
+        didActivateWeChat: Bool = false,
+        wasForgottenDuringCapture: Bool = false
     ) {
         self.title = title
         self.isGroup = isGroup
@@ -69,6 +71,7 @@ public struct GrabBackfillResult: Sendable {
         self.upgradedOriginalImageCount = upgradedOriginalImageCount
         self.initialEpoch = initialEpoch
         self.didActivateWeChat = didActivateWeChat
+        self.wasForgottenDuringCapture = wasForgottenDuringCapture
     }
 }
 
@@ -704,6 +707,8 @@ public final class AmbientWeChatCollector: ObservableObject {
 
         let initialSlugKey = Self.canonicalStitcherKey(forTitle: targetTitle)
         let targetSlug = TextSanitizer.safeFileSlug(for: targetTitle).lowercased()
+        // Snapshot epoch BEFORE bottom-seek & backfill so a delete/exclude during bottom-seek CANNOT be resurrected!
+        let initialEpoch = await coordinator.currentEpoch(forTitle: targetTitle)
         let initialHeaderFp = probeStart.geo.headerFingerprint
 
         func headerMatchesInitial(_ candidateFp: [UInt8]) -> Bool {
@@ -711,8 +716,8 @@ public final class AmbientWeChatCollector: ObservableObject {
         }
 
         func isSameChatFrame(_ candidate: (frame: RecognizedChatFrame, geo: BackfillFrameGeo, winFrame: CGRect)) -> Bool {
-            let nextSlug = TextSanitizer.safeFileSlug(for: candidate.frame.title).lowercased()
-            if !nextSlug.isEmpty && nextSlug != targetSlug { return false }
+            let nextCanonKey = Self.canonicalStitcherKey(forTitle: candidate.frame.title)
+            if !candidate.frame.usedFallbackTitle && nextCanonKey != initialSlugKey { return false }
             if candidate.frame.usedFallbackTitle && !headerMatchesInitial(candidate.geo.headerFingerprint) {
                 return false
             }
@@ -876,9 +881,7 @@ public final class AmbientWeChatCollector: ObservableObject {
                 }
             }
         }
-        // Snapshot the ArchiveCoordinator epoch BEFORE multi-second upward backfill begins so a concurrent
-        // delete/exclude during backfill cannot be resurrected when persistAmbient runs at the end!
-        let initialEpoch = await coordinator.currentEpoch(forTitle: targetTitle)
+        // Re-check forget/epoch status after bottom-seek without advancing `initialEpoch`!
         lastFrameHashes[windowID] = first.geo.frameHash
         if !usedFallbackTitle {
             currentWeChatWindowTitle = Self.meaningfulTitle(targetTitle) ?? currentWeChatWindowTitle
@@ -1232,7 +1235,8 @@ public final class AmbientWeChatCollector: ObservableObject {
             enrichedLinkCount: totalEnrichedLinks,
             upgradedOriginalImageCount: totalUpgradedOrigImages,
             initialEpoch: initialEpoch,
-            didActivateWeChat: activatedWeChat
+            didActivateWeChat: activatedWeChat,
+            wasForgottenDuringCapture: !notForgotten
         )
     }
 

@@ -152,6 +152,8 @@ public struct ChatSessionDraft: Equatable, Sendable {
     public var exportedAt: Date
     public var gapCount: Int
     public var sourceDetail: String?
+    /// Optional stable opaque session key preserved when editing/re-saving an existing redacted archive.
+    public var sessionKey: String?
 
     public init(
         title: String,
@@ -160,7 +162,8 @@ public struct ChatSessionDraft: Equatable, Sendable {
         messages: [ChatMessage],
         exportedAt: Date = Date(),
         gapCount: Int = 0,
-        sourceDetail: String? = nil
+        sourceDetail: String? = nil,
+        sessionKey: String? = nil
     ) {
         self.title = title
         self.isGroup = isGroup
@@ -169,6 +172,7 @@ public struct ChatSessionDraft: Equatable, Sendable {
         self.exportedAt = exportedAt
         self.gapCount = gapCount
         self.sourceDetail = sourceDetail
+        self.sessionKey = sessionKey
     }
 
     public var nonGapMessageCount: Int {
@@ -447,6 +451,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var captureScopeMode: CaptureScopeMode
     public var watchedTitles: [String]
     public var excludedTitles: [String]
+    /// Opaque `session_key` hashes (SHA-256 of canonical raw chat titles) for excluded chats so
+    /// excluding a redacted archive (`[EMAIL_1]`) permanently blocks the underlying raw chat too.
+    public var excludedSessionKeys: [String]
     public var quickCopyScope: CopyMessageScope
     public var clipboardOutputMode: ClipboardOutputMode
     public var playCompletionSound: Bool
@@ -476,6 +483,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         captureScopeMode: CaptureScopeMode = .allExceptExcluded,
         watchedTitles: [String] = [],
         excludedTitles: [String] = [],
+        excludedSessionKeys: [String] = [],
         quickCopyScope: CopyMessageScope = .last30,
         clipboardOutputMode: ClipboardOutputMode = .compactText,
         playCompletionSound: Bool = true,
@@ -502,6 +510,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.captureScopeMode = captureScopeMode
         self.watchedTitles = watchedTitles
         self.excludedTitles = excludedTitles
+        self.excludedSessionKeys = excludedSessionKeys
         self.quickCopyScope = quickCopyScope
         self.clipboardOutputMode = clipboardOutputMode
         self.playCompletionSound = playCompletionSound
@@ -523,7 +532,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case exportDirectoryPath, defaultRedaction, selfNames
         case ambientEnabled, ambientOCREnabled, ambientNotifEnabled
-        case captureScopeMode, watchedTitles, excludedTitles, quickCopyScope
+        case captureScopeMode, watchedTitles, excludedTitles, excludedSessionKeys, quickCopyScope
         case clipboardOutputMode, playCompletionSound, mergeExistingSession
         case rawMemorySyncEnabled, rawMemoryEndpoint
         case companionDockEnabled, clipboardAutoWatchEnabled, clipboardAutoArchiveEnabled
@@ -543,6 +552,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.captureScopeMode = try c.decodeIfPresent(CaptureScopeMode.self, forKey: .captureScopeMode) ?? .allExceptExcluded
         self.watchedTitles = try c.decodeIfPresent([String].self, forKey: .watchedTitles) ?? []
         self.excludedTitles = try c.decodeIfPresent([String].self, forKey: .excludedTitles) ?? []
+        self.excludedSessionKeys = try c.decodeIfPresent([String].self, forKey: .excludedSessionKeys) ?? []
         self.quickCopyScope = try c.decodeIfPresent(CopyMessageScope.self, forKey: .quickCopyScope) ?? .last30
         self.clipboardOutputMode = try c.decodeIfPresent(ClipboardOutputMode.self, forKey: .clipboardOutputMode) ?? .compactText
         self.playCompletionSound = try c.decodeIfPresent(Bool.self, forKey: .playCompletionSound) ?? true
@@ -561,18 +571,33 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.enrichLinksAndOriginalMedia = try c.decodeIfPresent(Bool.self, forKey: .enrichLinksAndOriginalMedia) ?? true
     }
 
+    /// Unified exclusion check matching raw title, sanitized slug, OR opaque `session_key`
+    /// (preventing redacted `[EMAIL_1]` archives from resurrecting under their raw title).
+    public func isSessionExcluded(title rawTitle: String, sessionKey: String? = nil) -> Bool {
+        let computedKey = MarkdownExporter.computeSessionKey(forRawTitle: rawTitle)
+        if let sk = sessionKey, !sk.isEmpty, excludedSessionKeys.contains(sk) {
+            return true
+        }
+        if !computedKey.isEmpty, excludedSessionKeys.contains(computedKey) {
+            return true
+        }
+        let norm = TextSanitizer.normalizeTitle(rawTitle).lowercased()
+        let slug = TextSanitizer.safeFileSlug(for: rawTitle).lowercased()
+        guard !norm.isEmpty else { return false }
+        return excludedTitles.contains { entry in
+            let entryNorm = TextSanitizer.normalizeTitle(entry).lowercased()
+            let entrySlug = TextSanitizer.safeFileSlug(for: entry).lowercased()
+            return (!entryNorm.isEmpty && entryNorm == norm) || (!entrySlug.isEmpty && entrySlug == slug)
+        }
+    }
+
     /// Evaluates whether a WeChat session title is eligible for passive ambient collection.
     public func allowsAmbientCapture(forTitle rawTitle: String) -> Bool {
         guard ambientEnabled else { return false }
         let norm = TextSanitizer.normalizeTitle(rawTitle).lowercased()
         let slug = TextSanitizer.safeFileSlug(for: rawTitle).lowercased()
         guard !norm.isEmpty else { return false }
-        let isExcluded = excludedTitles.contains { entry in
-            let entryNorm = TextSanitizer.normalizeTitle(entry).lowercased()
-            let entrySlug = TextSanitizer.safeFileSlug(for: entry).lowercased()
-            return entryNorm == norm || entrySlug == slug
-        }
-        if isExcluded { return false }
+        if isSessionExcluded(title: rawTitle) { return false }
 
         switch captureScopeMode {
         case .allExceptExcluded:

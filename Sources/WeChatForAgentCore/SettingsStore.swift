@@ -57,25 +57,28 @@ public final class SettingsStore {
             let decoder = JSONDecoder()
             return try decoder.decode(AppSettings.self, from: data)
         } catch {
-            // Back up malformed settings without overwriting an earlier backup, then fail closed
-            // durably across restarts and sibling processes until the user explicitly saves again.
+            // Race-free fail-closed recovery for concurrent processes & repeat launches:
+            // 1) Write the 0o600 corrupt sentinel FIRST (before touching `settings.json`).
+            // 2) Copy corrupt `settings.json` to a timestamped 0o600 backup (never creating a missing-file window).
+            // 3) Atomically replace `settings.json` in place with `failClosedFallback()` via `rename(2)`.
             let ts = Int(Date().timeIntervalSince1970)
             let dir = fileURL.deletingLastPathComponent()
-            var backup = dir.appendingPathComponent("settings.json.corrupt-\(ts)")
-            if fm.fileExists(atPath: backup.path) {
-                backup = dir.appendingPathComponent("settings.json.corrupt-\(ts)-\(UUID().uuidString.prefix(8))")
-            }
             let fallback = Self.failClosedFallback()
-            try? fm.moveItem(at: fileURL, to: backup)
-            _ = chmod(backup.path, 0o600)
-            // Persist a corrupt sentinel and fail-closed settings so a 2nd launch or CLI process
-            // never falls back to permissive defaults (unredacted / ambient ON).
             _ = fm.createFile(
                 atPath: corruptSentinelURL.path,
                 contents: Data("corrupt_at=\(ts)\n".utf8),
                 attributes: [.posixPermissions: 0o600]
             )
             _ = chmod(corruptSentinelURL.path, 0o600)
+
+            var backup = dir.appendingPathComponent("settings.json.corrupt-\(ts)")
+            if fm.fileExists(atPath: backup.path) {
+                backup = dir.appendingPathComponent("settings.json.corrupt-\(ts)-\(UUID().uuidString.prefix(8))")
+            }
+            if let corruptData = try? Data(contentsOf: fileURL) {
+                _ = fm.createFile(atPath: backup.path, contents: corruptData, attributes: [.posixPermissions: 0o600])
+                _ = chmod(backup.path, 0o600)
+            }
             try? save(fallback, clearCorruptSentinel: false)
             return fallback
         }

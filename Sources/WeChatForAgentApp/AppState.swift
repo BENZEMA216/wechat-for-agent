@@ -99,6 +99,9 @@ final class AppState: ObservableObject {
     /// Monotonically increasing token for explicit clipboard deliveries so a slow earlier grab
     /// NEVER overwrites a newer QuickPicker / Basket copy.
     private var deliveryGeneration: UInt64 = 0
+    /// Incremented whenever privacy/redaction/exclusion/source-mount settings change so in-flight
+    /// async reads/deliveries abort rather than outputting stale unredacted or unmounted data.
+    private var privacyPolicyVersion: UInt64 = 0
     private var watcherAttachmentsDirectory: URL?
     /// Last title auto-filled into `collectedTitleDraft`, so user edits are never overwritten by new batches.
     private var lastAutoCollectedTitle: String = ""
@@ -145,6 +148,7 @@ final class AppState: ObservableObject {
         }
         RichMediaLinkReceiver.shared.onManualLinkReceived = { [weak self] url in
             guard let self else { return }
+            self.deliveryGeneration &+= 1
             guard self.copyToPasteboard(url) else {
                 self.showOverlayFlash(title: "写入剪贴板失败", subtitle: "未能复制卡片链接，请重试", isError: true)
                 return
@@ -277,6 +281,17 @@ final class AppState: ObservableObject {
             || updated.rawMemoryIncludeLocalOnly != previous.rawMemoryIncludeLocalOnly
             || updated.externalSourceDirs != previous.externalSourceDirs
             || updated.selfNames != previous.selfNames
+        let privacyOrSourcesChanged = dirChanged
+            || updated.defaultRedaction != previous.defaultRedaction
+            || updated.excludedTitles != previous.excludedTitles
+            || updated.excludedSessionKeys != previous.excludedSessionKeys
+            || updated.rawMemoryHubEnabled != previous.rawMemoryHubEnabled
+            || updated.rawMemoryHubPath != previous.rawMemoryHubPath
+            || updated.rawMemoryIncludeLocalOnly != previous.rawMemoryIncludeLocalOnly
+            || updated.externalSourceDirs != previous.externalSourceDirs
+        if privacyOrSourcesChanged {
+            privacyPolicyVersion &+= 1
+        }
         settings = updated
         var savedOK = true
         do {
@@ -486,37 +501,56 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// Explicit, menu-only action: archives the basket (unless excluded), copies the bundle as a fallback, then opens `codex://`.
+    /// Explicit, menu-only action: archives the basket (unless excluded or mixed-source), copies the bundle
+    /// as a fallback (aborting cleanly if clipboard write fails), then opens `codex://`.
     func openBasketInCodexDeepLink() {
+        if clipboardWatcher.basket.purgeIfStale() {
+            syncBasketState()
+        }
         let redaction = settings.defaultRedaction
         guard let snapshot = clipboardWatcher.exportBasketSnapshot(redaction: redaction),
               !snapshot.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             showOverlayFlash(title: "发送篮还是空的", subtitle: "在微信里多选消息按 ⌘C 即可收入", isError: true)
             return
         }
+        deliveryGeneration &+= 1
+        let myDeliveryGen = deliveryGeneration
+        let startPrivacyVer = privacyPolicyVersion
         let basket = clipboardWatcher.basket
         let title = basket.inferredChatTitle
         let entryIDs = basket.entries.map(\.id)
+        let entryTitles = basket.entries.compactMap(\.inferredTitle)
         let draft = basket.toDraft()
         let bundleText = snapshot.text
-        let excluded = isExcludedTitle(title)
-        copyToPasteboard(bundleText)
+        let excluded = isExcludedTitle(title) || entryTitles.contains(where: { isExcludedTitle($0) })
+        let distinctExplicitTitles = Set(
+            entryTitles
+                .map { TextSanitizer.normalizeTitle($0).lowercased() }
+                .filter { !$0.isEmpty }
+        )
+        let hasMixedSources = distinctExplicitTitles.count > 1
+        guard copyToPasteboard(bundleText) else {
+            showOverlayFlash(title: "写入剪贴板失败", subtitle: "发送篮内容已保留，请重试", isError: true)
+            return
+        }
 
         Task { [weak self] in
             guard let self else { return }
             var savedURL: URL? = nil
             if let draft {
-                if excluded {
+                if excluded || hasMixedSources {
                     savedURL = Self.materializeEphemeralExport(
                         draft: draft,
                         exportRoot: self.settings.exportDirectoryURL,
-                        redaction: redaction
+                        redaction: redaction,
+                        uniqueSuffix: true
                     )
                 } else {
                     savedURL = try? await self.archiveDraft(draft).summary.fileURL
                     self.refreshExportedChatsAsync()
                 }
             }
+            guard self.deliveryGeneration == myDeliveryGen, self.privacyPolicyVersion == startPrivacyVer else { return }
             self.clearDeliveredBasketEntries(entryIDs)
             self.openCodexDeepLink(fileURL: savedURL, bundleText: bundleText, title: title)
         }
@@ -543,6 +577,7 @@ final class AppState: ObservableObject {
         grabProgressLabel = "抓取中…"
         deliveryGeneration &+= 1
         let myDeliveryGen = deliveryGeneration
+        let startPrivacyVer = privacyPolicyVersion
         let myPID = ProcessInfo.processInfo.processIdentifier
         let originatingApp: NSRunningApplication? = {
             guard let front = NSWorkspace.shared.frontmostApplication,
@@ -636,15 +671,24 @@ final class AppState: ObservableObject {
             } else {
                 (summary, stored) = await Task.detached(priority: .userInitiated) { () -> (ExportedChatSummary?, [ChatMessage]) in
                     guard let found = repo.findSessionExact(matchingTitle: title, settings: liveSettings) else { return (nil, []) }
+                    if found.origin == .localArchive,
+                       let rawDraft = MarkdownExporter().loadDraft(fromArchivedFile: found.fileURL)
+                    {
+                        return (found, rawDraft.messages)
+                    }
                     let msgs = repo.loadMessages(for: found, settings: liveSettings, scope: .all)
                     return (found, msgs)
                 }.value
             }
 
             let displayTitle = summary?.title ?? title
-            let freshRaw = backfill.messages.filter { !$0.isGapMarker }
-            let freshAuthoritativeForCopy = !freshRaw.isEmpty
-                && !(snapshot.quickCopyScope == .all && !stored.isEmpty)
+            // Preserve unbridged gap markers in `freshRaw` so `isScopeSatisfied`, `mergeChronologicalMessagesWithAlignedFresh`,
+            // and rendered Markdown NEVER erase a jump boundary or inherit a pre-gap timestamp onto post-gap messages.
+            let freshRaw = backfill.messages
+            let freshHasRealMessages = freshRaw.contains { !$0.isGapMarker }
+            let storedHasRealMessages = stored.contains { !$0.isGapMarker }
+            let freshAuthoritativeForCopy = freshHasRealMessages
+                && !(snapshot.quickCopyScope == .all && storedHasRealMessages)
                 && (
                     AmbientWeChatCollector.isScopeSatisfied(scope: snapshot.quickCopyScope, messages: freshRaw)
                     || backfill.stopReason == .reachedTop
@@ -661,8 +705,8 @@ final class AppState: ObservableObject {
             } else {
                 finalMessages = Self.applyScope(snapshot.quickCopyScope, to: mergedAll)
             }
-            guard !finalMessages.isEmpty else {
-                if !freshRaw.isEmpty && (snapshot.quickCopyScope == .today || snapshot.quickCopyScope == .last7Days) {
+            guard finalMessages.contains(where: { !$0.isGapMarker }) else {
+                if freshHasRealMessages && (snapshot.quickCopyScope == .today || snapshot.quickCopyScope == .last7Days) {
                     self.showOverlayFlash(
                         title: "「\(displayTitle)」在\(snapshot.quickCopyScope.displayLabel)内暂无消息",
                         subtitle: "未修改剪贴板，可切换为「30 条」或「全部」后重试",
@@ -675,8 +719,17 @@ final class AppState: ObservableObject {
                 return
             }
 
-            // Abort if a newer explicit copy (e.g. QuickPicker / Basket) already happened while we were scrolling.
+            // Abort if a newer explicit copy or privacy/source setting change happened while we were scrolling.
             guard self.deliveryGeneration == myDeliveryGen else { return }
+            if self.privacyPolicyVersion != startPrivacyVer {
+                self.showOverlayFlash(
+                    title: "隐私或数据源设置已变更",
+                    subtitle: "已中止本次旧抓取交付，未修改剪贴板，请重试",
+                    style: .warning,
+                    durationSeconds: 2.6
+                )
+                return
+            }
 
             let hasArchiveUpgrade: Bool = {
                 if mergedAll.count != stored.count { return true }
@@ -688,12 +741,13 @@ final class AppState: ObservableObject {
                 return false
             }()
 
-            // Persist named chats (epoch-checked so a mid-grab delete/exclude can NEVER resurrect them);
-            // keep untitled fallback captures ephemeral (`exports/<unique>.md`) so distinct contacts never collide.
+            // Persist named chats (epoch- and forget-checked using canonical sessionKey/raw title so a delete/exclude
+            // during bottom-seek or backfill can NEVER resurrect them); keep untitled fallback captures ephemeral.
             var savedFileURL: URL? = nil
-            let epochNow = await self.archiveCoordinator.currentEpoch(forTitle: displayTitle)
-            let deletedOrExcludedMidGrab = (!usedFallbackTitle && epochNow != backfill.initialEpoch)
-                || self.isExcludedTitle(displayTitle)
+            let epochNow = await self.archiveCoordinator.currentEpoch(forTitle: title, sessionKey: summary?.sessionKey)
+            let deletedOrExcludedMidGrab = backfill.wasForgottenDuringCapture
+                || (!usedFallbackTitle && epochNow != backfill.initialEpoch)
+                || self.settings.isSessionExcluded(title: title, sessionKey: summary?.sessionKey)
 
             if usedFallbackTitle {
                 if asFileRef {
@@ -731,10 +785,11 @@ final class AppState: ObservableObject {
                 savedFileURL = summary.fileURL
             } else {
                 let draft = ChatSessionDraft(
-                    title: displayTitle,
+                    title: title,
                     isGroup: backfill.isGroup || (summary?.isGroup ?? false),
                     source: .ambientOCR,
-                    messages: mergedAll
+                    messages: mergedAll,
+                    sessionKey: summary?.sessionKey ?? MarkdownExporter.computeSessionKey(forRawTitle: title)
                 )
                 savedFileURL = try? await self.archiveCoordinator.exportExplicit(
                     draft: draft,
@@ -903,12 +958,16 @@ final class AppState: ObservableObject {
     ) {
         deliveryGeneration &+= 1
         let myDeliveryGen = deliveryGeneration
+        let startPrivacyVer = privacyPolicyVersion
         let effectiveScope = scope ?? settings.quickCopyScope
         let useFileRef = forceFileRef || (settings.clipboardOutputMode == .codexFileRef && scope == nil)
 
         if useFileRef {
-            // Fail closed on redaction: never hand Agent a file that does not provably satisfy ALL currently enabled categories.
-            let safeToLinkLocalFile = summary.origin == .localArchive
+            // For date-bounded scopes (.today / .last7Days), NEVER hand out an entire full-history file when
+            // the requested date window has 0 matching messages — always verify & materialize scoped messages!
+            let isDateBounded = (effectiveScope == .today || effectiveScope == .last7Days)
+            let safeToLinkLocalFile = !isDateBounded
+                && summary.origin == .localArchive
                 && FileManager.default.fileExists(atPath: summary.fileURL.path)
                 && summary.satisfiesRedaction(settings.defaultRedaction)
             if safeToLinkLocalFile {
@@ -929,27 +988,78 @@ final class AppState: ObservableObject {
             let snapshot = settings
             let repo = unifiedRepository
             Task { [weak self] in
-                let fileURL = await Task.detached(priority: .userInitiated) {
-                    Self.materializeSession(summary, settings: snapshot, repository: repo)
+                enum MaterializeOutcome: Sendable {
+                    case ready(URL)
+                    case emptyForScope
+                    case failed
+                }
+                let outcome = await Task.detached(priority: .userInitiated) { () -> MaterializeOutcome in
+                    if isDateBounded {
+                        let scopedMsgs = repo.loadMessages(for: summary, settings: snapshot, scope: effectiveScope)
+                            .filter { !$0.isGapMarker }
+                        if scopedMsgs.isEmpty {
+                            let anyMsgs = repo.loadMessages(for: summary, settings: snapshot, scope: .all)
+                                .filter { !$0.isGapMarker }
+                            return anyMsgs.isEmpty ? .failed : .emptyForScope
+                        }
+                        let draft = ChatSessionDraft(
+                            title: summary.title,
+                            isGroup: summary.isGroup,
+                            source: summary.source,
+                            messages: scopedMsgs,
+                            sourceDetail: effectiveScope.displayLabel
+                        )
+                        guard let url = Self.materializeEphemeralExport(
+                            draft: draft,
+                            exportRoot: snapshot.exportDirectoryURL,
+                            redaction: snapshot.defaultRedaction,
+                            uniqueSuffix: true
+                        ) else {
+                            return .failed
+                        }
+                        return .ready(url)
+                    }
+                    guard let fileURL = Self.materializeSession(summary, settings: snapshot, repository: repo) else {
+                        return .failed
+                    }
+                    return .ready(fileURL)
                 }.value
                 guard let self, self.deliveryGeneration == myDeliveryGen else { return }
-                guard let fileURL else {
+                guard self.privacyPolicyVersion == startPrivacyVer else {
+                    self.showOverlayFlash(title: "隐私或数据源设置已变更", subtitle: "已中止旧复制任务，请重试", style: .warning)
+                    return
+                }
+                switch outcome {
+                case .emptyForScope:
+                    let title = "「\(summary.title)」在\(effectiveScope.displayLabel)内暂无消息"
+                    self.showToast(title, isError: false)
+                    self.showOverlayFlash(
+                        title: title,
+                        subtitle: "未修改剪贴板，可切换为「30 条」或「全部」后再复制",
+                        style: .warning,
+                        durationSeconds: 2.6
+                    )
+                    return
+                case .failed:
                     self.showToast("无法读取「\(summary.title)」", isError: true)
                     self.showOverlayFlash(title: "无法读取「\(summary.title)」", subtitle: "该来源暂时没有可读消息", isError: true)
                     return
+                case let .ready(fileURL):
+                    let ref = CodexDeliveryHelper.codexReference(for: fileURL)
+                    guard self.copyToPasteboard(ref) else {
+                        self.showOverlayFlash(title: "写入剪贴板失败", subtitle: "未能复制 @路径，请重试", isError: true)
+                        return
+                    }
+                    self.playSuccessSoundIfEnabled()
+                    self.showToast("已生成并复制 \(ref) 给 Agent")
+                    self.showOverlayFlash(
+                        title: "已复制 @路径「\(summary.title)」",
+                        subtitle: isDateBounded
+                            ? "已导出\(effectiveScope.displayLabel)范围 Markdown，直接 ⌘V"
+                            : "已从\(summary.origin.displayName)生成本地 Markdown，直接 ⌘V",
+                        isError: false
+                    )
                 }
-                let ref = CodexDeliveryHelper.codexReference(for: fileURL)
-                guard self.copyToPasteboard(ref) else {
-                    self.showOverlayFlash(title: "写入剪贴板失败", subtitle: "未能复制 @路径，请重试", isError: true)
-                    return
-                }
-                self.playSuccessSoundIfEnabled()
-                self.showToast("已生成并复制 \(ref) 给 Agent")
-                self.showOverlayFlash(
-                    title: "已复制 @路径「\(summary.title)」",
-                    subtitle: "已从\(summary.origin.displayName)生成本地 Markdown，直接 ⌘V",
-                    isError: false
-                )
             }
             return
         }
@@ -989,6 +1099,10 @@ final class AppState: ObservableObject {
                 return .loaded(text: bundle.text, count: msgs.count)
             }.value
             guard let self, self.deliveryGeneration == myDeliveryGen else { return }
+            guard self.privacyPolicyVersion == startPrivacyVer else {
+                self.showOverlayFlash(title: "隐私或数据源设置已变更", subtitle: "已中止旧复制任务，请重试", style: .warning)
+                return
+            }
             switch outcome {
             case .emptyForScope:
                 let title = "「\(summary.title)」在\(effectiveScope.displayLabel)内暂无消息"
@@ -1022,6 +1136,9 @@ final class AppState: ObservableObject {
 
     /// Explicit, menu-only action: copies the bundle as a fallback, then opens the chat in Codex via `codex://`.
     func openChatInCodexDeepLink(_ summary: ExportedChatSummary, scope: CopyMessageScope? = nil) {
+        deliveryGeneration &+= 1
+        let myDeliveryGen = deliveryGeneration
+        let startPrivacyVer = privacyPolicyVersion
         let effectiveScope = scope ?? settings.quickCopyScope
         let snapshot = settings
         let repo = unifiedRepository
@@ -1047,12 +1164,19 @@ final class AppState: ObservableObject {
                 )
                 return (fileURL, bundle.text)
             }.value
-            guard let self else { return }
+            guard let self, self.deliveryGeneration == myDeliveryGen else { return }
+            guard self.privacyPolicyVersion == startPrivacyVer else {
+                self.showOverlayFlash(title: "隐私或数据源设置已变更", subtitle: "已中止旧发送任务，请重试", style: .warning)
+                return
+            }
             guard let result else {
                 self.showOverlayFlash(title: "无法读取「\(summary.title)」", subtitle: "未打开 Codex", isError: true)
                 return
             }
-            self.copyToPasteboard(result.text)
+            guard self.copyToPasteboard(result.text) else {
+                self.showOverlayFlash(title: "写入剪贴板失败", subtitle: "未打开 Codex，请重试", isError: true)
+                return
+            }
             self.openCodexDeepLink(fileURL: result.fileURL, bundleText: result.text, title: summary.title)
         }
     }
@@ -1080,11 +1204,18 @@ final class AppState: ObservableObject {
         var next = settings
         let norm = TextSanitizer.normalizeTitle(summary.title).lowercased()
         let slug = summary.fileURL.deletingPathExtension().lastPathComponent
-        if !next.excludedTitles.contains(where: { TextSanitizer.normalizeTitle($0).lowercased() == norm }) {
+        let effectiveSessionKey = summary.sessionKey ?? MarkdownExporter.computeSessionKey(forRawTitle: summary.title)
+        if !effectiveSessionKey.isEmpty && !next.excludedSessionKeys.contains(effectiveSessionKey) {
+            next.excludedSessionKeys.append(effectiveSessionKey)
+        }
+        // Only add raw/non-placeholder titles to `excludedTitles` so blocking one redacted `[EMAIL_1]`
+        // archive does NOT accidentally block every unrelated `[EMAIL_1]` contact via placeholder string!
+        let isPlaceholderTitle = summary.title.contains("[") && summary.title.contains("_")
+        if !isPlaceholderTitle,
+           !next.excludedTitles.contains(where: { TextSanitizer.normalizeTitle($0).lowercased() == norm }) {
             next.excludedTitles.append(summary.title)
         }
-        // Also record the canonical filename slug in case `summary.title` was previously redacted.
-        if summary.origin == .localArchive,
+        if !isPlaceholderTitle, summary.origin == .localArchive,
            !next.excludedTitles.contains(where: { TextSanitizer.safeFileSlug(for: $0).lowercased() == slug.lowercased() }) {
             next.excludedTitles.append(slug)
         }
@@ -1101,7 +1232,7 @@ final class AppState: ObservableObject {
                         title: summary.title,
                         fileURL: summary.fileURL,
                         in: root,
-                        sessionKey: summary.sessionKey,
+                        sessionKey: effectiveSessionKey,
                         moveToTrash: true
                     )
                     self?.refreshExportedChatsAsync()
@@ -1111,22 +1242,15 @@ final class AppState: ObservableObject {
                     self?.showToast("已屏蔽「\(summary.title)」，但移到废纸篓失败：\(error.localizedDescription)", isError: true)
                 }
             } else {
-                _ = await coord.invalidate(title: summary.title, sessionKey: summary.sessionKey)
+                _ = await coord.invalidate(title: summary.title, sessionKey: effectiveSessionKey)
                 self?.refreshExportedChatsAsync()
                 self?.showToast("已屏蔽「\(summary.title)」，后续不再收录（已保留历史文件）")
             }
         }
     }
 
-    private func isExcludedTitle(_ title: String) -> Bool {
-        let norm = TextSanitizer.normalizeTitle(title).lowercased()
-        let slug = TextSanitizer.safeFileSlug(for: title).lowercased()
-        guard !norm.isEmpty else { return false }
-        return settings.excludedTitles.contains { entry in
-            let entryNorm = TextSanitizer.normalizeTitle(entry).lowercased()
-            let entrySlug = TextSanitizer.safeFileSlug(for: entry).lowercased()
-            return (!entryNorm.isEmpty && entryNorm == norm) || (!entrySlug.isEmpty && entrySlug == slug)
-        }
+    private func isExcludedTitle(_ title: String, sessionKey: String? = nil) -> Bool {
+        settings.isSessionExcluded(title: title, sessionKey: sessionKey)
     }
 
     // MARK: - Secondary Zero-Permission Import (Clipboard Clean / File Drop)
@@ -1167,11 +1291,7 @@ final class AppState: ObservableObject {
         guard !urls.isEmpty, !isImportingFiles else { return }
         isImportingFiles = true
         let selfNames = settings.selfNames
-        let exportRoot = settings.exportDirectoryURL
-        let defaultRedaction = settings.defaultRedaction
-        let mergeExisting = settings.mergeExistingSession
-        let pushRawMemory = settings.rawMemorySyncEnabled
-        let rawMemoryEndpoint = settings.rawMemoryEndpoint
+        let startPrivacyVer = privacyPolicyVersion
         let coord = archiveCoordinator
 
         Task { [weak self] in
@@ -1182,6 +1302,23 @@ final class AppState: ObservableObject {
                     let bgParser = ClipboardAndFileParser()
                     return try bgParser.parseFiles(at: urls, selfNames: selfNames)
                 }.value
+
+                guard self.privacyPolicyVersion == startPrivacyVer else {
+                    self.showOverlayFlash(
+                        title: "隐私或目录设置已变更",
+                        subtitle: "已中止本次导入，未写入归档或剪贴板，请重试",
+                        style: .warning,
+                        durationSeconds: 2.6
+                    )
+                    return
+                }
+
+                let liveSettings = self.settings
+                let exportRoot = liveSettings.exportDirectoryURL
+                let defaultRedaction = liveSettings.defaultRedaction
+                let mergeExisting = liveSettings.mergeExistingSession
+                let pushRawMemory = liveSettings.rawMemorySyncEnabled
+                let rawMemoryEndpoint = liveSettings.rawMemoryEndpoint
 
                 if drafts.count == 1, let single = drafts.first {
                     self.onClosePopover?()
@@ -1203,14 +1340,18 @@ final class AppState: ObservableObject {
                 }
 
                 self.refreshExportedChatsAsync()
+                self.deliveryGeneration &+= 1
                 let indexURL = exportRoot.appendingPathComponent("INDEX.md")
                 let ref = CodexDeliveryHelper.codexReference(for: indexURL)
-                self.copyToPasteboard(ref)
+                guard self.copyToPasteboard(ref) else {
+                    self.showOverlayFlash(title: "已导入会话，但写入剪贴板失败", subtitle: "可稍后从菜单复制 @INDEX.md", isError: true)
+                    return
+                }
                 self.playSuccessSoundIfEnabled()
                 self.showToast("已导入 \(drafts.count) 个会话（+\(totalAdded) 条），已复制 \(ref)")
                 self.showOverlayFlash(
                     title: "已导入 \(drafts.count) 个微信会话",
-                    subtitle: "已复制索引 \(ref) — 直接粘进 Codex",
+                    subtitle: "已复制索引 \(ref) — 直接粘进 Agent",
                     isError: false
                 )
             } catch {
@@ -1239,6 +1380,9 @@ final class AppState: ObservableObject {
     }
 
     private func exportAndCopyDraftAsync(_ draft: ChatSessionDraft) {
+        deliveryGeneration &+= 1
+        let myDeliveryGen = deliveryGeneration
+        let startPrivacyVer = privacyPolicyVersion
         let coord = archiveCoordinator
         let root = settings.exportDirectoryURL
         let redaction = settings.defaultRedaction
@@ -1263,12 +1407,24 @@ final class AppState: ObservableObject {
                     pushRawMemory: pushRaw,
                     rawMemoryEndpoint: endpoint
                 )
+                guard self.deliveryGeneration == myDeliveryGen, self.privacyPolicyVersion == startPrivacyVer else {
+                    self.refreshExportedChatsAsync()
+                    return
+                }
                 if outputMode == .codexFileRef {
                     let ref = CodexDeliveryHelper.codexReference(for: result.summary.fileURL)
-                    self.copyToPasteboard(ref)
-                    self.showOverlayFlash(title: "已导入「\(draft.title)」", subtitle: "已复制 \(ref) — 直接粘进 Codex", isError: false)
+                    guard self.copyToPasteboard(ref) else {
+                        self.showOverlayFlash(title: "已导入，但写入剪贴板失败", subtitle: "请重试复制 @路径", isError: true)
+                        self.refreshExportedChatsAsync()
+                        return
+                    }
+                    self.showOverlayFlash(title: "已导入「\(draft.title)」", subtitle: "已复制 \(ref) — 直接粘进 Agent", isError: false)
                 } else {
-                    self.copyToPasteboard(bundle.text)
+                    guard self.copyToPasteboard(bundle.text) else {
+                        self.showOverlayFlash(title: "已导入，但写入剪贴板失败", subtitle: "请重试复制正文", isError: true)
+                        self.refreshExportedChatsAsync()
+                        return
+                    }
                     self.showOverlayFlash(title: "已复制 \(draft.nonGapMessageCount) 条「\(draft.title)」", subtitle: "直接 ⌘V 粘贴给 Agent", isError: false)
                 }
                 self.playSuccessSoundIfEnabled()
@@ -1403,6 +1559,8 @@ final class AppState: ObservableObject {
     }
 
     func copyCodexIndexReference() {
+        deliveryGeneration &+= 1
+        let myDeliveryGen = deliveryGeneration
         let root = settings.exportDirectoryURL
         let indexURL = root.appendingPathComponent("INDEX.md")
         let coord = archiveCoordinator
@@ -1410,7 +1568,7 @@ final class AppState: ObservableObject {
             if !FileManager.default.fileExists(atPath: indexURL.path) {
                 try? await coord.rebuildIndex(in: root)
             }
-            guard let self else { return }
+            guard let self, self.deliveryGeneration == myDeliveryGen else { return }
             guard FileManager.default.fileExists(atPath: indexURL.path) else {
                 self.showToast("无法生成总索引 INDEX.md，未修改剪贴板", isError: true)
                 self.showOverlayFlash(title: "总索引生成失败", subtitle: "请检查归档目录写入权限", isError: true)
@@ -1830,7 +1988,6 @@ final class AppState: ObservableObject {
         }
     }
 
-    @discardableResult
     private func copyToPasteboard(_ text: String) -> Bool {
         let pb = NSPasteboard.general
         pb.clearContents()
@@ -2050,6 +2207,9 @@ extension AppState {
     /// archives to `~/RawContext/WeChat/chats/<slug>.md` first so the clipboard ALWAYS carries
     /// both the `@file` address AND the clean text + `@attachments`, without stealing focus.
     private func handleShareCopyToCodex(_ parsed: ParsedNativeForward) {
+        deliveryGeneration &+= 1
+        let myDeliveryGen = deliveryGeneration
+        let startPrivacyVer = privacyPolicyVersion
         let title = parsed.title
         let messages = parsed.messages.filter { !$0.isGapMarker }
         let attachmentURLs = parsed.attachments.map(\.fileURL)
@@ -2065,6 +2225,7 @@ extension AppState {
                 savedFileURL = try? await self.archiveDraft(draft).summary.fileURL
                 self.refreshExportedChatsAsync()
             }
+            guard self.deliveryGeneration == myDeliveryGen, self.privacyPolicyVersion == startPrivacyVer else { return }
             let bundle = CodexDeliveryHelper.formatClipboardBundle(
                 title: title,
                 messages: messages,
@@ -2072,7 +2233,10 @@ extension AppState {
                 archiveFileURL: savedFileURL,
                 redaction: redaction
             )
-            self.copyToPasteboard(bundle.text)
+            guard self.copyToPasteboard(bundle.text) else {
+                self.showOverlayFlash(title: "写入剪贴板失败", subtitle: "转发内容已归档，请从主面板重试复制", isError: true)
+                return
+            }
             self.playSuccessSoundIfEnabled()
 
             self.showOverlayFlash(
@@ -2116,7 +2280,12 @@ extension AppState {
             redaction: settings.defaultRedaction
         )
         // Fail-safe: content is on the clipboard even if the user dismisses the picker.
-        copyToPasteboard(bundle.text)
+        deliveryGeneration &+= 1
+        let startPrivacyVer = privacyPolicyVersion
+        let copiedFallback = copyToPasteboard(bundle.text)
+        if !copiedFallback {
+            showOverlayFlash(title: "写入剪贴板失败", subtitle: "场景选择器仍已打开，选择场景时会重新复制", style: .warning, durationSeconds: 2.2)
+        }
 
         let shouldArchive = !messages.isEmpty && !isExcludedTitle(parsed.title)
         let draft = Self.shareDraft(from: parsed)
@@ -2127,6 +2296,7 @@ extension AppState {
                 fileURL = try? await self.archiveDraft(draft).summary.fileURL
                 self.refreshExportedChatsAsync()
             }
+            guard self.privacyPolicyVersion == startPrivacyVer else { return }
             self.pendingSceneForward = PendingSceneForward(
                 id: incoming.manifest.batchID,
                 title: parsed.title,
@@ -2265,14 +2435,17 @@ extension AppState {
         }
 
         if mode == .copyText {
-            // Instant path: clipboard + toast first, archive in the background.
-            copyToPasteboard(preset.composePrompt(for: bundle.text))
+            deliveryGeneration &+= 1
+            guard copyToPasteboard(preset.composePrompt(for: bundle.text)) else {
+                showOverlayFlash(title: "写入剪贴板失败", subtitle: "已收集的批次仍保留，请重试", isError: true)
+                return
+            }
             playSuccessSoundIfEnabled()
             showOverlayFlash(
                 title: headline,
                 subtitle: preset.id == ScenePreset.plainID
-                    ? "已写入剪贴板并沉淀到 Context，直接 ⌘V 给 Codex"
-                    : "已带「\(preset.name)」场景写入剪贴板，直接 ⌘V 给 Codex",
+                    ? "已写入剪贴板，直接 ⌘V 给 Agent"
+                    : "已带「\(preset.name)」场景写入剪贴板，直接 ⌘V 给 Agent",
                 isError: false,
                 durationSeconds: 2.2
             )
@@ -2282,7 +2455,12 @@ extension AppState {
         }
 
         // Clipboard fallback first so nothing is lost even if archiving fails.
-        copyToPasteboard(preset.composePrompt(for: bundle.text))
+        deliveryGeneration &+= 1
+        let myDeliveryGen = deliveryGeneration
+        guard copyToPasteboard(preset.composePrompt(for: bundle.text)) else {
+            showOverlayFlash(title: "写入剪贴板失败", subtitle: "已收集的批次仍保留，请重试", isError: true)
+            return
+        }
         Task { [weak self] in
             guard let self else { return }
             var fileURL: URL? = nil
@@ -2294,18 +2472,22 @@ extension AppState {
                     return
                 }
             }
+            guard self.deliveryGeneration == myDeliveryGen else { return }
             switch mode {
             case .copyText:
                 break
             case .copyFileRef:
                 if let fileURL {
                     let payload = Self.fileRefPayload(fileURL: fileURL, attachments: attachmentURLs)
-                    self.copyToPasteboard(preset.composePrompt(for: payload))
+                    guard self.copyToPasteboard(preset.composePrompt(for: payload)) else {
+                        self.showOverlayFlash(title: "写入剪贴板失败", subtitle: "已保留批次，请重试", isError: true)
+                        return
+                    }
                 }
                 self.playSuccessSoundIfEnabled()
                 self.showOverlayFlash(
                     title: headline,
-                    subtitle: fileURL != nil ? "已复制 @路径，直接 ⌘V 给 Codex" : "未归档（屏蔽名单），已复制正文",
+                    subtitle: fileURL != nil ? "已复制 @路径，直接 ⌘V 给 Agent" : "未归档（屏蔽名单），已复制正文",
                     isError: false,
                     durationSeconds: 2.2
                 )
@@ -2340,7 +2522,11 @@ extension AppState {
         } else {
             clipboardBody = pending.bundleText
         }
-        copyToPasteboard(preset.composePrompt(for: clipboardBody))
+        deliveryGeneration &+= 1
+        guard copyToPasteboard(preset.composePrompt(for: clipboardBody)) else {
+            showOverlayFlash(title: "写入剪贴板失败", subtitle: "请重试场景复制", isError: true)
+            return
+        }
 
         let headline = "「\(pending.title)」· \(Self.countLabel(pending.messageCount, attachments: pending.attachmentCount))"
         if openInCodex {
@@ -2462,8 +2648,10 @@ extension AppState {
                 if changed { states = Self.queryShareSlotStatuses(manager: manager) }
                 return (count, states)
             }.value
-            guard let self, generation == self.shareSlotRefreshGeneration else { return }
+            guard let self else { return }
+            // ALWAYS clear `isUpdatingShareSlots` even if a concurrent refresh bumped `shareSlotRefreshGeneration`!
             self.isUpdatingShareSlots = false
+            guard generation == self.shareSlotRefreshGeneration else { return }
             self.shareSlotStatuses = statuses
             let enabled = statuses.filter { $0.state == .enabled }.count
             if registered == 0 && statuses.allSatisfy({ $0.state == .notRegistered }) {

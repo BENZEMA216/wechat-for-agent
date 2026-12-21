@@ -158,11 +158,16 @@ public final class UnifiedWeChatRepository: Sendable {
     }
 
     /// Exact session lookup (NEVER substring-matches unrelated chats like `"项目"` -> `"项目组"`).
-    /// Used by automated capture / live backfill / merge flows where fuzzy matching would cross-contaminate chats.
+    /// Checks opaque `sessionKey` FIRST so looking up a raw title finds its exact redacted archive
+    /// without ever crossing into a distinct sibling redacted archive (e.g. two `[EMAIL_1]` files).
     public func findSessionExact(matchingTitle title: String, settings: AppSettings) -> ExportedChatSummary? {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let all = listSessions(settings: settings)
+        let computedSessionKey = MarkdownExporter.computeSessionKey(forRawTitle: trimmed)
+        if let bySessionKey = all.first(where: { $0.sessionKey == computedSessionKey }) {
+            return bySessionKey
+        }
         let lower = trimmed.lowercased()
         let targetKey = Self.sessionMergeKey(for: trimmed)
         let targetNormLower = targetKey.lowercased()
@@ -199,14 +204,16 @@ public final class UnifiedWeChatRepository: Sendable {
         sinceDays: Int? = nil,
         limit: Int? = nil
     ) -> [ChatMessage] {
+        let targetSummaryKey = Self.sessionMergeKey(for: summary)
         let targetKey = Self.sessionMergeKey(for: summary.title)
+        let isRedactedPlaceholderTitle = summary.title.contains("[") && summary.title.contains("_")
         let exporter = MarkdownExporter()
         var batches: [[ChatMessage]] = []
         var loadedLocalFiles: Set<String> = []
 
-        // 1. Local archive matches
+        // 1. Local archive matches (match by opaque sessionKey when present, NEVER mixing distinct redacted archives!)
         let localSummaries = exporter.listExportedChats(in: settings.exportDirectoryURL)
-        for local in localSummaries where Self.sessionMergeKey(for: local.title) == targetKey {
+        for local in localSummaries where Self.sessionMergeKey(for: local) == targetSummaryKey {
             if let draft = exporter.loadDraft(fromArchivedFile: local.fileURL) {
                 loadedLocalFiles.insert(local.fileURL.standardizedFileURL.path)
                 batches.append(draft.messages.filter { !$0.isGapMarker })
@@ -221,8 +228,8 @@ public final class UnifiedWeChatRepository: Sendable {
             }
         }
 
-        // 2. Raw Memory Hub matches (strictly read-only & fail-closed on local_only)
-        if settings.rawMemoryHubEnabled {
+        // 2. Raw Memory Hub matches (skip cross-matching by placeholder title like `[EMAIL_1]`)
+        if settings.rawMemoryHubEnabled && !isRedactedPlaceholderTitle {
             let reader = RawMemoryHubReader(databasePath: settings.rawMemoryHubPath)
             if reader.isAvailable() {
                 let hubTitle = (summary.origin == .rawMemoryHub ? (summary.externalKey ?? summary.title) : summary.title)
@@ -239,9 +246,9 @@ public final class UnifiedWeChatRepository: Sendable {
             }
         }
 
-        // 3. External folder matches
+        // 3. External folder matches (skip cross-matching by placeholder title like `[EMAIL_1]`)
         var loadedExternalFiles: Set<String> = []
-        if !settings.externalSourceDirs.isEmpty {
+        if !settings.externalSourceDirs.isEmpty && !isRedactedPlaceholderTitle {
             let scanner = ExternalSourceScanner()
             let externalSummaries = scanner.listSessions(
                 in: settings.externalSourceDirs,
@@ -270,7 +277,7 @@ public final class UnifiedWeChatRepository: Sendable {
 
         var merged = Self.mergeAndDeduplicateMessages(batches: batches)
 
-        // Apply sinceDays filter
+        // Apply sinceDays filter (fail closed: never leak undated rows into a bounded date window)
         if let sinceDays, sinceDays > 0 {
             let cutoffDate = Date().addingTimeInterval(-Double(sinceDays) * 86_400.0)
             let cutoffMs = Int64(cutoffDate.timeIntervalSince1970 * 1000.0)
@@ -278,7 +285,7 @@ public final class UnifiedWeChatRepository: Sendable {
                 if let ts = Self.effectiveTimestampMs(for: msg) {
                     return ts >= cutoffMs
                 }
-                return summary.exportedAt >= cutoffDate
+                return false
             }
         }
 
@@ -419,11 +426,17 @@ public final class UnifiedWeChatRepository: Sendable {
             }
         }
 
-        // Deduplicate cross-source hits cleanly
+        // Deduplicate cross-source hits cleanly while preserving multiple genuine occurrences within the SAME file!
+        var seenOccurrenceCountByFileAndKey: [String: Int] = [:]
         var dedupedByKey: [String: ChatSearchHit] = [:]
         var dedupOrder: [String] = []
         for hit in allHits {
-            let key = Self.hitDedupKey(hit)
+            let baseKey = Self.hitDedupKey(hit)
+            let sourceID = "\(hit.origin.rawValue)|\(hit.fileURL?.standardizedFileURL.path ?? hit.chatTitle)"
+            let occLookup = "\(sourceID)|\(baseKey)"
+            let occIndex = seenOccurrenceCountByFileAndKey[occLookup, default: 0]
+            seenOccurrenceCountByFileAndKey[occLookup] = occIndex + 1
+            let key = "\(baseKey)#\(occIndex)"
             if let existing = dedupedByKey[key] {
                 if Self.shouldPreferHit(hit, over: existing) {
                     dedupedByKey[key] = hit
@@ -475,13 +488,13 @@ public final class UnifiedWeChatRepository: Sendable {
 
         var unifiedKeys = Set<String>()
         for s in localSessions {
-            unifiedKeys.insert(Self.sessionMergeKey(for: s.title))
+            unifiedKeys.insert(Self.sessionMergeKey(for: s))
         }
         for title in hubSessionTitles {
             unifiedKeys.insert(Self.sessionMergeKey(for: title))
         }
         for s in externalSessions {
-            unifiedKeys.insert(Self.sessionMergeKey(for: s.title))
+            unifiedKeys.insert(Self.sessionMergeKey(for: s))
         }
 
         return RepositoryStatus(
@@ -511,7 +524,7 @@ public final class UnifiedWeChatRepository: Sendable {
     ) -> [ExportedChatSummary] {
         var groups: [String: [ExportedChatSummary]] = [:]
         for item in local + hub + external {
-            let key = Self.sessionMergeKey(for: item.title)
+            let key = Self.sessionMergeKey(for: item)
             groups[key, default: []].append(item)
         }
 
@@ -563,9 +576,22 @@ public final class UnifiedWeChatRepository: Sendable {
         }
     }
 
+    private static func sessionMergeKey(for summary: ExportedChatSummary) -> String {
+        if let sk = summary.sessionKey, !sk.isEmpty {
+            return "skey:\(sk)"
+        }
+        // Legacy redacted archive without `session_key`: keep isolated by file path so distinct
+        // redacted contacts (`[EMAIL_1]`) NEVER merge together.
+        if summary.title.contains("[") && summary.title.contains("_") {
+            return "file:\(summary.fileURL.standardizedFileURL.path)"
+        }
+        return sessionMergeKey(for: summary.title)
+    }
+
     private static func sessionMergeKey(for title: String) -> String {
         let norm = TextSanitizer.normalizeTitle(title)
-        return norm.isEmpty ? TextSanitizer.singleLine(title) : norm
+        let canon = norm.isEmpty ? TextSanitizer.singleLine(title) : norm
+        return "skey:\(MarkdownExporter.computeSessionKey(forRawTitle: canon))"
     }
 
     private static func chatMatchesFilter(_ chatTitle: String, filter: String) -> Bool {
@@ -597,7 +623,8 @@ public final class UnifiedWeChatRepository: Sendable {
             if let cutoffMs {
                 if let ts = effectiveTimestampMs(for: msg) {
                     if ts < cutoffMs { continue }
-                } else if let cutoffDate, sessionExportedAt < cutoffDate {
+                } else {
+                    // Fail closed: undated messages must not leak into `--since` date windows.
                     continue
                 }
             }

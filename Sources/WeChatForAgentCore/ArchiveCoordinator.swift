@@ -23,15 +23,18 @@ public actor ArchiveCoordinator {
 
     private func epochKeys(forTitle title: String, sessionKey: String? = nil) -> [String] {
         var keys: [String] = []
-        let slug = TextSanitizer.safeFileSlug(for: title).lowercased()
-        if !slug.isEmpty { keys.append("slug:\(slug)") }
-        let norm = TextSanitizer.normalizeTitle(title)
-        let canon = norm.isEmpty ? TextSanitizer.singleLine(title) : norm
-        if !canon.isEmpty {
-            keys.append("canon:\(TextSanitizer.sha256Prefix(canon, length: 16))")
-        }
+        // Always include ONE unified canonical `skey:` namespace so invalidating a redacted summary
+        // via its `sessionKey` advances the EXACT same epoch checked by raw-title ambient/explicit writes!
         if let sessionKey, !sessionKey.isEmpty {
             keys.append("skey:\(sessionKey)")
+        }
+        let computedKey = MarkdownExporter.computeSessionKey(forRawTitle: title)
+        if !computedKey.isEmpty {
+            keys.append("skey:\(computedKey)")
+        }
+        let slug = TextSanitizer.safeFileSlug(for: title).lowercased()
+        if !slug.isEmpty && !title.contains("[") {
+            keys.append("slug:\(slug)")
         }
         return Array(Set(keys))
     }
@@ -95,7 +98,7 @@ public actor ArchiveCoordinator {
         rawMemoryEndpoint: String,
         expectedEpoch: UInt64? = nil
     ) throws -> ExportResult {
-        if let expectedEpoch, currentEpoch(forTitle: draft.title) != expectedEpoch {
+        if let expectedEpoch, currentEpoch(forTitle: draft.title, sessionKey: draft.sessionKey) != expectedEpoch {
             throw CoordinatorError.staleSessionEpoch
         }
         let result = try exporter.export(
@@ -134,9 +137,15 @@ public actor ArchiveCoordinator {
     ) throws {
         _ = invalidate(title: title, sessionKey: sessionKey)
         if moveToTrash {
+            // Enforce identical chats/ confinement + .md check as `deleteExportedChat` before trashing!
+            let stdRoot = rootDir.standardizedFileURL.resolvingSymlinksInPath().path
+            let stdFile = fileURL.standardizedFileURL.resolvingSymlinksInPath().path
+            guard stdFile.hasPrefix(stdRoot + "/chats/"), fileURL.pathExtension.lowercased() == "md" else {
+                throw MarkdownExporter.ExportError.invalidTargetPath
+            }
             let fm = FileManager.default
-            if fm.fileExists(atPath: fileURL.path) {
-                try fm.trashItem(at: fileURL, resultingItemURL: nil)
+            if fm.fileExists(atPath: stdFile) {
+                try fm.trashItem(at: URL(fileURLWithPath: stdFile), resultingItemURL: nil)
             }
             try exporter.rebuildIndex(in: rootDir)
         } else {

@@ -156,6 +156,7 @@ public struct CodexDeliveryHelper: Sendable {
         for msg in processed.messages {
             if msg.isGapMarker {
                 lines.append("…（此处省略部分消息）…")
+                lastTime = nil
                 continue
             }
             if let t = msg.timeLabel, !t.isEmpty, t != lastTime {

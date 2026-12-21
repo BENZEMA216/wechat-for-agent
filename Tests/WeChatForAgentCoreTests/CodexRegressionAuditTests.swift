@@ -390,4 +390,160 @@ final class CodexRegressionAuditTests: XCTestCase {
         )
         XCTAssertFalse(bundle.text.contains("13800138000"), "Redacted bundle must not leak PII inside attachment filenames")
     }
+
+    // MARK: 11. Concurrent corrupt-settings recovery, redacted-key repository isolation, unified exclusion/epoch & P1 invariants
+
+    func testConcurrentCorruptSettingsZeroPermissiveRaceAndRedactedSessionIsolation() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // A) 64 concurrent loads on a corrupt settings.json MUST produce 0 permissive fallbacks!
+        let settingsURL = dir.appendingPathComponent("settings.json")
+        try Data("{corrupt".utf8).write(to: settingsURL)
+        let results: [AppSettings] = await withTaskGroup(of: AppSettings.self) { group in
+            for _ in 0..<64 {
+                group.addTask {
+                    SettingsStore(fileURL: settingsURL).load()
+                }
+            }
+            var out: [AppSettings] = []
+            for await r in group { out.append(r) }
+            return out
+        }
+        XCTAssertEqual(results.count, 64)
+        for s in results {
+            XCTAssertTrue(s.defaultRedaction.enabled, "Concurrent corrupt load MUST never drop to unredacted default")
+            XCTAssertFalse(s.ambientEnabled, "Concurrent corrupt load MUST never enable ambient capture")
+        }
+
+        // B) Two redacted email archives MUST remain completely isolated in UnifiedWeChatRepository
+        let archiveDir = dir.appendingPathComponent("archive", isDirectory: true)
+        let exporter = MarkdownExporter()
+        let resA = try exporter.export(
+            draft: ChatSessionDraft(
+                title: "alice@example.com",
+                isGroup: false,
+                source: .ambientOCR,
+                messages: [ChatMessage(sender: "Alice", side: .peer, text: "A 独有消息", timeLabel: "2026-12-22 01:00")]
+            ),
+            to: archiveDir,
+            redaction: .allEnabled,
+            mergeExisting: true
+        )
+        let resB = try exporter.export(
+            draft: ChatSessionDraft(
+                title: "bob@example.com",
+                isGroup: false,
+                source: .ambientOCR,
+                messages: [ChatMessage(sender: "Bob", side: .peer, text: "B 独有消息", timeLabel: "2026-12-22 01:05")]
+            ),
+            to: archiveDir,
+            redaction: .allEnabled,
+            mergeExisting: true
+        )
+        var repoSettings = AppSettings()
+        repoSettings.exportDirectoryPath = archiveDir.path
+        repoSettings.rawMemoryHubEnabled = false
+        let repo = UnifiedWeChatRepository()
+        let sessions = repo.listSessions(settings: repoSettings)
+        XCTAssertEqual(sessions.count, 2, "Distinct sessionKey redacted archives MUST NOT merge in listSessions")
+        let msgsA = repo.loadMessages(for: resA.summary, settings: repoSettings, scope: .all)
+        let msgsB = repo.loadMessages(for: resB.summary, settings: repoSettings, scope: .all)
+        XCTAssertEqual(msgsA.map(\.text), ["A 独有消息"])
+        XCTAssertEqual(msgsB.map(\.text), ["B 独有消息"])
+        XCTAssertEqual(repo.findSessionExact(matchingTitle: "alice@example.com", settings: repoSettings)?.sessionKey, resA.summary.sessionKey)
+
+        // C) Re-saving an already-redacted file via loadDraft keeps the same sessionKey & file (no fork!)
+        let loadedA = try XCTUnwrap(exporter.loadDraft(fromArchivedFile: resA.summary.fileURL))
+        let resAResaved = try exporter.export(draft: loadedA, to: archiveDir, redaction: .allEnabled, mergeExisting: true)
+        XCTAssertEqual(resAResaved.summary.fileURL.path, resA.summary.fileURL.path)
+        XCTAssertEqual(repo.listSessions(settings: repoSettings).count, 2)
+
+        // D) Excluding & invalidating redacted summary blocks raw title epoch AND allowsAmbientCapture!
+        let coord = ArchiveCoordinator()
+        let rawEpochBefore = await coord.currentEpoch(forTitle: "alice@example.com")
+        _ = await coord.invalidate(title: resA.summary.title, sessionKey: resA.summary.sessionKey)
+        let rawEpochAfter = await coord.currentEpoch(forTitle: "alice@example.com")
+        XCTAssertGreaterThan(rawEpochAfter, rawEpochBefore, "Invalidating redacted sessionKey MUST advance raw title epoch")
+        repoSettings.ambientEnabled = true
+        repoSettings.excludedSessionKeys = [try XCTUnwrap(resA.summary.sessionKey)]
+        XCTAssertFalse(repoSettings.allowsAmbientCapture(forTitle: "alice@example.com"))
+        XCTAssertTrue(repoSettings.allowsAmbientCapture(forTitle: "bob@example.com"))
+
+        // E) moveToTrash confinement rejects path traversal outside chats/
+        let outsideFile = dir.appendingPathComponent("outside.md")
+        try Data("keep".utf8).write(to: outsideFile)
+        do {
+            try await coord.deleteChat(title: "outside", fileURL: outsideFile, in: archiveDir, moveToTrash: true)
+            XCTFail("Expected invalidTargetPath for file outside chats/")
+        } catch {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: outsideFile.path))
+        }
+
+        // F) Step 4b preserves 2 consecutive identical replies in same minute; --since excludes undated; search returns all 3 hits
+        let twoSame = [
+            ChatMessage(sender: "Alice", side: .peer, text: "背景消息", timeLabel: "2026-12-22 10:00"),
+            ChatMessage(sender: "Alice", side: .peer, text: "收到", timeLabel: "2026-12-22 10:00"),
+            ChatMessage(sender: "Alice", side: .peer, text: "收到", timeLabel: "2026-12-22 10:00"),
+        ]
+        let backfillOne = [
+            ChatMessage(sender: "Alice", side: .peer, text: "更早的回溯消息", timeLabel: "2026-12-22 09:55"),
+            ChatMessage(sender: "Alice", side: .peer, text: "收到", timeLabel: "2026-12-22 10:00"),
+        ]
+        let mergedTwo = MarkdownExporter.mergeChronologicalMessages(stored: twoSame, fresh: backfillOne, redaction: .disabled)
+        XCTAssertEqual(mergedTwo.filter { $0.text == "收到" }.count, 2, "Step 4b must NOT collapse 2 identical replies in the same minute into 1")
+
+        let undatedDir = dir.appendingPathComponent("since-test", isDirectory: true)
+        let sinceRes = try exporter.export(
+            draft: ChatSessionDraft(
+                title: "群聊测试",
+                isGroup: true,
+                source: .ambientOCR,
+                messages: [
+                    ChatMessage(sender: "Alice", side: .peer, text: "无时间老消息", timeLabel: nil),
+                    ChatMessage(sender: "Alice", side: .peer, text: "同句", timeLabel: "2026-12-22 01:00"),
+                    ChatMessage(sender: "Alice", side: .peer, text: "同句", timeLabel: "2026-12-22 01:00"),
+                    ChatMessage(sender: "Bob", side: .peer, text: "同句", timeLabel: "2026-12-22 01:00"),
+                ]
+            ),
+            to: undatedDir,
+            redaction: .disabled,
+            mergeExisting: true
+        )
+        var sinceSettings = AppSettings()
+        sinceSettings.exportDirectoryPath = undatedDir.path
+        sinceSettings.rawMemoryHubEnabled = false
+        let loadedSince = repo.loadMessages(for: sinceRes.summary, settings: sinceSettings, scope: .all, sinceDays: 7)
+        XCTAssertFalse(loadedSince.contains { $0.text == "无时间老消息" }, "--since must not leak undated rows")
+        let searchedSince = repo.search(query: "无时间老消息", sinceDays: 7, settings: sinceSettings)
+        XCTAssertTrue(searchedSince.isEmpty, "search --since must not leak undated rows")
+        let searchAll3 = repo.search(query: "同句", settings: sinceSettings)
+        XCTAssertEqual(searchAll3.count, 3, "search must preserve all 3 same-file occurrences matching read count")
+
+        // G) Unbridged gap markers survive merge & markdown round-trip without letting post-gap messages inherit old timestamps
+        let gappedFresh = [
+            ChatMessage(sender: "Alice", side: .peer, text: "旧日期消息", timeLabel: "2026-12-10 09:00"),
+            ChatMessage(sender: "系统", side: .system, text: "此处跳过部分未滚动到的消息", isGapMarker: true),
+            ChatMessage(sender: "Bob", side: .peer, text: "跳滚后的无时间消息", timeLabel: nil),
+        ]
+        let gapMergedFirst = MarkdownExporter.mergeChronologicalMessages(stored: [], fresh: gappedFresh, redaction: .disabled)
+        XCTAssertTrue(gapMergedFirst.contains(where: \.isGapMarker), "First merge must preserve unbridged gap marker")
+        let gapContinuation = [
+            ChatMessage(sender: "Bob", side: .peer, text: "跳滚后的无时间消息", timeLabel: nil),
+            ChatMessage(sender: "Alice", side: .peer, text: "最新回复", timeLabel: "2026-12-22 10:30"),
+        ]
+        let gapMergedSecond = MarkdownExporter.mergeChronologicalMessages(stored: gapMergedFirst, fresh: gapContinuation, redaction: .disabled)
+        XCTAssertTrue(gapMergedSecond.contains(where: \.isGapMarker), "Subsequent non-bridging merge must preserve unbridged gap marker")
+        let gapExportDir = dir.appendingPathComponent("gap-roundtrip", isDirectory: true)
+        let gapExport = try exporter.export(
+            draft: ChatSessionDraft(title: "断层会话", isGroup: false, source: .ambientOCR, messages: gapMergedSecond),
+            to: gapExportDir,
+            redaction: .disabled,
+            mergeExisting: true
+        )
+        let reloadedGap = try XCTUnwrap(exporter.loadDraft(fromArchivedFile: gapExport.summary.fileURL))
+        XCTAssertTrue(reloadedGap.messages.contains(where: \.isGapMarker), "Archived markdown must preserve gap marker on disk")
+        let postGapMsg = try XCTUnwrap(reloadedGap.messages.first(where: { $0.text == "跳滚后的无时间消息" }))
+        XCTAssertNil(postGapMsg.timeLabel, "Post-gap unstamped message must NEVER inherit the pre-gap 2026-12-10 timestamp")
+    }
 }
