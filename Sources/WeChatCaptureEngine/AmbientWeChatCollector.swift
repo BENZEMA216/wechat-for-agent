@@ -487,7 +487,7 @@ public final class AmbientWeChatCollector: ObservableObject {
         let headerBottom: Double
         let inputFloor: Double
         let frameHash: String
-        let headerHash: String
+        let headerFingerprint: [UInt8]
     }
 
     /// Captures the active WeChat chat and — if the currently visible screen + stored history do not yet
@@ -532,9 +532,24 @@ public final class AmbientWeChatCollector: ObservableObject {
         let ownerPID = initialWin.ownerPID
         let recognizerRef = recognizer
 
+        // When the user explicitly clicks「复制当前会话」on WeChat's floating non-activating dock pill
+        // while another app (e.g. an IDE on a second display) is frontmost, activate WeChat once before
+        // bottom-seek & upward backfill so synthetic scroll events actually reach the WeChat chat canvas
+        // instead of aborting on Step 1 with `.windowLost`!
+        let canSeekBottom = CaptureBoundary.hasAccessibilityPermission()
+        if !initialWin.isFrontmost && canSeekBottom {
+            CaptureBoundary.activateWeChat()
+            try? await Task.sleep(nanoseconds: 110_000_000)
+        }
+
+        // Fixed header crop rect anchored from `probeStart` so 1-2px per-frame `detectPaneLeft`/`detectHeaderBottom`
+        // jitter during scrolling can NEVER flip a pure-emoji chat's header fingerprint and abort on Step 1!
+        var fixedHeaderRect: (paneLeft: Double, paneRight: Double, headerBottom: Double)? = nil
+
         func captureFastGeometry() async -> (geo: BackfillFrameGeo, winFrame: CGRect)? {
             guard CaptureBoundary.sessionAvailable() else { return nil }
             guard let captured = try? await recognizerRef.captureWindowImage(windowID: windowID) else { return nil }
+            let headerAnchor = fixedHeaderRect
             let geo = await Task.detached(priority: .userInitiated) { () -> BackfillFrameGeo in
                 let g = recognizerRef.inspectGeometryAndHash(
                     cgImage: captured.image,
@@ -542,11 +557,12 @@ public final class AmbientWeChatCollector: ObservableObject {
                     windowFrameHeight: captured.windowFrame.height,
                     windowTitle: captured.windowTitle
                 )
-                let hHash = recognizerRef.computeHeaderHash(
+                let hRect = headerAnchor ?? (g.paneLeft, g.paneRight, g.headerBottom)
+                let hFp = recognizerRef.computeHeaderFingerprint(
                     cgImage: captured.image,
-                    paneLeft: g.paneLeft,
-                    paneRight: g.paneRight,
-                    headerBottom: g.headerBottom
+                    paneLeft: hRect.paneLeft,
+                    paneRight: hRect.paneRight,
+                    headerBottom: hRect.headerBottom
                 )
                 return BackfillFrameGeo(
                     paneLeft: g.paneLeft,
@@ -554,7 +570,7 @@ public final class AmbientWeChatCollector: ObservableObject {
                     headerBottom: g.headerBottom,
                     inputFloor: g.inputFloor,
                     frameHash: g.frameHash,
-                    headerHash: hHash
+                    headerFingerprint: hFp
                 )
             }.value
             return (geo, captured.windowFrame)
@@ -563,6 +579,7 @@ public final class AmbientWeChatCollector: ObservableObject {
         func captureOneFrame(fallbackTitle: String?, captureMediaRoot: URL?) async -> (frame: RecognizedChatFrame, geo: BackfillFrameGeo, winFrame: CGRect)? {
             guard CaptureBoundary.sessionAvailable() else { return nil }
             guard let captured = try? await recognizerRef.captureWindowImage(windowID: windowID) else { return nil }
+            let headerAnchor = fixedHeaderRect
             let result = try? await Task.detached(priority: .userInitiated) { () throws -> (RecognizedChatFrame, BackfillFrameGeo)? in
                 let geo = recognizerRef.inspectGeometryAndHash(
                     cgImage: captured.image,
@@ -570,11 +587,12 @@ public final class AmbientWeChatCollector: ObservableObject {
                     windowFrameHeight: captured.windowFrame.height,
                     windowTitle: captured.windowTitle
                 )
-                let headerHash = recognizerRef.computeHeaderHash(
+                let hRect = headerAnchor ?? (geo.paneLeft, geo.paneRight, geo.headerBottom)
+                let headerFp = recognizerRef.computeHeaderFingerprint(
                     cgImage: captured.image,
-                    paneLeft: geo.paneLeft,
-                    paneRight: geo.paneRight,
-                    headerBottom: geo.headerBottom
+                    paneLeft: hRect.paneLeft,
+                    paneRight: hRect.paneRight,
+                    headerBottom: hRect.headerBottom
                 )
                 let titleHint = Self.meaningfulTitle(captured.windowTitle)
                 guard let frame = try recognizerRef.recognizeFrame(
@@ -599,7 +617,7 @@ public final class AmbientWeChatCollector: ObservableObject {
                         headerBottom: geo.headerBottom,
                         inputFloor: geo.inputFloor,
                         frameHash: geo.frameHash,
-                        headerHash: headerHash
+                        headerFingerprint: headerFp
                     )
                 )
             }.value
@@ -607,7 +625,6 @@ public final class AmbientWeChatCollector: ObservableObject {
             return (result.0, result.1, captured.windowFrame)
         }
 
-        let canSeekBottom = CaptureBoundary.hasAccessibilityPermission()
         var probeStartWithMedia = !canSeekBottom && planAMediaRoot != nil
         var initialCaptured = await captureOneFrame(
             fallbackTitle: "当前微信会话",
@@ -622,6 +639,7 @@ public final class AmbientWeChatCollector: ObservableObject {
             return nil
         }
 
+        fixedHeaderRect = (probeStart.geo.paneLeft, probeStart.geo.paneRight, probeStart.geo.headerBottom)
         let initialOCRUsedFallback = probeStart.frame.usedFallbackTitle
         var usedFallbackTitle = probeStart.frame.usedFallbackTitle
         var targetTitle = probeStart.frame.title
@@ -656,19 +674,23 @@ public final class AmbientWeChatCollector: ObservableObject {
         }
 
         let targetSlug = TextSanitizer.safeFileSlug(for: targetTitle).lowercased()
-        let initialHeaderHash = probeStart.geo.headerHash
+        let initialHeaderFp = probeStart.geo.headerFingerprint
+
+        func headerMatchesInitial(_ candidateFp: [UInt8]) -> Bool {
+            WeChatFrameRecognizer.headerFingerprintsMatch(initialHeaderFp, candidateFp)
+        }
 
         func isSameChatFrame(_ candidate: (frame: RecognizedChatFrame, geo: BackfillFrameGeo, winFrame: CGRect)) -> Bool {
             let nextSlug = TextSanitizer.safeFileSlug(for: candidate.frame.title).lowercased()
             if !nextSlug.isEmpty && nextSlug != targetSlug { return false }
-            if candidate.frame.usedFallbackTitle && !initialHeaderHash.isEmpty && !candidate.geo.headerHash.isEmpty && candidate.geo.headerHash != initialHeaderHash {
+            if candidate.frame.usedFallbackTitle && !headerMatchesInitial(candidate.geo.headerFingerprint) {
                 return false
             }
             if initialOCRUsedFallback != candidate.frame.usedFallbackTitle { return false }
             return true
         }
 
-        /// Fast downward scroll loop using pixel-hash + header-hash checks (zero intermediate Vision OCR)
+        /// Fast downward scroll loop using pixel-hash + fixed-rect perceptual header check (zero intermediate Vision OCR)
         /// until two consecutive unchanged frames confirm we reached the latest bottom of WeChat.
         func fastJumpToBottom(startGeo: BackfillFrameGeo, startWinFrame: CGRect, maxSteps: Int = 24) async -> (geo: BackfillFrameGeo, winFrame: CGRect, switchedChat: Bool) {
             var curGeo = startGeo
@@ -690,7 +712,7 @@ public final class AmbientWeChatCollector: ObservableObject {
                 try? await Task.sleep(nanoseconds: 145_000_000)
                 if autoScroller.isCancelled || autoScroller.didUserIntervene { break }
                 guard let stepCheck = await captureFastGeometry() else { break }
-                if !initialHeaderHash.isEmpty && !stepCheck.geo.headerHash.isEmpty && stepCheck.geo.headerHash != initialHeaderHash {
+                if !headerMatchesInitial(stepCheck.geo.headerFingerprint) {
                     return (curGeo, curWinFrame, true)
                 }
                 curGeo = stepCheck.geo
@@ -728,14 +750,13 @@ public final class AmbientWeChatCollector: ObservableObject {
             )
             let probeMovedOK = await autoScroller.performScrollDownStep(context: probeCtx, pixels: probeCtx.stepScrollPixels)
             if probeMovedOK {
-                try? await Task.sleep(nanoseconds: 190_000_000)
+                // Allow any macOS/Qt elastic rubber-band overscroll bounce at the bottom to settle fully.
+                try? await Task.sleep(nanoseconds: 240_000_000)
             }
             if autoScroller.isCancelled || autoScroller.didUserIntervene {
                 bottomSeekAbortedByUser = true
             } else if probeMovedOK, let afterProbeFast = await captureFastGeometry() {
-                let headerStable = initialHeaderHash.isEmpty
-                    || afterProbeFast.geo.headerHash.isEmpty
-                    || afterProbeFast.geo.headerHash == initialHeaderHash
+                let headerStable = headerMatchesInitial(afterProbeFast.geo.headerFingerprint)
                 guard headerStable else {
                     Self.cleanupDiscardedSessionCrops(createdPaths: probeStart.frame.newlyCreatedMediaPaths, retainedMessages: [])
                     return nil
@@ -776,28 +797,32 @@ public final class AmbientWeChatCollector: ObservableObject {
                     }
                     Self.cleanupDiscardedSessionCrops(createdPaths: probeRecognized.frame.newlyCreatedMediaPaths, retainedMessages: [])
 
-                    let jumpResult = await fastJumpToBottom(startGeo: probeRecognized.geo, startWinFrame: probeRecognized.winFrame)
-                    guard !jumpResult.switchedChat else {
-                        Self.cleanupDiscardedSessionCrops(createdPaths: probeStart.frame.newlyCreatedMediaPaths, retainedMessages: [])
-                        return nil
-                    }
-                    if autoScroller.isCancelled || autoScroller.didUserIntervene {
-                        bottomSeekAbortedByUser = true
-                    } else {
-                        let bottomFrame = await captureOneFrame(fallbackTitle: targetTitle, captureMediaRoot: planAMediaRoot)
-                        guard let bottomFrame,
-                              !bottomFrame.frame.bubbles.isEmpty,
-                              isSameChatFrame(bottomFrame) else {
+                    // If content bubbles did not actually shift (only rubber-band bounce or clock shimmer),
+                    // we are already at the bottom — skip redundant fastJumpToBottom bursts!
+                    if outcome != .unchanged {
+                        let jumpResult = await fastJumpToBottom(startGeo: probeRecognized.geo, startWinFrame: probeRecognized.winFrame)
+                        guard !jumpResult.switchedChat else {
                             Self.cleanupDiscardedSessionCrops(createdPaths: probeStart.frame.newlyCreatedMediaPaths, retainedMessages: [])
-                            if let extra = bottomFrame?.frame.newlyCreatedMediaPaths {
-                                Self.cleanupDiscardedSessionCrops(createdPaths: extra, retainedMessages: [])
-                            }
                             return nil
                         }
-                        Self.cleanupDiscardedSessionCrops(createdPaths: probeStart.frame.newlyCreatedMediaPaths, retainedMessages: [])
-                        first = bottomFrame
-                        firstHasPlanAMedia = true
-                        if bottomFrame.frame.isGroup { isGroup = true }
+                        if autoScroller.isCancelled || autoScroller.didUserIntervene {
+                            bottomSeekAbortedByUser = true
+                        } else {
+                            let bottomFrame = await captureOneFrame(fallbackTitle: targetTitle, captureMediaRoot: planAMediaRoot)
+                            guard let bottomFrame,
+                                  !bottomFrame.frame.bubbles.isEmpty,
+                                  isSameChatFrame(bottomFrame) else {
+                                Self.cleanupDiscardedSessionCrops(createdPaths: probeStart.frame.newlyCreatedMediaPaths, retainedMessages: [])
+                                if let extra = bottomFrame?.frame.newlyCreatedMediaPaths {
+                                    Self.cleanupDiscardedSessionCrops(createdPaths: extra, retainedMessages: [])
+                                }
+                                return nil
+                            }
+                            Self.cleanupDiscardedSessionCrops(createdPaths: probeStart.frame.newlyCreatedMediaPaths, retainedMessages: [])
+                            first = bottomFrame
+                            firstHasPlanAMedia = true
+                            if bottomFrame.frame.isGroup { isGroup = true }
+                        }
                     }
                 }
             }
@@ -823,6 +848,8 @@ public final class AmbientWeChatCollector: ObservableObject {
         lastFrameHashes[windowID] = first.geo.frameHash
         if !usedFallbackTitle {
             currentWeChatWindowTitle = Self.meaningfulTitle(targetTitle) ?? currentWeChatWindowTitle
+        } else {
+            currentWeChatWindowTitle = nil
         }
 
         // Explicit backfill satisfies `scope` purely from the live contiguous scroll timeline (`freshMessages`),
@@ -1350,7 +1377,9 @@ public final class AmbientWeChatCollector: ObservableObject {
                 guard let captured = try await recognizerRef.captureWindowImage(windowID: windowID) else { return }
 
                 // Run BOTH pixel-hash geometry check AND Apple Vision OCR completely off the Main Thread!
-                let processed: (hash: String, frame: RecognizedChatFrame?)? = try await Task.detached(priority: .utility) {
+                let ownerPID = win.ownerPID
+                let hasAX = CaptureBoundary.hasAccessibilityPermission()
+                let processed: (hash: String, frame: RecognizedChatFrame?, axFallbackTitle: String?)? = try await Task.detached(priority: .utility) {
                     let geo = recognizerRef.inspectGeometryAndHash(
                         cgImage: captured.image,
                         windowFrameWidth: captured.windowFrame.width,
@@ -1373,7 +1402,17 @@ public final class AmbientWeChatCollector: ObservableObject {
                         fallbackSessionTitle: nil,
                         windowFrameSize: captured.windowFrame.size
                     )
-                    return (geo.frameHash, frame)
+                    var axTitle: String? = nil
+                    if frame == nil && hasAX {
+                        axTitle = Self.findAXHeaderTitle(
+                            ownerPID: ownerPID,
+                            windowFrame: captured.windowFrame,
+                            paneLeft: geo.paneLeft,
+                            paneRight: geo.paneRight,
+                            headerBottom: geo.headerBottom
+                        ).map { TextSanitizer.displayTitle($0) }.flatMap { $0.isEmpty ? nil : $0 }
+                    }
+                    return (geo.frameHash, frame, axTitle)
                 }.value
 
                 guard let processed else { return }
@@ -1384,7 +1423,14 @@ public final class AmbientWeChatCollector: ObservableObject {
                     let liveSettings = self.settingsProvider()
                     guard self.isRunning, !self.isBackfilling, liveSettings.ambientEnabled, liveSettings.ambientOCREnabled else { return }
                     self.lastFrameHashes[windowID] = processed.hash
-                    guard let frame = processed.frame else { return }
+                    guard let frame = processed.frame else {
+                        // Clear stale previous-chat title on the floating dock pill when switching to a
+                        // pure-emoji contact (or update to AX-recovered emoji title if available).
+                        if self.isWeChatFrontmost {
+                            self.currentWeChatWindowTitle = processed.axFallbackTitle
+                        }
+                        return
+                    }
                     let slug = TextSanitizer.safeFileSlug(for: frame.title).lowercased()
                     guard self.forgetGenerationsBySlug[slug, default: 0] == startForgetGenerations[slug, default: 0] else { return }
                     let matchedEpoch: UInt64? = if let hintTitle, TextSanitizer.safeFileSlug(for: hintTitle).lowercased() == slug {

@@ -172,11 +172,11 @@ public final class AutoScroller {
         return true
     }
 
-    public func beginMonitoringUserIntervention(at scrollPoint: CGPoint) {
+    public func beginMonitoringUserIntervention(at scrollPoint: CGPoint, initialSuppressDuration: TimeInterval = 0.40) {
         stopMonitoringUserIntervention()
         userIntervenedFlag = false
         anchorPoint = scrollPoint
-        suppressMoveMonitorUntil = ProcessInfo.processInfo.systemUptime + 0.18
+        suppressMoveMonitorUntil = ProcessInfo.processInfo.systemUptime + max(0.18, initialSuppressDuration)
 
         let globalMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown]
@@ -199,7 +199,9 @@ public final class AutoScroller {
                 }
                 guard let anchor = self.anchorPoint else { return }
                 let quartzPoint = self.currentCursorQuartzPoint()
-                if hypot(quartzPoint.x - anchor.x, quartzPoint.y - anchor.y) > 30 {
+                // Tolerate minor post-click hand settling / trackpad drift while still cancelling
+                // immediately on intentional pointer movement (> 65pt) or any click/key press.
+                if hypot(quartzPoint.x - anchor.x, quartzPoint.y - anchor.y) > 65 {
                     self.userIntervenedFlag = true
                 }
             }
@@ -283,20 +285,45 @@ public final class AutoScroller {
         let safePulses = max(1, pulses)
         let perPulseBase = max(16, totalPixels / Int32(safePulses))
 
-        // Update anchor & brief move suppression BEFORE posting synthetic cursor move so we never self-cancel.
-        anchorPoint = target
-        suppressMoveMonitorUntil = ProcessInfo.processInfo.systemUptime + 0.16
-
         let current = currentCursorQuartzPoint()
+        let isFirstBurst = monitorBag.monitors.isEmpty
+        let now = ProcessInfo.processInfo.systemUptime
+
+        // On subsequent bursts, if the suppression window already elapsed and the user intentionally moved
+        // the pointer away from the anchor (> 65pt), abort immediately instead of fighting the user's cursor!
+        if !isFirstBurst, let anchor = anchorPoint, now >= suppressMoveMonitorUntil,
+           hypot(current.x - anchor.x, current.y - anchor.y) > 65
+        {
+            userIntervenedFlag = true
+            return false
+        }
+
+        var didWarpPointer = false
         if hypot(current.x - target.x, current.y - target.y) > 12 {
+            // Suppress ONLY while our synthetic pointer warp settles (0.45s on the very first warp off the
+            // dock pill for post-click hand settling; tight 0.10s on subsequent warps so user escape still works).
+            let warpSuppressSec: TimeInterval = isFirstBurst ? 0.45 : 0.10
+            anchorPoint = target
+            suppressMoveMonitorUntil = max(suppressMoveMonitorUntil, now + warpSuppressSec)
             if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: target, mouseButton: .left) {
                 move.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
                 move.post(tap: .cghidEventTap)
             }
+            didWarpPointer = true
+            // Brief settle so WindowServer updates the live cursor position before the first scroll pulse
+            // lands on the WeChat chat canvas (rather than staying over the dock pill / header bar).
+            try? await Task.sleep(nanoseconds: 18_000_000)
+            if userIntervenedFlag || cancelFlag { return false }
+            let settledPos = currentCursorQuartzPoint()
+            if hypot(settledPos.x - target.x, settledPos.y - target.y) <= 40 {
+                anchorPoint = settledPos
+            }
+        } else if isFirstBurst {
+            anchorPoint = current
         }
 
         if monitorBag.monitors.isEmpty {
-            beginMonitoringUserIntervention(at: target)
+            beginMonitoringUserIntervention(at: anchorPoint ?? target, initialSuppressDuration: 0.45)
         }
 
         for _ in 0..<safePulses {
@@ -314,6 +341,14 @@ public final class AutoScroller {
                 scrollEvent.post(tap: .cghidEventTap)
             }
             try? await Task.sleep(nanoseconds: pulseDelayNs)
+        }
+        // Only keep a brief tail suppression when we actually warped the cursor on this burst so fast
+        // multi-step loops (`fastJumpToBottom`) remain immediately interruptible by intentional mouse escape.
+        if didWarpPointer {
+            suppressMoveMonitorUntil = max(
+                suppressMoveMonitorUntil,
+                ProcessInfo.processInfo.systemUptime + (isFirstBurst ? 0.12 : 0.05)
+            )
         }
         return !userIntervenedFlag && !cancelFlag
     }

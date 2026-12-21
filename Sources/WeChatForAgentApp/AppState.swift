@@ -748,6 +748,9 @@ final class AppState: ObservableObject {
             case .userIntervened, .cancelled:
                 toastTitle = "已停止并复制「\(displayTitle)」· \(finalMessages.count) 条"
                 toastSubtitle = defaultSub
+            case .windowLost:
+                toastTitle = "已复制「\(displayTitle)」· \(finalMessages.count) 条（微信失焦或已切会话）"
+                toastSubtitle = defaultSub
             default:
                 let scrollNote = (backfill?.scrolledSteps ?? 0) > 0 ? "（自动上滚 \(backfill!.scrolledSteps) 屏）" : ""
                 toastTitle = "已复制当前会话「\(displayTitle)」· \(finalMessages.count) 条\(scrollNote)"

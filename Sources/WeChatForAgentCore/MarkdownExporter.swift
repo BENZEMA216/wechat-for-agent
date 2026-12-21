@@ -1198,38 +1198,62 @@ public final class MarkdownExporter {
             }
         }
 
+        let existingFirstCompMin = existingReal.compactMap { $0.timeLabel.flatMap(comparableEpochMinutes) }.first
+        let existingLastCompMin = existingReal.compactMap { $0.timeLabel.flatMap(comparableEpochMinutes) }.last
+        let incomingFirstCompMin = incomingReal.compactMap { $0.timeLabel.flatMap(comparableEpochMinutes) }.first
+        let incomingLastCompMin = incomingReal.compactMap { $0.timeLabel.flatMap(comparableEpochMinutes) }.last
+
         // 3. Suffix of existing overlaps prefix of incoming (standard continuation -> append)
+        //    Forbid append overlap when `incoming` starts > 2 hours earlier than `existing`'s tail.
         let maxK = min(existingReal.count, incomingReal.count)
+        let allowAppendOverlap: Bool = {
+            if let eLast = existingLastCompMin, let inFirst = incomingFirstCompMin, inFirst + 120 < eLast {
+                return false
+            }
+            return true
+        }()
         var appendOverlap = 0
-        for k in stride(from: maxK, through: 1, by: -1) {
-            var ok = true
-            for i in 0..<k {
-                let eIdx = existingReal.count - k + i
-                if !msgsMatch(existingReal[eIdx], existingNorms[eIdx], incomingReal[i], incomingNorms[i]) {
-                    ok = false
+        if allowAppendOverlap {
+            for k in stride(from: maxK, through: 1, by: -1) {
+                var ok = true
+                for i in 0..<k {
+                    let eIdx = existingReal.count - k + i
+                    if !msgsMatch(existingReal[eIdx], existingNorms[eIdx], incomingReal[i], incomingNorms[i]) {
+                        ok = false
+                        break
+                    }
+                }
+                if ok {
+                    appendOverlap = k
                     break
                 }
-            }
-            if ok {
-                appendOverlap = k
-                break
             }
         }
 
         // 4. Suffix of incoming overlaps prefix of existing (historical backfill -> prepend)
+        //    Forbid prepend overlap when `incoming` ends > 2 hours later than `existing`'s head
+        //    (preventing a newer recurring message from false-matching an early nil-timestamped entry at index 0).
+        let allowPrependOverlap: Bool = {
+            if let eFirst = existingFirstCompMin, let inLast = incomingLastCompMin, inLast > eFirst + 120 {
+                return false
+            }
+            return true
+        }()
         var prependOverlap = 0
-        for k in stride(from: maxK, through: 1, by: -1) {
-            var ok = true
-            for i in 0..<k {
-                let inIdx = incomingReal.count - k + i
-                if !msgsMatch(incomingReal[inIdx], incomingNorms[inIdx], existingReal[i], existingNorms[i]) {
-                    ok = false
+        if allowPrependOverlap {
+            for k in stride(from: maxK, through: 1, by: -1) {
+                var ok = true
+                for i in 0..<k {
+                    let inIdx = incomingReal.count - k + i
+                    if !msgsMatch(incomingReal[inIdx], incomingNorms[inIdx], existingReal[i], existingNorms[i]) {
+                        ok = false
+                        break
+                    }
+                }
+                if ok {
+                    prependOverlap = k
                     break
                 }
-            }
-            if ok {
-                prependOverlap = k
-                break
             }
         }
 
@@ -1412,57 +1436,140 @@ public final class MarkdownExporter {
                     break
                 }
 
-                for upg in pendingPrefixUpgrades {
-                    incomingPrefix[upg.pIdx] = upg.msg
-                    if upg.didUpgrade { upgrades += 1 }
-                }
+                // Guard Step 4b against chronological teleportation or boundary-section duplication:
+                // Splicing `incomingPrefix` after `existingReal[dropFrom - 1]` is ONLY valid if:
+                // (a) `incomingPrefix` never goes chronologically earlier than `existingEffectiveTimes[dropFrom - 1]`, and
+                // (b) no unmatched item in `incomingPrefix` already exists in the boundary minute section of `existingReal[0..<dropFrom]`.
+                // Otherwise abort Step 4b and let Step 5's full-archive O(1) index deduplicate and place items accurately.
+                let step4bChronologicallySafe: Bool = {
+                    guard dropFrom > 0, let prevEff = existingEffectiveTimes[dropFrom - 1] else {
+                        return true
+                    }
+                    let earliestPrefixEff = incomingPrefix.indices.compactMap { pIdx -> String? in
+                        if let t = incomingPrefix[pIdx].timeLabel, isComparableFullDate(t) { return t }
+                        return incomingEffectiveTimes[pIdx]
+                    }.min()
+                    if let earliestPrefixEff, earliestPrefixEff < prevEff {
+                        return false
+                    }
+                    if earliestPrefixEff == nil || earliestPrefixEff == prevEff {
+                        var boundaryIndices: [Int] = []
+                        var idx = dropFrom - 1
+                        while idx >= 0, existingEffectiveTimes[idx] == prevEff {
+                            boundaryIndices.append(idx)
+                            idx -= 1
+                        }
+                        for pIdx in incomingPrefix.indices where !matchedIncomingPrefix.contains(pIdx) {
+                            let pEff = incomingEffectiveTimes[pIdx]
+                            guard pEff == prevEff || (pEff == nil && incomingPrefixNorms[pIdx].count >= 8) else { continue }
+                            if boundaryIndices.contains(where: { bIdx in
+                                msgsMatch(existingReal[bIdx], existingNorms[bIdx], incomingPrefix[pIdx], incomingPrefixNorms[pIdx], requireTimeCompat: true)
+                            }) {
+                                return false
+                            }
+                        }
+                    }
+                    return true
+                }()
 
-                let cleanedPrefix = Array(existingReal[0..<dropFrom])
-                let trulyNewPrefix = incomingPrefix.enumerated().compactMap {
-                    matchedIncomingPrefix.contains($0.offset) ? nil : $0.element
+                if step4bChronologicallySafe {
+                    for upg in pendingPrefixUpgrades {
+                        incomingPrefix[upg.pIdx] = upg.msg
+                        if upg.didUpgrade { upgrades += 1 }
+                    }
+
+                    let cleanedPrefix = Array(existingReal[0..<dropFrom])
+                    let trulyNewPrefix = incomingPrefix.enumerated().compactMap {
+                        matchedIncomingPrefix.contains($0.offset) ? nil : $0.element
+                    }
+                    let merged = cleanedPrefix + incomingPrefix + upgradedOverlap + incomingSuffix
+                    let aligned = incomingPrefix + upgradedOverlap + incomingSuffix
+                    return MergeOutput(
+                        merged: merged,
+                        addedMessages: trulyNewPrefix + incomingSuffix,
+                        upgradedCount: upgrades,
+                        alignedIncoming: aligned
+                    )
                 }
-                let merged = cleanedPrefix + incomingPrefix + upgradedOverlap + incomingSuffix
-                let aligned = incomingPrefix + upgradedOverlap + incomingSuffix
-                return MergeOutput(
-                    merged: merged,
-                    addedMessages: trulyNewPrefix + incomingSuffix,
-                    upgradedCount: upgrades,
-                    alignedIncoming: aligned
-                )
             }
         }
 
         // 5. Fallback for interleaved notification/OCR batches or discontinuous scroll views:
-        //    - Scan a wide trailing window (at least 300 messages or 3x incoming length) with effective-time
-        //      section guards so passive flushes >30 msgs never loop-duplicate AND short replies ("收到")
-        //      never collapse across unrelated days or corrupt unstamped historical entries.
+        //    - Index ALL stamped entries of `existingReal` in O(N) by exact `(side, effectiveTime, norm)`
+        //      key AND by `effectiveTime` bucket (while bounding nil-timestamp fallback strictly to the
+        //      trailing window `windowStart..<existingReal.count`) so scrolling back 1,000+ messages NEVER
+        //      duplicates already-stored sections AND early nil-time messages NEVER steal/drop newer replies!
+        //    - Track consumed existing indices so genuine repeated short replies ("收到" x2) are preserved
+        //      while already-stored messages upgrade in place (`"群成员" -> real name`, `sharedURL`, etc.).
         //    - Align redaction placeholders on matched pairs before upgrading or inserting.
         //    - Insert genuinely new runs in a single O(N + M) chronological pass (placing leading nil-time
         //      messages BEFORE the following timestamp rather than after it).
         let recentWindowCount = min(existingReal.count, max(300, incomingReal.count * 3))
         let windowStart = existingReal.count - recentWindowCount
+
+        var exactStampedByKey: [String: [Int]] = [:]
+        exactStampedByKey.reserveCapacity(existingReal.count)
+        var indicesByEffectiveTime: [String: [Int]] = [:]
+        for eIdx in 0..<existingReal.count {
+            if let eff = existingEffectiveTimes[eIdx] {
+                let key = "\(existingReal[eIdx].side.rawValue)|\(eff)|\(existingNorms[eIdx])"
+                exactStampedByKey[key, default: []].append(eIdx)
+                indicesByEffectiveTime[eff, default: []].append(eIdx)
+            }
+        }
+
         var usedExisting = Set<Int>()
         var matchedPairs: [(eIdx: Int, inIdx: Int)] = []
         var newIndices: [Int] = []
         var remap: [String: String] = [:]
+
+        func isValidStep5Match(eIdx: Int, inIdx: Int, msg: ChatMessage, inNorm: String, inEff: String?) -> Bool {
+            let eEff = existingEffectiveTimes[eIdx]
+            if let et = eEff, let it = inEff, et != it {
+                return false
+            }
+            // Never match a short reply across an unknown/mismatched timestamp boundary (one nil, one stamped).
+            if (eEff == nil) != (inEff == nil) && inNorm.count < 8 {
+                return false
+            }
+            return msgsMatch(existingReal[eIdx], existingNorms[eIdx], msg, inNorm, requireTimeCompat: true)
+        }
 
         for (inIdx, msg) in incomingReal.enumerated() {
             let inNorm = incomingNorms[inIdx]
             let inEff = incomingEffectiveTimes[inIdx]
             var matchedEIdx: Int? = nil
 
-            for eIdx in windowStart..<existingReal.count where !usedExisting.contains(eIdx) {
-                let eEff = existingEffectiveTimes[eIdx]
-                if let et = eEff, let it = inEff, et != it {
-                    continue
+            // Fast path A: O(1) exact normalized + exact comparable-timestamp match anywhere in the archive.
+            if let inEff {
+                let exactKey = "\(msg.side.rawValue)|\(inEff)|\(inNorm)"
+                if let exactCandidates = exactStampedByKey[exactKey] {
+                    for eIdx in exactCandidates where !usedExisting.contains(eIdx) {
+                        if isValidStep5Match(eIdx: eIdx, inIdx: inIdx, msg: msg, inNorm: inNorm, inEff: inEff) {
+                            matchedEIdx = eIdx
+                            break
+                        }
+                    }
                 }
-                // Never match a short reply across an unknown/mismatched timestamp boundary (one nil, one stamped).
-                if (eEff == nil) != (inEff == nil) && inNorm.count < 8 {
-                    continue
+            }
+
+            // Fast path B: fuzzy/OCR-jitter match within the EXACT same comparable timestamp section anywhere in archive.
+            if matchedEIdx == nil, let inEff, let sectionCandidates = indicesByEffectiveTime[inEff] {
+                for eIdx in sectionCandidates where !usedExisting.contains(eIdx) {
+                    if isValidStep5Match(eIdx: eIdx, inIdx: inIdx, msg: msg, inNorm: inNorm, inEff: inEff) {
+                        matchedEIdx = eIdx
+                        break
+                    }
                 }
-                if msgsMatch(existingReal[eIdx], existingNorms[eIdx], msg, inNorm, requireTimeCompat: true) {
-                    matchedEIdx = eIdx
-                    break
+            }
+
+            // Fallback C: bounded trailing-window match (handles nil-timestamped or cross-format entries safely).
+            if matchedEIdx == nil {
+                for eIdx in windowStart..<existingReal.count where !usedExisting.contains(eIdx) {
+                    if isValidStep5Match(eIdx: eIdx, inIdx: inIdx, msg: msg, inNorm: inNorm, inEff: inEff) {
+                        matchedEIdx = eIdx
+                        break
+                    }
                 }
             }
 

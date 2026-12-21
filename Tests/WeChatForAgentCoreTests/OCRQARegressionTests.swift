@@ -2775,5 +2775,56 @@ final class OCRQARegressionTests: XCTestCase {
         ]
         let placed = MarkdownExporter.mergeChronologicalMessages(stored: storedAnchorOnly, fresh: disjointLeadingNil, redaction: .disabled)
         XCTAssertEqual(placed.map(\.text), ["十二点前的背景说明文字", "十二点准时开会讨论", "十二点补充的第二条发言"])
+
+        // 6) Full-archive (>500 msgs) Step 5 dedup: a non-contiguous scroll-back 500+ messages deep (which
+        //    bypasses Step 1 containment and genuinely exercises Step 5 `exactStampedByKey`/`indicesByEffectiveTime`)
+        //    must produce 0 duplicates, AND an early nil-timestamped entry at index 0 must NEVER steal/drop a
+        //    brand-new stamped occurrence of the same >=8-char recurring message!
+        let recurringText = "每天早上十点同步一下进度"
+        var huge600: [ChatMessage] = [
+            ChatMessage(sender: "Alice", side: .peer, text: recurringText, timeLabel: nil),
+        ]
+        huge600.append(contentsOf: (1..<600).map { i in
+            let day = 20 + (i / 300)
+            let hour = (i % 300) / 30
+            let min = (i % 30) * 2
+            return ChatMessage(
+                sender: "Alice",
+                side: .peer,
+                text: "高频群聊历史归档消息序号_\(i)_完整内容",
+                timeLabel: String(format: "2026-12-%02d %02d:%02d", day, hour, min)
+            )
+        })
+        // Non-contiguous slice (skips index 50) + one brand-new stamped recurring message -> forces Step 5!
+        let nonContiguousScrollBack = Array(huge600[40..<50])
+            + Array(huge600[51..<65])
+            + [ChatMessage(sender: "Alice", side: .peer, text: recurringText, timeLabel: "2026-12-22 10:00")]
+        var hugeArchive = huge600
+        for _ in 1...4 {
+            hugeArchive = MarkdownExporter.mergeChronologicalMessages(
+                stored: hugeArchive,
+                fresh: nonContiguousScrollBack,
+                redaction: .disabled
+            )
+        }
+        XCTAssertEqual(hugeArchive.count, 601, "Step 5 full-archive dedup must add only the 1 genuinely new recurring message and duplicate 0 historical entries")
+        XCTAssertTrue(hugeArchive.contains { $0.text == recurringText && $0.timeLabel == "2026-12-22 10:00" }, "Early nil-time entry at index 0 must NEVER steal or drop a newer stamped recurring message")
+        XCTAssertNil(hugeArchive.first?.timeLabel, "Early nil-time entry at index 0 must remain unstamped")
+
+        // 7) Perceptual header fingerprint tolerates minor vibrancy shimmer while catching single-emoji chat switches.
+        let rec = WeChatFrameRecognizer()
+        let cfgPenguin = RenderConfig(title: "🐧", theme: .wechat421Dark, scale: 2.0)
+        let cfgCat = RenderConfig(title: "🐱", theme: .wechat421Dark, scale: 2.0)
+        let imgPenguin = renderWindow(cfgPenguin) { $0.drawPeerBubble(text: "测试企鹅窗口") }
+        let imgCat = renderWindow(cfgCat) { $0.drawPeerBubble(text: "测试猫咪窗口") }
+        let geoP = rec.inspectGeometryAndHash(cgImage: imgPenguin, windowFrameWidth: cfgPenguin.logicalWidth, windowFrameHeight: cfgPenguin.logicalHeight, windowTitle: "微信")
+        let fpPenguin = rec.computeHeaderFingerprint(cgImage: imgPenguin, paneLeft: geoP.paneLeft, paneRight: geoP.paneRight, headerBottom: geoP.headerBottom)
+        let fpCat = rec.computeHeaderFingerprint(cgImage: imgCat, paneLeft: geoP.paneLeft, paneRight: geoP.paneRight, headerBottom: geoP.headerBottom)
+        var fpPenguinShimmer = fpPenguin
+        for i in fpPenguinShimmer.indices {
+            fpPenguinShimmer[i] = UInt8(min(255, Int(fpPenguinShimmer[i]) + (i % 3)))
+        }
+        XCTAssertTrue(WeChatFrameRecognizer.headerFingerprintsMatch(fpPenguin, fpPenguinShimmer), "Minor 0-2 luma vibrancy shimmer must still match same pure-emoji chat")
+        XCTAssertFalse(WeChatFrameRecognizer.headerFingerprintsMatch(fpPenguin, fpCat), "Switching pure-emoji chat 🐧 -> 🐱 must be detected as different chat")
     }
 }

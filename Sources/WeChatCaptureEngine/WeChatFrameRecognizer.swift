@@ -2219,25 +2219,52 @@ public final class WeChatFrameRecognizer: Sendable {
     /// Computes a lightweight pixel hash of the header-title region to detect chat switches even for
     /// pure-emoji contacts where OCR returns no text.
     public func computeHeaderHash(cgImage: CGImage, paneLeft: Double, paneRight: Double = 1.0, headerBottom: Double) -> String {
+        let fp = computeHeaderFingerprint(cgImage: cgImage, paneLeft: paneLeft, paneRight: paneRight, headerBottom: headerBottom)
+        guard !fp.isEmpty else { return "" }
+        let digest = SHA256.hash(data: fp)
+        return digest.prefix(12).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Extracts a 96x16 grayscale fingerprint of the left header-title strip (`0.32 * paneW`) for perceptual
+    /// same-chat comparison tolerant of 1-2 luma vibrancy shimmer while catching even single-emoji switches.
+    public func computeHeaderFingerprint(cgImage: CGImage, paneLeft: Double, paneRight: Double = 1.0, headerBottom: Double) -> [UInt8] {
         let paneW = max(0.2, min(1.0, paneRight) - paneLeft)
         let x = Int(Double(cgImage.width) * paneLeft)
-        let w = max(1, Int(Double(cgImage.width) * paneW * 0.45))
+        let w = max(1, Int(Double(cgImage.width) * paneW * 0.32))
         let h = max(1, Int(Double(cgImage.height) * min(0.18, max(0.04, headerBottom - 0.002))))
         guard x + w <= cgImage.width, h <= cgImage.height,
-              let crop = cgImage.cropping(to: CGRect(x: x, y: 0, width: w, height: h)),
-              let ctx = CGContext(
-                  data: nil, width: 64, height: 16, bitsPerComponent: 8, bytesPerRow: 64,
-                  space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue
-              ),
-              let bytes = ctx.data else {
-            return ""
+              let crop = cgImage.cropping(to: CGRect(x: x, y: 0, width: w, height: h)) else {
+            return []
         }
-        ctx.interpolationQuality = .low
-        ctx.draw(crop, in: CGRect(x: 0, y: 0, width: 64, height: 16))
-        let digest = withExtendedLifetime(ctx) {
-            SHA256.hash(data: UnsafeRawBufferPointer(start: bytes, count: 64 * 16))
+        var buf = [UInt8](repeating: 0, count: 96 * 16)
+        let ok: Bool = buf.withUnsafeMutableBytes { rawBuf in
+            guard let base = rawBuf.baseAddress,
+                  let ctx = CGContext(
+                      data: base, width: 96, height: 16, bitsPerComponent: 8, bytesPerRow: 96,
+                      space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue
+                  ) else {
+                return false
+            }
+            ctx.interpolationQuality = .low
+            ctx.draw(crop, in: CGRect(x: 0, y: 0, width: 96, height: 16))
+            return true
         }
-        return digest.prefix(12).map { String(format: "%02x", $0) }.joined()
+        return ok ? buf : []
+    }
+
+    /// Returns `true` when two fixed-rect header fingerprints visually represent the same chat header.
+    /// Tolerates minor macOS vibrancy/anti-aliasing jitter (< 18 luma diff or <= 6 outlier pixels out of 1536),
+    /// while reliably catching even single-emoji contact switches (e.g. `🐧` -> `🐱` or `🙂` -> `😉`).
+    public static func headerFingerprintsMatch(_ a: [UInt8], _ b: [UInt8]) -> Bool {
+        guard !a.isEmpty, a.count == b.count else { return true }
+        var changedPixels = 0
+        for i in 0..<a.count {
+            if abs(Int(a[i]) - Int(b[i])) >= 18 {
+                changedPixels += 1
+                if changedPixels > 6 { return false }
+            }
+        }
+        return true
     }
 
     private enum HeaderTitleResult {
