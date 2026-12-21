@@ -204,7 +204,7 @@ public final class PasteboardGuard {
     }
 
     /// Cap snapshotted bytes at 32 MB to avoid OOM when a user has huge multi-representation assets copied.
-    public static let maxSnapshotBytes: Int = 32 * 1024 * 1024
+    public nonisolated static let maxSnapshotBytes: Int = 32 * 1024 * 1024
 
     public let initialChangeCount: Int
     private let pasteboard: NSPasteboard
