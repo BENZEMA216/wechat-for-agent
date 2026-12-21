@@ -215,23 +215,18 @@ public final class UnifiedWeChatRepository: Sendable {
         var batches: [[ChatMessage]] = []
         var loadedLocalFiles: Set<String> = []
 
-        // 1. Local archive matches (match by opaque sessionKey when present, NEVER mixing distinct redacted archives!)
+        // 1. Local archive matches (match by opaque sessionKey when present, NEVER following symlinks or mixing redacted archives!)
         let localSummaries = exporter.listExportedChats(in: settings.exportDirectoryURL)
         for local in localSummaries where Self.sessionMergeKey(for: local) == targetSummaryKey {
+            guard MarkdownExporter.isSafeChatArchiveFile(local.fileURL, in: settings.exportDirectoryURL) else { continue }
             if let draft = exporter.loadDraft(fromArchivedFile: local.fileURL) {
                 loadedLocalFiles.insert(local.fileURL.standardizedFileURL.path)
                 batches.append(draft.messages.filter { !$0.isGapMarker })
             }
         }
         if summary.origin == .localArchive {
-            let resolvedChatsDir = settings.exportDirectoryURL
-                .appendingPathComponent("chats", isDirectory: true)
-                .standardizedFileURL.resolvingSymlinksInPath().path
-            let resolvedFileURL = summary.fileURL.standardizedFileURL.resolvingSymlinksInPath()
-            let withinCurrentChatsDir = resolvedFileURL.deletingLastPathComponent().path == resolvedChatsDir
-                && resolvedFileURL.pathExtension.lowercased() == "md"
             let stdPath = summary.fileURL.standardizedFileURL.path
-            if withinCurrentChatsDir,
+            if MarkdownExporter.isSafeChatArchiveFile(summary.fileURL, in: settings.exportDirectoryURL),
                !loadedLocalFiles.contains(stdPath),
                let draft = exporter.loadDraft(fromArchivedFile: summary.fileURL) {
                 loadedLocalFiles.insert(stdPath)

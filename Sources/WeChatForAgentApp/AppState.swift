@@ -688,6 +688,7 @@ final class AppState: ObservableObject {
                 (summary, stored) = await Task.detached(priority: .userInitiated) { () -> (ExportedChatSummary?, [ChatMessage]) in
                     guard let found = repo.findSessionExact(matchingTitle: title, settings: liveSettings) else { return (nil, []) }
                     if found.origin == .localArchive,
+                       MarkdownExporter.isSafeChatArchiveFile(found.fileURL, in: liveSettings.exportDirectoryURL),
                        let rawDraft = MarkdownExporter().loadDraft(fromArchivedFile: found.fileURL)
                     {
                         return (found, rawDraft.messages)
@@ -2183,12 +2184,7 @@ final class AppState: ObservableObject {
     nonisolated static func isSummaryWithinCurrentSources(_ summary: ExportedChatSummary, settings: AppSettings) -> Bool {
         switch summary.origin {
         case .localArchive:
-            let resolvedChatsDir = settings.exportDirectoryURL
-                .appendingPathComponent("chats", isDirectory: true)
-                .standardizedFileURL.resolvingSymlinksInPath().path
-            let resolvedFileURL = summary.fileURL.standardizedFileURL.resolvingSymlinksInPath()
-            return resolvedFileURL.deletingLastPathComponent().path == resolvedChatsDir
-                && resolvedFileURL.pathExtension.lowercased() == "md"
+            return MarkdownExporter.isSafeChatArchiveFile(summary.fileURL, in: settings.exportDirectoryURL)
         case .rawMemoryHub:
             return settings.rawMemoryHubEnabled
         case .externalFolder:

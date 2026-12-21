@@ -137,22 +137,13 @@ public actor ArchiveCoordinator {
     ) throws {
         _ = invalidate(title: title, sessionKey: sessionKey)
         if moveToTrash {
-            // Enforce strict non-symlink + chats/ confinement + resolved `.md` check before trashing!
+            // Enforce strict non-symlink + exact chats/ parent + resolved `.md` check before trashing!
+            guard MarkdownExporter.isSafeChatArchiveFile(fileURL, in: rootDir) else {
+                throw MarkdownExporter.ExportError.invalidTargetPath
+            }
             let fm = FileManager.default
-            if let attrs = try? fm.attributesOfItem(atPath: fileURL.path),
-               let fileType = attrs[.type] as? FileAttributeType,
-               fileType == .typeSymbolicLink
-            {
-                throw MarkdownExporter.ExportError.invalidTargetPath
-            }
-            let stdRoot = rootDir.standardizedFileURL.resolvingSymlinksInPath().path
             let resolvedURL = fileURL.standardizedFileURL.resolvingSymlinksInPath()
-            let stdFile = resolvedURL.path
-            guard stdFile.hasPrefix(stdRoot + "/chats/"),
-                  resolvedURL.pathExtension.lowercased() == "md" else {
-                throw MarkdownExporter.ExportError.invalidTargetPath
-            }
-            if fm.fileExists(atPath: stdFile) {
+            if fm.fileExists(atPath: resolvedURL.path) {
                 try fm.trashItem(at: resolvedURL, resultingItemURL: nil)
             }
             try exporter.rebuildIndex(in: rootDir)

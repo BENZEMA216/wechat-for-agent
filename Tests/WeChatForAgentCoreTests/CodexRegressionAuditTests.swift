@@ -969,5 +969,97 @@ final class CodexRegressionAuditTests: XCTestCase {
         let finalLoaded = SettingsStore(fileURL: cfgURL).load()
         XCTAssertEqual(finalLoaded.selfNames, ["CustomUser"], "Concurrent corrupt recovery must NEVER overwrite a valid concurrent save")
         XCTAssertFalse(FileManager.default.fileExists(atPath: cfgDir.appendingPathComponent(".settings.json.corrupt-lock").path))
+
+        // E) Round-5 symlink confinement, unbridged middle-insert gap, post-gap unstamped run order, and on-disk gap healing!
+        //    1) `.md` symlink inside `chats/` pointing to an old directory is ignored by listExportedChats and loadMessages
+        let symParentChats = nestedParent.appendingPathComponent("chats", isDirectory: true)
+        try FileManager.default.createDirectory(at: symParentChats, withIntermediateDirectories: true)
+        let plantedSymlink = symParentChats.appendingPathComponent("linked_old.md")
+        try FileManager.default.createSymbolicLink(at: plantedSymlink, withDestinationURL: nestedOldRes.summary.fileURL)
+        XCTAssertTrue(
+            MarkdownExporter().listExportedChats(in: nestedParent).isEmpty,
+            "Symlink inside chats/ pointing to an external/old directory must NEVER be enumerated"
+        )
+        let symFakeSummary = ExportedChatSummary(
+            title: "旧目录会话",
+            fileURL: plantedSymlink,
+            relativePath: "chats/linked_old.md",
+            messageCount: 1,
+            source: .ambientOCR,
+            isGroup: false,
+            redacted: false,
+            exportedAt: Date(),
+            dateRange: nil,
+            origin: .localArchive
+        )
+        XCTAssertTrue(
+            UnifiedWeChatRepository().loadMessages(for: symFakeSummary, settings: switchedParentSettings, scope: .all).isEmpty,
+            "Symlink archive inside chats/ must NEVER be read by UnifiedWeChatRepository.loadMessages"
+        )
+
+        //    2) Inserting unbridged `[X@10]` into `[A@09, GAP, B@11]` MUST preserve the gap
+        let gapMiddleStored = [
+            ChatMessage(sender: "Alice", side: .peer, text: "早安", timeLabel: "2026-12-22 09:00"),
+            ChatMessage(sender: "系统", side: .system, text: "跳过消息", isGapMarker: true),
+            ChatMessage(sender: "Bob", side: .peer, text: "中午好", timeLabel: "2026-12-22 11:00"),
+        ]
+        let gapMiddleIncoming = [
+            ChatMessage(sender: "Carol", side: .peer, text: "十点插播", timeLabel: "2026-12-22 10:00"),
+        ]
+        let gapMiddleMerged = MarkdownExporter.mergeChronologicalMessages(stored: gapMiddleStored, fresh: gapMiddleIncoming, redaction: .disabled)
+        XCTAssertTrue(gapMiddleMerged.contains(where: \.isGapMarker), "Inserting unbridged X@10 between A@09 and B@11 must NOT erase the gap")
+
+        //    3) `[X@10, GAP, Y(nil), Z(nil)]` merged onto earlier history MUST stay `[Earlier, X@10, GAP, Y, Z]` (NEVER `[X, Z, GAP, Y]`)
+        let earlierOnly = [
+            ChatMessage(sender: "Alice", side: .peer, text: "昨天旧消息", timeLabel: "2026-12-21 08:00"),
+        ]
+        let gappedTail = [
+            ChatMessage(sender: "Alice", side: .peer, text: "十点消息", timeLabel: "2026-12-22 10:00"),
+            ChatMessage(sender: "系统", side: .system, text: "跳过消息", isGapMarker: true),
+            ChatMessage(sender: "Bob", side: .peer, text: "断层后第一句", timeLabel: nil),
+            ChatMessage(sender: "Bob", side: .peer, text: "断层后第二句", timeLabel: nil),
+        ]
+        let gappedTailMerged = MarkdownExporter.mergeChronologicalMessages(stored: earlierOnly, fresh: gappedTail, redaction: .disabled)
+        let nonGapOrder = gappedTailMerged.filter { !$0.isGapMarker }.map(\.text)
+        XCTAssertEqual(nonGapOrder, ["昨天旧消息", "十点消息", "断层后第一句", "断层后第二句"], "Post-gap unstamped run [Y, Z] must preserve exact order")
+        let gapIdx = try XCTUnwrap(gappedTailMerged.firstIndex(where: \.isGapMarker))
+        XCTAssertEqual(gappedTailMerged[gapIdx + 1].text, "断层后第一句", "Gap marker must stay directly before Y")
+
+        //    4) Healing `[A, GAP, B]` with contiguous `[A, B]` MUST write healed archive to disk (no stale gap on reload!)
+        let healDir = dir.appendingPathComponent("heal-gap-disk", isDirectory: true)
+        let healExporter = MarkdownExporter()
+        let firstWithGap = try healExporter.export(
+            draft: ChatSessionDraft(
+                title: "断层愈合测试",
+                isGroup: false,
+                source: .ambientOCR,
+                messages: [
+                    ChatMessage(sender: "Alice", side: .peer, text: "第一句", timeLabel: "2026-12-22 09:00"),
+                    ChatMessage(sender: "系统", side: .system, text: "跳过消息", isGapMarker: true),
+                    ChatMessage(sender: "Bob", side: .peer, text: "第二句", timeLabel: "2026-12-22 09:00"),
+                ]
+            ),
+            to: healDir,
+            redaction: .disabled,
+            mergeExisting: true
+        )
+        XCTAssertTrue(try XCTUnwrap(healExporter.loadDraft(fromArchivedFile: firstWithGap.summary.fileURL)).messages.contains(where: \.isGapMarker))
+        let secondBridged = try healExporter.export(
+            draft: ChatSessionDraft(
+                title: "断层愈合测试",
+                isGroup: false,
+                source: .ambientOCR,
+                messages: [
+                    ChatMessage(sender: "Alice", side: .peer, text: "第一句", timeLabel: "2026-12-22 09:00"),
+                    ChatMessage(sender: "Bob", side: .peer, text: "第二句", timeLabel: "2026-12-22 09:00"),
+                ]
+            ),
+            to: healDir,
+            redaction: .disabled,
+            mergeExisting: true
+        )
+        let reloadedHealed = try XCTUnwrap(healExporter.loadDraft(fromArchivedFile: secondBridged.summary.fileURL))
+        XCTAssertFalse(reloadedHealed.messages.contains(where: \.isGapMarker), "Bridging [A, GAP, B] with [A, B] MUST persist healed gap to disk")
+        XCTAssertEqual(reloadedHealed.messages.map(\.text), ["第一句", "第二句"])
     }
 }

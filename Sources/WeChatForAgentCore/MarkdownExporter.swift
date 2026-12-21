@@ -241,6 +241,7 @@ public final class MarkdownExporter {
         var finalRedacted: Bool
         var totalRedactionStats: RedactionStats
         var existingTextOnDisk: String? = nil
+        var existingGapStructureOnDisk: [Bool]? = nil
 
         if mergeExisting, fm.fileExists(atPath: fileURL.path),
            let existingText = try? String(contentsOf: fileURL, encoding: .utf8)
@@ -313,6 +314,7 @@ public final class MarkdownExporter {
                     totalRedactionStats = RedactionStats()
                     finalRedacted = false
                 }
+                existingGapStructureOnDisk = existingMessages.map(\.isGapMarker)
                 let mergeOut = mergeMessages(
                     existing: existingMessages,
                     incoming: processedDraft.messages,
@@ -365,11 +367,17 @@ public final class MarkdownExporter {
             sessionKey: sessionKey
         )
 
-        // Skip redundant disk churn & INDEX.md rebuilds when merging produced zero new or upgraded content,
+        // Skip redundant disk churn & INDEX.md rebuilds when merging produced zero new, upgraded, or gap-structure changes,
         // EXCEPT always self-heal if INDEX.md is missing on disk (e.g. after a prior transient I/O error).
         let indexURL = rootDir.appendingPathComponent("INDEX.md")
         let indexMissing = !fm.fileExists(atPath: indexURL.path)
-        let shouldWrite = !mergedWithExisting || addedCount > 0 || upgradedCount > 0 || (redaction.enabled && totalRedactionStats.total > 0) || existingTextOnDisk == nil
+        let gapStructureChanged = existingGapStructureOnDisk.map { $0 != finalMessages.map(\.isGapMarker) } ?? false
+        let shouldWrite = !mergedWithExisting
+            || addedCount > 0
+            || upgradedCount > 0
+            || gapStructureChanged
+            || (redaction.enabled && totalRedactionStats.total > 0)
+            || existingTextOnDisk == nil
         if shouldWrite {
             try atomicWrite(string: markdown, to: fileURL)
             try rebuildIndex(in: rootDir)
@@ -504,18 +512,37 @@ public final class MarkdownExporter {
         )
     }
 
+    /// Strict boundary validator for local archive files under `<rootDir>/chats/*.md`:
+    /// rejects symlinks (including `.md` symlinks pointing at an older archive directory or non-`.md` file)
+    /// and verifies the resolved file's direct parent is `<rootDir>/chats` with `.md` extension.
+    public static func isSafeChatArchiveFile(_ fileURL: URL, in rootDir: URL) -> Bool {
+        let fm = FileManager.default
+        if let attrs = try? fm.attributesOfItem(atPath: fileURL.path),
+           let fileType = attrs[.type] as? FileAttributeType,
+           fileType == .typeSymbolicLink
+        {
+            return false
+        }
+        let resolvedChatsDir = rootDir
+            .appendingPathComponent("chats", isDirectory: true)
+            .standardizedFileURL.resolvingSymlinksInPath().path
+        let resolvedFile = fileURL.standardizedFileURL.resolvingSymlinksInPath()
+        return resolvedFile.deletingLastPathComponent().path == resolvedChatsDir
+            && resolvedFile.pathExtension.lowercased() == "md"
+    }
+
     public func listExportedChats(in rootDir: URL) -> [ExportedChatSummary] {
         let chatsDir = rootDir.appendingPathComponent("chats", isDirectory: true)
         guard let urls = try? fm.contentsOfDirectory(
             at: chatsDir,
-            includingPropertiesForKeys: [.contentModificationDateKey],
+            includingPropertiesForKeys: [.contentModificationDateKey, .isSymbolicLinkKey],
             options: [.skipsHiddenFiles]
         ) else {
             return []
         }
 
         var items: [ExportedChatSummary] = []
-        for url in urls where url.pathExtension.lowercased() == "md" {
+        for url in urls where Self.isSafeChatArchiveFile(url, in: rootDir) {
             guard let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
             items.append(parseSummary(from: text, fileURL: url))
         }
@@ -523,11 +550,10 @@ public final class MarkdownExporter {
     }
 
     public func deleteExportedChat(fileURL: URL, in rootDir: URL) throws {
-        let stdRoot = rootDir.standardizedFileURL.path
-        let stdFile = fileURL.standardizedFileURL.path
-        guard stdFile.hasPrefix(stdRoot + "/chats/"), fileURL.pathExtension.lowercased() == "md" else {
+        guard Self.isSafeChatArchiveFile(fileURL, in: rootDir) else {
             throw ExportError.invalidTargetPath
         }
+        let stdFile = fileURL.standardizedFileURL.resolvingSymlinksInPath().path
         if fm.fileExists(atPath: stdFile) {
             try fm.removeItem(atPath: stdFile)
         }
@@ -1810,7 +1836,10 @@ public final class MarkdownExporter {
                     for (rIdx, gap) in existingGapBefore where rIdx > 0 && rIdx < dropFrom {
                         mergedGaps[rIdx] = gap
                     }
-                    if dropFrom > 0, let boundaryGap = existingGapBefore[dropFrom], matchedIncomingPrefix.contains(0) {
+                    // In Step 4b, `existingReal[dropFrom - 1]` was NOT matched by `incoming`, so any existing
+                    // gap directly before `dropFrom` (or between `dropFrom - 1` and `eStart` when `incoming` did not
+                    // connect both endpoints) is unbridged and MUST remain before `dropFrom`!
+                    if dropFrom > 0, let boundaryGap = existingGapBefore[dropFrom] {
                         mergedGaps[dropFrom] = boundaryGap
                     }
                     var incomingKeptGaps: [Int: ChatMessage] = [:]
@@ -2049,7 +2078,7 @@ public final class MarkdownExporter {
                 } else {
                     runs.append(TimeRun(anchor: .afterTime(t), items: [(inIdx, msg)]))
                 }
-            } else if !runs.isEmpty && incomingGapBefore[inIdx] == nil {
+            } else if !runs.isEmpty && leadingUnstamped.isEmpty && incomingGapBefore[inIdx] == nil {
                 runs[runs.count - 1].items.append((inIdx, msg))
             } else {
                 leadingUnstamped.append((inIdx, msg))
@@ -2120,25 +2149,40 @@ public final class MarkdownExporter {
         }
 
         // Exact O(N + M) positional gap preservation:
-        // - Keep an `existing` gap at `rIdx` iff nothing was inserted between `rIdx - 1` and `rIdx`
-        //   AND `incoming` did not bridge them contiguously.
-        // - Keep an `incoming` gap at `inIdx` iff `existing` did not bridge `(inIdx - 1, inIdx)` contiguously.
+        // - An `existing` gap at `rIdx` is healed ONLY if `incoming` connects BOTH endpoints `(rIdx - 1, rIdx)`
+        //   contiguously with zero internal gap markers in `incoming`! Inserting an unbridged message `X` in between
+        //   (e.g. `[A@09, GAP, B@11] + [X@10]`) does NOT bridge the gap, so keep the gap before `B` (at `posOfExisting[rIdx]`).
+        // - An `incoming` gap at `inIdx` is healed ONLY if `existing` connects BOTH endpoints `(inIdx - 1, inIdx)`
+        //   contiguously with zero internal gap markers in `existing`!
         var mergedGaps: [Int: ChatMessage] = [:]
         for (rIdx, gap) in existingGapBefore where rIdx > 0 && rIdx < merged.count {
-            let stillAdjacent = posOfExisting[rIdx] == posOfExisting[rIdx - 1] + 1
             let bridgedByIncoming: Bool = {
-                guard let inPrev = matchedInIdxByEIdx[rIdx - 1], let inCur = matchedInIdxByEIdx[rIdx] else { return false }
-                return inCur == inPrev + 1 && incomingGapBefore[inCur] == nil
+                guard let inPrev = matchedInIdxByEIdx[rIdx - 1],
+                      let inCur = matchedInIdxByEIdx[rIdx],
+                      inPrev < inCur else {
+                    return false
+                }
+                for step in (inPrev + 1)...inCur {
+                    if incomingGapBefore[step] != nil { return false }
+                }
+                return true
             }()
-            if stillAdjacent && !bridgedByIncoming {
+            if !bridgedByIncoming {
                 mergedGaps[posOfExisting[rIdx]] = gap
             }
         }
         var incomingKeptGaps: [Int: ChatMessage] = [:]
         for (inIdx, gap) in incomingGapBefore where inIdx > 0 && inIdx < remappedIncoming.count {
             let bridgedByExisting: Bool = {
-                guard let ePrev = matchedEIdxByInIdx[inIdx - 1], let eCur = matchedEIdxByInIdx[inIdx] else { return false }
-                return eCur == ePrev + 1 && existingGapBefore[eCur] == nil
+                guard let ePrev = matchedEIdxByInIdx[inIdx - 1],
+                      let eCur = matchedEIdxByInIdx[inIdx],
+                      ePrev < eCur else {
+                    return false
+                }
+                for step in (ePrev + 1)...eCur {
+                    if existingGapBefore[step] != nil { return false }
+                }
+                return true
             }()
             if !bridgedByExisting {
                 incomingKeptGaps[inIdx] = gap
