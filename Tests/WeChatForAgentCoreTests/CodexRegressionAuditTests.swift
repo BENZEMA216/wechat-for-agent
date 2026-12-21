@@ -1362,5 +1362,52 @@ final class CodexRegressionAuditTests: XCTestCase {
         XCTAssertNil(reloadedRightBound.messages.first?.timeLabel, "Y before GAP+B@11 must remain nil on reload")
         let reloadedZAfterB = try XCTUnwrap(reloadedRightBound.messages.first(where: { $0.text == "Z紧跟B" }))
         XCTAssertEqual(reloadedZAfterB.timeLabel, "2026-12-22 11:00", "Z contiguous after B@11 must inherit 11:00 on reload")
+
+        //    6) `[B@11, C@12]` + `[X@11, GAP, Y(nil), GAP, B@11, Z(nil)]` MUST clamp same-minute X@11 before matched B@11:
+        //       `[X@11, GAP, Y(nil), GAP, B@11, Z@11, C@12]` on disk reload!
+        let sameMinBoundDir = dir.appendingPathComponent("same-minute-upper-bound", isDirectory: true)
+        _ = try healExporter.export(
+            draft: ChatSessionDraft(
+                title: "同分钟上界测试",
+                isGroup: false,
+                source: .ambientOCR,
+                messages: [
+                    ChatMessage(sender: "Alice", side: .peer, text: "B十一点", timeLabel: "2026-12-22 11:00"),
+                    ChatMessage(sender: "Bob", side: .peer, text: "C十二点", timeLabel: "2026-12-22 12:00"),
+                ]
+            ),
+            to: sameMinBoundDir,
+            redaction: .disabled,
+            mergeExisting: true
+        )
+        let sameMinBoundRes = try healExporter.export(
+            draft: ChatSessionDraft(
+                title: "同分钟上界测试",
+                isGroup: false,
+                source: .ambientOCR,
+                messages: [
+                    ChatMessage(sender: "Alice", side: .peer, text: "X同十一点", timeLabel: "2026-12-22 11:00"),
+                    ChatMessage(sender: "系统", side: .system, text: "跳过1", isGapMarker: true),
+                    ChatMessage(sender: "Bob", side: .peer, text: "Y双断层中", timeLabel: nil),
+                    ChatMessage(sender: "系统", side: .system, text: "跳过2", isGapMarker: true),
+                    ChatMessage(sender: "Alice", side: .peer, text: "B十一点", timeLabel: "2026-12-22 11:00"),
+                    ChatMessage(sender: "Bob", side: .peer, text: "Z紧跟B", timeLabel: nil),
+                ]
+            ),
+            to: sameMinBoundDir,
+            redaction: .disabled,
+            mergeExisting: true
+        )
+        let reloadedSameMin = try XCTUnwrap(healExporter.loadDraft(fromArchivedFile: sameMinBoundRes.summary.fileURL))
+        XCTAssertEqual(
+            reloadedSameMin.messages.filter { !$0.isGapMarker }.map(\.text),
+            ["X同十一点", "Y双断层中", "B十一点", "Z紧跟B", "C十二点"],
+            "Same-minute X@11 before matched B@11 must stay strictly before B@11"
+        )
+        XCTAssertEqual(reloadedSameMin.messages.map(\.isGapMarker), [false, true, false, true, false, false, false])
+        let reloadedYMid = try XCTUnwrap(reloadedSameMin.messages.first(where: { $0.text == "Y双断层中" }))
+        XCTAssertNil(reloadedYMid.timeLabel, "Y between two gaps must stay nil on reload")
+        let reloadedZSameMin = try XCTUnwrap(reloadedSameMin.messages.first(where: { $0.text == "Z紧跟B" }))
+        XCTAssertEqual(reloadedZSameMin.timeLabel, "2026-12-22 11:00", "Z after B@11 must inherit 11:00 on reload")
     }
 }

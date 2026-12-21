@@ -2171,6 +2171,25 @@ public final class MarkdownExporter {
         }
         let hasAnyExistingTime = mergedCompTimes.contains { $0 != nil }
 
+        // Precompute O(M) matched-anchor slot bounds for every incoming index so NO new run (stamped or unstamped)
+        // can ever cross over a matched anchor to its left (`prevMatched + 1`) or right (`nextMatched`).
+        var prevMatchedBeforeInIdx = [Int?](repeating: nil, count: incomingReal.count)
+        var rollingPrevMatch: Int? = nil
+        for inIdx in 0..<incomingReal.count {
+            prevMatchedBeforeInIdx[inIdx] = rollingPrevMatch
+            if let eIdx = matchedEIdxByInIdx[inIdx] {
+                rollingPrevMatch = eIdx
+            }
+        }
+        var nextMatchedAfterInIdx = [Int?](repeating: nil, count: incomingReal.count)
+        var rollingNextMatch: Int? = nil
+        for inIdx in stride(from: incomingReal.count - 1, through: 0, by: -1) {
+            nextMatchedAfterInIdx[inIdx] = rollingNextMatch
+            if let eIdx = matchedEIdxByInIdx[inIdx] {
+                rollingNextMatch = eIdx
+            }
+        }
+
         var buckets = [[(inIdx: Int, msg: ChatMessage)]](repeating: [], count: merged.count + 1)
         var lastAssignedSlot = 0
         for run in runs {
@@ -2206,7 +2225,14 @@ public final class MarkdownExporter {
                     rawSlot = 0
                 }
             }
-            let slot = isUnstampedRun ? max(rawSlot, lastAssignedSlot) : rawSlot
+            var slot = isUnstampedRun ? max(rawSlot, lastAssignedSlot) : rawSlot
+            if let firstInIdx = run.items.first?.inIdx, let lastInIdx = run.items.last?.inIdx {
+                let lowerSlot = prevMatchedBeforeInIdx[firstInIdx].map { $0 + 1 } ?? 0
+                let upperSlot = nextMatchedAfterInIdx[lastInIdx] ?? merged.count
+                if lowerSlot <= upperSlot {
+                    slot = min(max(slot, lowerSlot), upperSlot)
+                }
+            }
             lastAssignedSlot = max(lastAssignedSlot, slot)
             buckets[slot].append(contentsOf: run.items)
         }
