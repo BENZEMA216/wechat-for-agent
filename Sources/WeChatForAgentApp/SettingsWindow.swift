@@ -507,6 +507,38 @@ struct SettingsView: View {
                 TextField("例如：家人群, 个人私聊", text: $excludedText)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { saveExcludedTitles() }
+                if !state.settings.excludedSessionKeys.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("已按会话键屏蔽（含已脱敏会话 · \(state.settings.excludedSessionKeys.count) 项）")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("全部清除") {
+                                state.clearExcludedSessionKeys()
+                            }
+                            .buttonStyle(.link)
+                            .font(.system(size: 10.5))
+                        }
+                        ForEach(state.settings.excludedSessionKeys, id: \.self) { key in
+                            HStack(spacing: 6) {
+                                Text("session:\(key)")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button {
+                                    state.removeExcludedSessionKey(key)
+                                } label: {
+                                    Image(systemName: "minus.circle.fill")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help("解除此会话的屏蔽")
+                            }
+                        }
+                    }
+                    .padding(.top, 2)
+                }
             }
 
             VStack(alignment: .leading, spacing: 4) {
@@ -772,8 +804,13 @@ struct SettingsView: View {
     private func saveExcludedTitles() {
         let list = splitList(excludedText)
         guard list != state.settings.excludedTitles else { return }
+        let removedTitles = Set(state.settings.excludedTitles).subtracting(list)
+        let removedKeys = Set(removedTitles.map { MarkdownExporter.computeSessionKey(forRawTitle: $0) })
         var next = state.settings
         next.excludedTitles = list
+        if !removedKeys.isEmpty {
+            next.excludedSessionKeys.removeAll { removedKeys.contains($0) }
+        }
         state.saveSettings(next, refreshChats: false)
     }
 

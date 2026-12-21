@@ -52,36 +52,70 @@ public final class SettingsStore {
             }
             return AppSettings()
         }
+        let rawData: Data
         do {
-            let data = try Data(contentsOf: fileURL)
-            let decoder = JSONDecoder()
-            return try decoder.decode(AppSettings.self, from: data)
+            rawData = try Data(contentsOf: fileURL)
         } catch {
-            // Race-free fail-closed recovery for concurrent processes & repeat launches:
-            // 1) Write the 0o600 corrupt sentinel FIRST (before touching `settings.json`).
-            // 2) Copy corrupt `settings.json` to a timestamped 0o600 backup (never creating a missing-file window).
-            // 3) Atomically replace `settings.json` in place with `failClosedFallback()` via `rename(2)`.
-            let ts = Int(Date().timeIntervalSince1970)
-            let dir = fileURL.deletingLastPathComponent()
-            let fallback = Self.failClosedFallback()
-            _ = fm.createFile(
-                atPath: corruptSentinelURL.path,
-                contents: Data("corrupt_at=\(ts)\n".utf8),
-                attributes: [.posixPermissions: 0o600]
-            )
-            _ = chmod(corruptSentinelURL.path, 0o600)
+            return recoverCorruptSettings(rawData: nil)
+        }
+        do {
+            let decoder = JSONDecoder()
+            return try decoder.decode(AppSettings.self, from: rawData)
+        } catch {
+            return recoverCorruptSettings(rawData: rawData)
+        }
+    }
 
-            var backup = dir.appendingPathComponent("settings.json.corrupt-\(ts)")
-            if fm.fileExists(atPath: backup.path) {
-                backup = dir.appendingPathComponent("settings.json.corrupt-\(ts)-\(UUID().uuidString.prefix(8))")
+    private func recoverCorruptSettings(rawData: Data?) -> AppSettings {
+        // Race-free fail-closed recovery for concurrent processes & repeat launches:
+        // 1) Write the 0o600 corrupt sentinel FIRST (before touching `settings.json`).
+        // 2) Persist the ALREADY-READ `rawData` (never re-reading `settings.json` after a racing
+        //    thread replaced it with `fallback`!) using O_CREAT|O_EXCL on a content-hashed backup
+        //    filename so 40 concurrent readers produce at most ONE backup per unique corrupt payload.
+        // 3) Atomically replace `settings.json` in place with `failClosedFallback()` via `rename(2)`.
+        let ts = Int(Date().timeIntervalSince1970)
+        let dir = fileURL.deletingLastPathComponent()
+        let fallback = Self.failClosedFallback()
+
+        let sentinelFD = Darwin.open(corruptSentinelURL.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+        if sentinelFD >= 0 {
+            let payload = Data("corrupt_at=\(ts)\n".utf8)
+            payload.withUnsafeBytes { buf in
+                if let base = buf.baseAddress {
+                    _ = Darwin.write(sentinelFD, base, buf.count)
+                }
             }
-            if let corruptData = try? Data(contentsOf: fileURL) {
-                _ = fm.createFile(atPath: backup.path, contents: corruptData, attributes: [.posixPermissions: 0o600])
+            _ = Darwin.close(sentinelFD)
+            _ = chmod(corruptSentinelURL.path, 0o600)
+        }
+
+        if let rawData, !rawData.isEmpty {
+            let digest = TextSanitizer.sha256Prefix(rawData.base64EncodedString(), length: 12)
+            let backup = dir.appendingPathComponent("settings.json.corrupt-\(digest)")
+            let fd = Darwin.open(backup.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+            if fd >= 0 {
+                rawData.withUnsafeBytes { buf in
+                    if let base = buf.baseAddress {
+                        _ = Darwin.write(fd, base, buf.count)
+                    }
+                }
+                _ = Darwin.close(fd)
                 _ = chmod(backup.path, 0o600)
             }
-            try? save(fallback, clearCorruptSentinel: false)
-            return fallback
         }
+
+        // Only replace `settings.json` if it is still corrupt (avoid redundant writes if a sibling already repaired it).
+        let alreadyValidFallback: Bool = {
+            guard let current = try? Data(contentsOf: fileURL),
+                  let decoded = try? JSONDecoder().decode(AppSettings.self, from: current) else {
+                return false
+            }
+            return decoded == fallback
+        }()
+        if !alreadyValidFallback {
+            try? save(fallback, clearCorruptSentinel: false)
+        }
+        return fallback
     }
 
     public func save(_ settings: AppSettings) throws {

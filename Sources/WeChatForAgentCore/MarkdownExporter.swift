@@ -1302,56 +1302,78 @@ public final class MarkdownExporter {
         func finalizeOutput(_ raw: MergeOutput) -> MergeOutput {
             guard !existingGapBefore.isEmpty || !incomingGapBefore.isEmpty else { return raw }
 
-            func normOf(_ msg: ChatMessage) -> String {
-                TextSanitizer.normalizeForDedup(alignRedactedPlaceholders ? Self.normalizePlaceholdersForMatch(msg.text) : msg.text)
+            func msgKey(_ msg: ChatMessage, norm: String) -> String {
+                "\(msg.side.rawValue)|\(msg.timeLabel ?? "")|\(norm)"
+            }
+            func msgKeyOf(_ msg: ChatMessage) -> String {
+                let norm = TextSanitizer.normalizeForDedup(alignRedactedPlaceholders ? Self.normalizePlaceholdersForMatch(msg.text) : msg.text)
+                return msgKey(msg, norm: norm)
+            }
+            func pairKey(_ leftKey: String, _ rightKey: String) -> String {
+                "\(leftKey) => \(rightKey)"
             }
 
-            func isContiguousIn(
-                _ left: ChatMessage,
-                _ leftNorm: String,
-                _ right: ChatMessage,
-                _ rightNorm: String,
-                in list: [ChatMessage],
-                norms: [String],
-                gapBefore: [Int: ChatMessage]
-            ) -> Bool {
-                guard list.count >= 2 else { return false }
-                for i in 0..<(list.count - 1) {
-                    if gapBefore[i + 1] != nil { continue }
-                    if msgsMatch(left, leftNorm, list[i], norms[i]) && msgsMatch(right, rightNorm, list[i + 1], norms[i + 1]) {
-                        return true
+            // O(N + M) index of contiguous non-gap adjacent pairs in each input list independently.
+            // A gap in `existing` can ONLY be bridged by a contiguous pair in `incoming` (never by an
+            // unrelated identical pair elsewhere inside `existing`), and vice versa!
+            var existingContiguousPairs = Set<String>()
+            existingContiguousPairs.reserveCapacity(existingReal.count)
+            let existingKeys = zip(existingReal, existingNorms).map { msgKey($0.0, norm: $0.1) }
+            if existingReal.count >= 2 {
+                for i in 0..<(existingReal.count - 1) where existingGapBefore[i + 1] == nil {
+                    existingContiguousPairs.insert(pairKey(existingKeys[i], existingKeys[i + 1]))
+                }
+            }
+
+            var incomingContiguousPairs = Set<String>()
+            incomingContiguousPairs.reserveCapacity(incomingReal.count)
+            let incomingKeys = zip(incomingReal, incomingNorms).map { msgKey($0.0, norm: $0.1) }
+            if incomingReal.count >= 2 {
+                for i in 0..<(incomingReal.count - 1) where incomingGapBefore[i + 1] == nil {
+                    incomingContiguousPairs.insert(pairKey(incomingKeys[i], incomingKeys[i + 1]))
+                }
+            }
+
+            // Collect unbridged `(leftKey, rightKey)` gap boundaries and unbridged unstamped post-gap right anchors.
+            var unbridgedPairGaps: [String: ChatMessage] = [:]
+            var unbridgedPostGapByRightKey: [String: (marker: ChatMessage, bridgedBy: Set<String>)] = [:]
+            for (rIdx, marker) in existingGapBefore where rIdx > 0 && rIdx < existingReal.count {
+                let pk = pairKey(existingKeys[rIdx - 1], existingKeys[rIdx])
+                if !incomingContiguousPairs.contains(pk) {
+                    unbridgedPairGaps[pk] = marker
+                    if existingReal[rIdx].timeLabel == nil {
+                        unbridgedPostGapByRightKey[existingKeys[rIdx]] = (marker, incomingContiguousPairs)
                     }
                 }
-                return false
-            }
-
-            // Collect every post-gap anchor from `existing` and `incoming`.
-            var postGapAnchors: [(msg: ChatMessage, norm: String, marker: ChatMessage)] = []
-            for (rIdx, marker) in existingGapBefore where rIdx > 0 && rIdx < existingReal.count {
-                postGapAnchors.append((existingReal[rIdx], existingNorms[rIdx], marker))
             }
             for (inIdx, marker) in incomingGapBefore where inIdx > 0 && inIdx < incomingReal.count {
-                postGapAnchors.append((incomingReal[inIdx], incomingNorms[inIdx], marker))
+                let pk = pairKey(incomingKeys[inIdx - 1], incomingKeys[inIdx])
+                if !existingContiguousPairs.contains(pk) {
+                    unbridgedPairGaps[pk] = marker
+                    if incomingReal[inIdx].timeLabel == nil {
+                        unbridgedPostGapByRightKey[incomingKeys[inIdx]] = (marker, existingContiguousPairs)
+                    }
+                }
             }
 
             func reinsertGaps(into realList: [ChatMessage]) -> [ChatMessage] {
-                guard realList.count >= 2, !postGapAnchors.isEmpty else { return realList }
-                let listNorms = realList.map(normOf)
+                guard realList.count >= 2, (!unbridgedPairGaps.isEmpty || !unbridgedPostGapByRightKey.isEmpty) else {
+                    return realList
+                }
+                let keys = realList.map(msgKeyOf)
                 var out: [ChatMessage] = [realList[0]]
-                out.reserveCapacity(realList.count + postGapAnchors.count)
+                out.reserveCapacity(realList.count + unbridgedPairGaps.count)
                 for i in 1..<realList.count {
-                    let left = realList[i - 1]
-                    let leftNorm = listNorms[i - 1]
-                    let right = realList[i]
-                    let rightNorm = listNorms[i]
-                    let provenContiguous = isContiguousIn(left, leftNorm, right, rightNorm, in: existingReal, norms: existingNorms, gapBefore: existingGapBefore)
-                        || isContiguousIn(left, leftNorm, right, rightNorm, in: incomingReal, norms: incomingNorms, gapBefore: incomingGapBefore)
-                    if !provenContiguous,
-                       let anchor = postGapAnchors.first(where: { msgsMatch($0.msg, $0.norm, right, rightNorm) })
+                    let pk = pairKey(keys[i - 1], keys[i])
+                    if let marker = unbridgedPairGaps[pk] {
+                        out.append(marker)
+                    } else if let fallback = unbridgedPostGapByRightKey[keys[i]],
+                              !existingContiguousPairs.contains(pk),
+                              !incomingContiguousPairs.contains(pk)
                     {
-                        out.append(anchor.marker)
+                        out.append(fallback.marker)
                     }
-                    out.append(right)
+                    out.append(realList[i])
                 }
                 return out
             }

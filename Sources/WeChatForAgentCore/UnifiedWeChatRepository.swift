@@ -5,6 +5,7 @@ public struct ChatSearchHit: Identifiable, Codable, Equatable, Sendable {
     public var chatTitle: String
     public var origin: DataSourceOrigin
     public var fileURL: URL?
+    public var sessionKey: String?
     public var match: ChatMessage
     public var contextBefore: [ChatMessage]
     public var contextAfter: [ChatMessage]
@@ -14,14 +15,17 @@ public struct ChatSearchHit: Identifiable, Codable, Equatable, Sendable {
         chatTitle: String,
         origin: DataSourceOrigin,
         fileURL: URL? = nil,
+        sessionKey: String? = nil,
         match: ChatMessage,
         contextBefore: [ChatMessage] = [],
         contextAfter: [ChatMessage] = []
     ) {
-        self.id = id ?? "\(origin.rawValue):\(TextSanitizer.safeFileSlug(for: chatTitle)):\(match.id)"
+        let keyPart = (sessionKey?.isEmpty == false) ? sessionKey! : TextSanitizer.safeFileSlug(for: chatTitle)
+        self.id = id ?? "\(origin.rawValue):\(keyPart):\(match.id)"
         self.chatTitle = chatTitle
         self.origin = origin
         self.fileURL = fileURL
+        self.sessionKey = sessionKey
         self.match = match
         self.contextBefore = contextBefore
         self.contextAfter = contextAfter
@@ -220,8 +224,12 @@ public final class UnifiedWeChatRepository: Sendable {
             }
         }
         if summary.origin == .localArchive {
+            let stdRoot = settings.exportDirectoryURL.standardizedFileURL.resolvingSymlinksInPath().path
+            let resolvedPath = summary.fileURL.standardizedFileURL.resolvingSymlinksInPath().path
+            let withinCurrentExportDir = resolvedPath.hasPrefix(stdRoot + "/")
             let stdPath = summary.fileURL.standardizedFileURL.path
-            if !loadedLocalFiles.contains(stdPath),
+            if withinCurrentExportDir,
+               !loadedLocalFiles.contains(stdPath),
                let draft = exporter.loadDraft(fromArchivedFile: summary.fileURL) {
                 loadedLocalFiles.insert(stdPath)
                 batches.append(draft.messages.filter { !$0.isGapMarker })
@@ -265,8 +273,14 @@ public final class UnifiedWeChatRepository: Sendable {
             }
         }
         if summary.origin == .externalFolder {
+            let resolvedPath = summary.fileURL.standardizedFileURL.resolvingSymlinksInPath().path
+            let isStillMounted = settings.externalSourceDirs.contains { rawDir in
+                let expanded = NSString(string: rawDir).expandingTildeInPath
+                let resolvedDir = URL(fileURLWithPath: expanded).standardizedFileURL.resolvingSymlinksInPath().path
+                return resolvedPath == resolvedDir || resolvedPath.hasPrefix(resolvedDir + "/")
+            }
             let stdPath = summary.fileURL.standardizedFileURL.path
-            if loadedExternalFiles.insert(stdPath).inserted {
+            if isStillMounted && loadedExternalFiles.insert(stdPath).inserted {
                 let scanner = ExternalSourceScanner()
                 let msgs = scanner.loadMessages(for: summary, selfNames: settings.selfNames)
                 if !msgs.isEmpty {
@@ -365,7 +379,9 @@ public final class UnifiedWeChatRepository: Sendable {
         let exporter = MarkdownExporter()
         let localChats = exporter.listExportedChats(in: settings.exportDirectoryURL)
         for chat in localChats {
-            if let filter = trimmedChatFilter, !filter.isEmpty, !Self.chatMatchesFilter(chat.title, filter: filter) {
+            if let filter = trimmedChatFilter, !filter.isEmpty,
+               !Self.chatMatchesFilter(chat.title, sessionKey: chat.sessionKey, filter: filter)
+            {
                 continue
             }
             guard let rawText = try? String(contentsOf: chat.fileURL, encoding: .utf8),
@@ -379,6 +395,7 @@ public final class UnifiedWeChatRepository: Sendable {
                 chatTitle: chat.title,
                 origin: .localArchive,
                 fileURL: chat.fileURL,
+                sessionKey: chat.sessionKey,
                 query: trimmedQuery,
                 cutoffMs: cutoffMs,
                 cutoffDate: cutoffDate,
@@ -594,7 +611,12 @@ public final class UnifiedWeChatRepository: Sendable {
         return "skey:\(MarkdownExporter.computeSessionKey(forRawTitle: canon))"
     }
 
-    private static func chatMatchesFilter(_ chatTitle: String, filter: String) -> Bool {
+    private static func chatMatchesFilter(_ chatTitle: String, sessionKey: String? = nil, filter: String) -> Bool {
+        if let sk = sessionKey, !sk.isEmpty,
+           sk == MarkdownExporter.computeSessionKey(forRawTitle: filter)
+        {
+            return true
+        }
         let lowerFilter = filter.lowercased()
         if chatTitle.lowercased().contains(lowerFilter) { return true }
         let normTitle = TextSanitizer.normalizeTitle(chatTitle).lowercased()
@@ -608,6 +630,7 @@ public final class UnifiedWeChatRepository: Sendable {
         chatTitle: String,
         origin: DataSourceOrigin,
         fileURL: URL?,
+        sessionKey: String? = nil,
         query: String,
         cutoffMs: Int64?,
         cutoffDate: Date?,
@@ -639,6 +662,7 @@ public final class UnifiedWeChatRepository: Sendable {
                     chatTitle: chatTitle,
                     origin: origin,
                     fileURL: fileURL,
+                    sessionKey: sessionKey,
                     match: msg,
                     contextBefore: before,
                     contextAfter: after
@@ -649,7 +673,14 @@ public final class UnifiedWeChatRepository: Sendable {
     }
 
     private static func hitDedupKey(_ hit: ChatSearchHit) -> String {
-        let chatKey = sessionMergeKey(for: hit.chatTitle)
+        let chatKey: String
+        if let sk = hit.sessionKey, !sk.isEmpty {
+            chatKey = "skey:\(sk)"
+        } else if hit.chatTitle.contains("[") && hit.chatTitle.contains("_"), let url = hit.fileURL {
+            chatKey = "file:\(url.standardizedFileURL.path)"
+        } else {
+            chatKey = sessionMergeKey(for: hit.chatTitle)
+        }
         let normBody = TextSanitizer.normalizeForDedup(hit.match.text)
         let genericSenders: Set<String> = ["群成员", "对方", "未知", ""]
         let senderKey = (hit.match.side == .selfUser || genericSenders.contains(hit.match.sender))

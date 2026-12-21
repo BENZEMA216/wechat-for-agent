@@ -463,8 +463,10 @@ final class AppState: ObservableObject {
             return
         }
 
+        let startPrivacyVer = privacyPolicyVersion
         Task { [weak self] in
             guard let self else { return }
+            guard self.deliveryGeneration == myDeliveryGen, self.privacyPolicyVersion == startPrivacyVer else { return }
             do {
                 let targetURL: URL
                 if excluded || hasMixedSources {
@@ -482,7 +484,7 @@ final class AppState: ObservableObject {
                     targetURL = try await self.archiveDraft(draft).summary.fileURL
                     self.refreshExportedChatsAsync()
                 }
-                guard self.deliveryGeneration == myDeliveryGen else { return }
+                guard self.deliveryGeneration == myDeliveryGen, self.privacyPolicyVersion == startPrivacyVer else { return }
                 let ref = CodexDeliveryHelper.codexReference(for: targetURL)
                 guard self.copyToPasteboard(ref) else {
                     self.showOverlayFlash(title: "写入剪贴板失败", subtitle: "发送篮内容已保留，请重试", isError: true)
@@ -632,10 +634,11 @@ final class AppState: ObservableObject {
             }
 
             // If we activated WeChat solely to scroll from an editor/Codex shortcut (`⌥⇧C`), smoothly
-            // return focus to the originating app unless the user intervened manually.
+            // return focus to the originating app even when capture failed (`backfill == nil`), unless
+            // the user manually intervened or switched windows away from WeChat.
             if let orig = originatingApp,
                !orig.isTerminated,
-               backfill?.didActivateWeChat == true,
+               (backfill?.didActivateWeChat == true || NSWorkspace.shared.frontmostApplication?.bundleIdentifier == CaptureBoundary.chatBundleID),
                backfill?.stopReason != .userIntervened,
                backfill?.stopReason != .windowLost
             {
@@ -745,67 +748,88 @@ final class AppState: ObservableObject {
             // during bottom-seek or backfill can NEVER resurrect them); keep untitled fallback captures ephemeral.
             var savedFileURL: URL? = nil
             let epochNow = await self.archiveCoordinator.currentEpoch(forTitle: title, sessionKey: summary?.sessionKey)
+            guard self.deliveryGeneration == myDeliveryGen else { return }
+            if self.privacyPolicyVersion != startPrivacyVer {
+                self.showOverlayFlash(
+                    title: "隐私或数据源设置已变更",
+                    subtitle: "已中止本次旧抓取交付，未写入文件或剪贴板，请重试",
+                    style: .warning,
+                    durationSeconds: 2.6
+                )
+                return
+            }
             let deletedOrExcludedMidGrab = backfill.wasForgottenDuringCapture
                 || (!usedFallbackTitle && epochNow != backfill.initialEpoch)
                 || self.settings.isSessionExcluded(title: title, sessionKey: summary?.sessionKey)
+            let scope = snapshot.quickCopyScope
+            let isDateBounded = (scope == .today || scope == .last7Days)
 
-            if usedFallbackTitle {
-                if asFileRef {
+            if !usedFallbackTitle && !deletedOrExcludedMidGrab {
+                if let summary, summary.origin == .localArchive, !hasArchiveUpgrade,
+                   FileManager.default.fileExists(atPath: summary.fileURL.path),
+                   summary.satisfiesRedaction(effectiveRedaction)
+                {
+                    savedFileURL = summary.fileURL
+                } else {
                     let draft = ChatSessionDraft(
-                        title: displayTitle,
-                        isGroup: backfill.isGroup,
+                        title: title,
+                        isGroup: backfill.isGroup || (summary?.isGroup ?? false),
                         source: .ambientOCR,
-                        messages: finalMessages
+                        messages: mergedAll,
+                        sessionKey: summary?.sessionKey ?? MarkdownExporter.computeSessionKey(forRawTitle: title)
                     )
-                    savedFileURL = Self.materializeEphemeralExport(
+                    savedFileURL = try? await self.archiveCoordinator.exportExplicit(
                         draft: draft,
-                        exportRoot: liveSettings.exportDirectoryURL,
+                        to: liveSettings.exportDirectoryURL,
                         redaction: effectiveRedaction,
-                        uniqueSuffix: true
-                    )
+                        mergeExisting: liveSettings.mergeExistingSession,
+                        pushRawMemory: liveSettings.rawMemorySyncEnabled,
+                        rawMemoryEndpoint: liveSettings.rawMemoryEndpoint,
+                        expectedEpoch: backfill.initialEpoch
+                    ).summary.fileURL
+                    self.refreshExportedChatsAsync()
                 }
-            } else if deletedOrExcludedMidGrab {
-                if asFileRef {
-                    let draft = ChatSessionDraft(
-                        title: displayTitle,
-                        isGroup: backfill.isGroup,
-                        source: .ambientOCR,
-                        messages: finalMessages
-                    )
-                    savedFileURL = Self.materializeEphemeralExport(
-                        draft: draft,
-                        exportRoot: liveSettings.exportDirectoryURL,
-                        redaction: effectiveRedaction,
-                        uniqueSuffix: true
-                    )
-                }
-            } else if let summary, summary.origin == .localArchive, !hasArchiveUpgrade,
-               FileManager.default.fileExists(atPath: summary.fileURL.path),
-               summary.satisfiesRedaction(effectiveRedaction) {
-                savedFileURL = summary.fileURL
-            } else {
-                let draft = ChatSessionDraft(
-                    title: title,
-                    isGroup: backfill.isGroup || (summary?.isGroup ?? false),
-                    source: .ambientOCR,
-                    messages: mergedAll,
-                    sessionKey: summary?.sessionKey ?? MarkdownExporter.computeSessionKey(forRawTitle: title)
-                )
-                savedFileURL = try? await self.archiveCoordinator.exportExplicit(
-                    draft: draft,
-                    to: liveSettings.exportDirectoryURL,
-                    redaction: effectiveRedaction,
-                    mergeExisting: liveSettings.mergeExistingSession,
-                    pushRawMemory: liveSettings.rawMemorySyncEnabled,
-                    rawMemoryEndpoint: liveSettings.rawMemoryEndpoint,
-                    expectedEpoch: backfill.initialEpoch
-                ).summary.fileURL
-                self.refreshExportedChatsAsync()
             }
 
             guard self.deliveryGeneration == myDeliveryGen else { return }
+            if self.privacyPolicyVersion != startPrivacyVer {
+                self.showOverlayFlash(
+                    title: "隐私或数据源设置已变更",
+                    subtitle: "已中止本次旧抓取交付，未修改剪贴板，请重试",
+                    style: .warning,
+                    durationSeconds: 2.6
+                )
+                return
+            }
+
+            // For date-bounded scopes (`.today` / `.last7Days`), or untitled/deleted-mid-grab captures,
+            // ALWAYS link a unique scoped ephemeral export containing ONLY `finalMessages` so `@path`
+            // NEVER points at a full-history archive!
+            let deliveryFileURL: URL?
+            if isDateBounded || usedFallbackTitle || deletedOrExcludedMidGrab {
+                if asFileRef || isDateBounded {
+                    let scopedDraft = ChatSessionDraft(
+                        title: isDateBounded ? title : displayTitle,
+                        isGroup: backfill.isGroup || (summary?.isGroup ?? false),
+                        source: .ambientOCR,
+                        messages: finalMessages,
+                        sourceDetail: isDateBounded ? scope.displayLabel : nil
+                    )
+                    deliveryFileURL = Self.materializeEphemeralExport(
+                        draft: scopedDraft,
+                        exportRoot: liveSettings.exportDirectoryURL,
+                        redaction: effectiveRedaction,
+                        uniqueSuffix: true
+                    )
+                } else {
+                    deliveryFileURL = nil
+                }
+            } else {
+                deliveryFileURL = savedFileURL
+            }
 
             let skippedMedia = backfill.skippedMediaCount
+            let finalNonGapCount = finalMessages.filter { !$0.isGapMarker }.count
             let capturedImages = finalMessages.filter { !$0.isGapMarker && $0.text.hasPrefix("[图片] @") }.count
             let origImages = min(
                 capturedImages,
@@ -823,7 +847,6 @@ final class AppState: ObservableObject {
                 richParts.append("\(enrichedLinks) 条卡片链接")
             }
 
-            let scope = snapshot.quickCopyScope
             let stopReason = backfill.stopReason
             let scopeSatisfied = AmbientWeChatCollector.isScopeSatisfied(
                 scope: scope,
@@ -831,7 +854,7 @@ final class AppState: ObservableObject {
             )
 
             if asFileRef {
-                guard let fileURL = savedFileURL else {
+                guard let fileURL = deliveryFileURL else {
                     self.showOverlayFlash(title: "保存当前会话失败", subtitle: "无法写入归档文件", isError: true)
                     return
                 }
@@ -849,11 +872,13 @@ final class AppState: ObservableObject {
                     refSub = "\(richParts.joined(separator: " · ")) · 已写入 @路径，不切换窗口"
                 } else if skippedMedia > 0 && !liveSettings.captureImagesInOCR {
                     refSub = "已跳过图片（可在设置开启「附带聊天图片」）"
+                } else if isDateBounded {
+                    refSub = "已导出\(scope.displayLabel)范围 Markdown，不切换当前窗口"
                 } else {
                     refSub = "已写入剪贴板，不切换当前窗口"
                 }
                 self.showOverlayFlash(
-                    title: "已复制当前会话 @路径「\(displayTitle)」· \(finalMessages.count) 条",
+                    title: "已复制当前会话 @路径「\(displayTitle)」· \(finalNonGapCount) 条",
                     subtitle: refSub,
                     style: isPartialRef ? .warning : .success,
                     durationSeconds: isPartialRef ? 3.0 : 2.2
@@ -864,7 +889,7 @@ final class AppState: ObservableObject {
             let bundle = CodexDeliveryHelper.formatClipboardBundle(
                 title: displayTitle,
                 messages: finalMessages,
-                archiveFileURL: savedFileURL,
+                archiveFileURL: deliveryFileURL,
                 redaction: effectiveRedaction
             )
             guard self.copyToPasteboard(bundle.text) else {
@@ -875,11 +900,11 @@ final class AppState: ObservableObject {
 
             let defaultSub: String
             if !richParts.isEmpty {
-                let tail = savedFileURL != nil ? "已附 @文件地址，直接 ⌘V 给 Agent" : "已写入剪贴板，直接 ⌘V 给 Agent"
+                let tail = deliveryFileURL != nil ? "已附 @文件地址，直接 ⌘V 给 Agent" : "已写入剪贴板，直接 ⌘V 给 Agent"
                 defaultSub = "\(richParts.joined(separator: " · ")) · \(tail)"
             } else if skippedMedia > 0 && !liveSettings.captureImagesInOCR {
                 defaultSub = "已跳过图片（可在设置开启「附带聊天图片」）"
-            } else if savedFileURL != nil {
+            } else if deliveryFileURL != nil {
                 defaultSub = "已附带 @文件地址，直接 ⌘V 给 Agent"
             } else {
                 defaultSub = "已写入剪贴板，不切换当前窗口"
@@ -988,12 +1013,13 @@ final class AppState: ObservableObject {
             let snapshot = settings
             let repo = unifiedRepository
             Task { [weak self] in
-                enum MaterializeOutcome: Sendable {
-                    case ready(URL)
+                enum LoadOutcome: Sendable {
+                    case messages([ChatMessage])
                     case emptyForScope
                     case failed
                 }
-                let outcome = await Task.detached(priority: .userInitiated) { () -> MaterializeOutcome in
+                // Phase 1: strictly read-only background load (NEVER write to disk before re-verifying generation & privacy!).
+                let loadOutcome = await Task.detached(priority: .userInitiated) { () -> LoadOutcome in
                     if isDateBounded {
                         let scopedMsgs = repo.loadMessages(for: summary, settings: snapshot, scope: effectiveScope)
                             .filter { !$0.isGapMarker }
@@ -1002,34 +1028,22 @@ final class AppState: ObservableObject {
                                 .filter { !$0.isGapMarker }
                             return anyMsgs.isEmpty ? .failed : .emptyForScope
                         }
-                        let draft = ChatSessionDraft(
-                            title: summary.title,
-                            isGroup: summary.isGroup,
-                            source: summary.source,
-                            messages: scopedMsgs,
-                            sourceDetail: effectiveScope.displayLabel
-                        )
-                        guard let url = Self.materializeEphemeralExport(
-                            draft: draft,
-                            exportRoot: snapshot.exportDirectoryURL,
-                            redaction: snapshot.defaultRedaction,
-                            uniqueSuffix: true
-                        ) else {
-                            return .failed
-                        }
-                        return .ready(url)
+                        return .messages(scopedMsgs)
                     }
-                    guard let fileURL = Self.materializeSession(summary, settings: snapshot, repository: repo) else {
-                        return .failed
-                    }
-                    return .ready(fileURL)
+                    let allMsgs = repo.loadMessages(
+                        for: summary,
+                        settings: snapshot,
+                        scope: .all,
+                        limit: Self.materializeMessageLimit
+                    ).filter { !$0.isGapMarker }
+                    return allMsgs.isEmpty ? .failed : .messages(allMsgs)
                 }.value
                 guard let self, self.deliveryGeneration == myDeliveryGen else { return }
                 guard self.privacyPolicyVersion == startPrivacyVer else {
-                    self.showOverlayFlash(title: "隐私或数据源设置已变更", subtitle: "已中止旧复制任务，请重试", style: .warning)
+                    self.showOverlayFlash(title: "隐私或数据源设置已变更", subtitle: "已中止旧复制任务，未写入文件或剪贴板，请重试", style: .warning)
                     return
                 }
-                switch outcome {
+                switch loadOutcome {
                 case .emptyForScope:
                     let title = "「\(summary.title)」在\(effectiveScope.displayLabel)内暂无消息"
                     self.showToast(title, isError: false)
@@ -1044,7 +1058,24 @@ final class AppState: ObservableObject {
                     self.showToast("无法读取「\(summary.title)」", isError: true)
                     self.showOverlayFlash(title: "无法读取「\(summary.title)」", subtitle: "该来源暂时没有可读消息", isError: true)
                     return
-                case let .ready(fileURL):
+                case let .messages(msgs):
+                    let draft = ChatSessionDraft(
+                        title: summary.title,
+                        isGroup: summary.isGroup,
+                        source: summary.source,
+                        messages: msgs,
+                        sourceDetail: isDateBounded ? effectiveScope.displayLabel : summary.origin.displayName
+                    )
+                    guard let fileURL = Self.materializeEphemeralExport(
+                        draft: draft,
+                        exportRoot: snapshot.exportDirectoryURL,
+                        redaction: snapshot.defaultRedaction,
+                        uniqueSuffix: true
+                    ) else {
+                        self.showToast("无法导出「\(summary.title)」", isError: true)
+                        self.showOverlayFlash(title: "无法导出「\(summary.title)」", subtitle: "未能生成本地 Markdown 副本", isError: true)
+                        return
+                    }
                     let ref = CodexDeliveryHelper.codexReference(for: fileURL)
                     guard self.copyToPasteboard(ref) else {
                         self.showOverlayFlash(title: "写入剪贴板失败", subtitle: "未能复制 @路径，请重试", isError: true)
@@ -1140,44 +1171,63 @@ final class AppState: ObservableObject {
         let myDeliveryGen = deliveryGeneration
         let startPrivacyVer = privacyPolicyVersion
         let effectiveScope = scope ?? settings.quickCopyScope
+        let isDateBounded = (effectiveScope == .today || effectiveScope == .last7Days)
         let snapshot = settings
         let repo = unifiedRepository
         Task { [weak self] in
-            let result = await Task.detached(priority: .userInitiated) { () -> (fileURL: URL?, text: String)? in
-                let msgs = repo.loadMessages(for: summary, settings: snapshot, scope: effectiveScope)
+            // Phase 1: strictly read-only load in background (NEVER write to disk before re-verifying generation & privacy!).
+            let msgs = await Task.detached(priority: .userInitiated) { () -> [ChatMessage] in
+                repo.loadMessages(for: summary, settings: snapshot, scope: effectiveScope)
                     .filter { !$0.isGapMarker }
-                guard !msgs.isEmpty else { return nil }
-                let fileURL: URL?
-                let safeToLinkLocalFile = summary.origin == .localArchive
-                    && FileManager.default.fileExists(atPath: summary.fileURL.path)
-                    && summary.satisfiesRedaction(snapshot.defaultRedaction)
-                if safeToLinkLocalFile {
-                    fileURL = summary.fileURL
-                } else {
-                    fileURL = Self.materializeSession(summary, settings: snapshot, repository: repo)
-                }
-                let bundle = CodexDeliveryHelper.formatClipboardBundle(
-                    title: summary.title,
-                    messages: msgs,
-                    archiveFileURL: fileURL,
-                    redaction: snapshot.defaultRedaction
-                )
-                return (fileURL, bundle.text)
             }.value
             guard let self, self.deliveryGeneration == myDeliveryGen else { return }
             guard self.privacyPolicyVersion == startPrivacyVer else {
-                self.showOverlayFlash(title: "隐私或数据源设置已变更", subtitle: "已中止旧发送任务，请重试", style: .warning)
+                self.showOverlayFlash(title: "隐私或数据源设置已变更", subtitle: "已中止旧发送任务，未写入文件或剪贴板，请重试", style: .warning)
                 return
             }
-            guard let result else {
-                self.showOverlayFlash(title: "无法读取「\(summary.title)」", subtitle: "未打开 Codex", isError: true)
+            guard !msgs.isEmpty else {
+                self.showOverlayFlash(
+                    title: isDateBounded
+                        ? "「\(summary.title)」在\(effectiveScope.displayLabel)内暂无消息"
+                        : "无法读取「\(summary.title)」",
+                    subtitle: "未打开 Codex",
+                    style: isDateBounded ? .warning : .error
+                )
                 return
             }
-            guard self.copyToPasteboard(result.text) else {
+            let fileURL: URL?
+            let safeToLinkLocalFile = !isDateBounded
+                && summary.origin == .localArchive
+                && FileManager.default.fileExists(atPath: summary.fileURL.path)
+                && summary.satisfiesRedaction(snapshot.defaultRedaction)
+            if safeToLinkLocalFile {
+                fileURL = summary.fileURL
+            } else {
+                let scopedDraft = ChatSessionDraft(
+                    title: summary.title,
+                    isGroup: summary.isGroup,
+                    source: summary.source,
+                    messages: msgs,
+                    sourceDetail: isDateBounded ? effectiveScope.displayLabel : summary.origin.displayName
+                )
+                fileURL = Self.materializeEphemeralExport(
+                    draft: scopedDraft,
+                    exportRoot: snapshot.exportDirectoryURL,
+                    redaction: snapshot.defaultRedaction,
+                    uniqueSuffix: true
+                )
+            }
+            let bundle = CodexDeliveryHelper.formatClipboardBundle(
+                title: summary.title,
+                messages: msgs,
+                archiveFileURL: fileURL,
+                redaction: snapshot.defaultRedaction
+            )
+            guard self.copyToPasteboard(bundle.text) else {
                 self.showOverlayFlash(title: "写入剪贴板失败", subtitle: "未打开 Codex，请重试", isError: true)
                 return
             }
-            self.openCodexDeepLink(fileURL: result.fileURL, bundleText: result.text, title: summary.title)
+            self.openCodexDeepLink(fileURL: fileURL, bundleText: bundle.text, title: summary.title)
         }
     }
 
@@ -1220,7 +1270,7 @@ final class AppState: ObservableObject {
             next.excludedTitles.append(slug)
         }
         guard saveSettings(next, refreshChats: false) else { return }
-        collector.forgetSession(title: summary.title)
+        collector.forgetSession(title: summary.title, sessionKey: effectiveSessionKey)
 
         let coord = archiveCoordinator
         let root = settings.exportDirectoryURL
@@ -1247,6 +1297,20 @@ final class AppState: ObservableObject {
                 self?.showToast("已屏蔽「\(summary.title)」，后续不再收录（已保留历史文件）")
             }
         }
+    }
+
+    func removeExcludedSessionKey(_ key: String) {
+        var next = settings
+        next.excludedSessionKeys.removeAll { $0 == key }
+        next.excludedTitles.removeAll { MarkdownExporter.computeSessionKey(forRawTitle: $0) == key }
+        _ = saveSettings(next, refreshChats: false)
+    }
+
+    func clearExcludedSessionKeys() {
+        guard !settings.excludedSessionKeys.isEmpty else { return }
+        var next = settings
+        next.excludedSessionKeys.removeAll()
+        _ = saveSettings(next, refreshChats: false)
     }
 
     private func isExcludedTitle(_ title: String, sessionKey: String? = nil) -> Bool {
@@ -1290,8 +1354,10 @@ final class AppState: ObservableObject {
     func importFiles(_ urls: [URL]) {
         guard !urls.isEmpty, !isImportingFiles else { return }
         isImportingFiles = true
-        let selfNames = settings.selfNames
+        deliveryGeneration &+= 1
+        let myDeliveryGen = deliveryGeneration
         let startPrivacyVer = privacyPolicyVersion
+        let selfNames = settings.selfNames
         let coord = archiveCoordinator
 
         Task { [weak self] in
@@ -1322,12 +1388,26 @@ final class AppState: ObservableObject {
 
                 if drafts.count == 1, let single = drafts.first {
                     self.onClosePopover?()
-                    self.exportAndCopyDraftAsync(single)
+                    self.exportAndCopyDraftAsync(
+                        single,
+                        existingDeliveryGen: myDeliveryGen,
+                        existingPrivacyVer: startPrivacyVer
+                    )
                     return
                 }
 
                 var totalAdded = 0
                 for draft in drafts {
+                    guard self.privacyPolicyVersion == startPrivacyVer else {
+                        self.refreshExportedChatsAsync()
+                        self.showOverlayFlash(
+                            title: "隐私或目录设置已变更",
+                            subtitle: "已中止剩余文件导入，未修改剪贴板",
+                            style: .warning,
+                            durationSeconds: 2.6
+                        )
+                        return
+                    }
                     let res = try await coord.exportExplicit(
                         draft: draft,
                         to: exportRoot,
@@ -1340,7 +1420,7 @@ final class AppState: ObservableObject {
                 }
 
                 self.refreshExportedChatsAsync()
-                self.deliveryGeneration &+= 1
+                guard self.deliveryGeneration == myDeliveryGen, self.privacyPolicyVersion == startPrivacyVer else { return }
                 let indexURL = exportRoot.appendingPathComponent("INDEX.md")
                 let ref = CodexDeliveryHelper.codexReference(for: indexURL)
                 guard self.copyToPasteboard(ref) else {
@@ -1379,10 +1459,19 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func exportAndCopyDraftAsync(_ draft: ChatSessionDraft) {
-        deliveryGeneration &+= 1
-        let myDeliveryGen = deliveryGeneration
-        let startPrivacyVer = privacyPolicyVersion
+    private func exportAndCopyDraftAsync(
+        _ draft: ChatSessionDraft,
+        existingDeliveryGen: UInt64? = nil,
+        existingPrivacyVer: UInt64? = nil
+    ) {
+        let myDeliveryGen: UInt64
+        if let existingDeliveryGen {
+            myDeliveryGen = existingDeliveryGen
+        } else {
+            deliveryGeneration &+= 1
+            myDeliveryGen = deliveryGeneration
+        }
+        let startPrivacyVer = existingPrivacyVer ?? privacyPolicyVersion
         let coord = archiveCoordinator
         let root = settings.exportDirectoryURL
         let redaction = settings.defaultRedaction
@@ -1637,7 +1726,7 @@ final class AppState: ObservableObject {
             showToast("「\(summary.title)」来自\(summary.origin.displayName)（只读挂载），不会被删除", isError: true)
             return
         }
-        collector.forgetSession(title: summary.title)
+        collector.forgetSession(title: summary.title, sessionKey: summary.sessionKey)
         let coord = archiveCoordinator
         let root = settings.exportDirectoryURL
         Task { [weak self] in
@@ -2053,12 +2142,13 @@ final class AppState: ObservableObject {
         MarkdownExporter.filterMessagesByScope(scope, messages: messages)
     }
 
-    /// Writes an ephemeral `0o600` Markdown copy under `<exportRoot>/exports/<slug>.md` (never `chats/` or `INDEX.md`).
+    /// Writes an ephemeral `0o600` Markdown copy under `<exportRoot>/exports/<slug>_<id>.md` (never `chats/` or `INDEX.md`).
+    /// Defaults to `uniqueSuffix: true` so concurrent exports for the same chat never overwrite each other's file.
     nonisolated static func materializeEphemeralExport(
         draft: ChatSessionDraft,
         exportRoot: URL,
         redaction: RedactionOptions,
-        uniqueSuffix: Bool = false
+        uniqueSuffix: Bool = true
     ) -> URL? {
         let fm = FileManager.default
         let (markdown, _) = MarkdownExporter().renderPreviewMarkdown(draft: draft, redaction: redaction)
@@ -2234,7 +2324,11 @@ extension AppState {
                 redaction: redaction
             )
             guard self.copyToPasteboard(bundle.text) else {
-                self.showOverlayFlash(title: "写入剪贴板失败", subtitle: "转发内容已归档，请从主面板重试复制", isError: true)
+                self.showOverlayFlash(
+                    title: "写入剪贴板失败",
+                    subtitle: savedFileURL != nil ? "转发内容已归档，请从主面板重试复制" : "未能写入剪贴板（未归档），请重新转发",
+                    isError: true
+                )
                 return
             }
             self.playSuccessSoundIfEnabled()

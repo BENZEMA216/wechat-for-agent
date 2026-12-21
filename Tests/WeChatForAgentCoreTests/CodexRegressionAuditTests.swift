@@ -546,4 +546,206 @@ final class CodexRegressionAuditTests: XCTestCase {
         let postGapMsg = try XCTUnwrap(reloadedGap.messages.first(where: { $0.text == "跳滚后的无时间消息" }))
         XCTAssertNil(postGapMsg.timeLabel, "Post-gap unstamped message must NEVER inherit the pre-gap 2026-12-10 timestamp")
     }
+
+    // MARK: 12. Round-3 Codex QA & UI fixes: redacted delete-only cache eviction, zero fallback backups,
+    //           keyed global search parity, raw --chat filter, unmounted-source guard, symlink trash guard,
+    //           and O(N+M) identical-text gap preservation
+    @MainActor
+    func testRound3RedactedCacheEvictionSearchParityCorruptBackupDedupAndSymlinkTrashGuard() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let exporter = MarkdownExporter()
+        let repo = UnifiedWeChatRepository()
+
+        // A) Concurrent corrupt settings recovery produces AT MOST 1 backup and ZERO fallback-content backups
+        let cfgDir = dir.appendingPathComponent("cfg-r3", isDirectory: true)
+        try FileManager.default.createDirectory(at: cfgDir, withIntermediateDirectories: true)
+        let cfgURL = cfgDir.appendingPathComponent("settings.json")
+        let corruptPayload = Data("{broken-round3-json".utf8)
+        try corruptPayload.write(to: cfgURL)
+        await withTaskGroup(of: AppSettings.self) { group in
+            for _ in 0..<48 {
+                group.addTask {
+                    SettingsStore(fileURL: cfgURL).load()
+                }
+            }
+            for await loaded in group {
+                XCTAssertTrue(loaded.defaultRedaction.enabled)
+                XCTAssertFalse(loaded.ambientEnabled)
+            }
+        }
+        let backups = try FileManager.default.contentsOfDirectory(atPath: cfgDir.path)
+            .filter { $0.hasPrefix("settings.json.corrupt-") }
+        XCTAssertEqual(backups.count, 1, "Concurrent corrupt recovery must produce at most 1 backup per unique corrupt payload")
+        let savedBackup = try Data(contentsOf: cfgDir.appendingPathComponent(backups[0]))
+        XCTAssertEqual(savedBackup, corruptPayload, "Backup must hold original corrupt bytes, NEVER fallback JSON")
+
+        // B) Delete-only redacted session evicts collector stitcher cache by canonical sessionKey (no deleted-row resurrection)
+        let archiveDir = dir.appendingPathComponent("redacted-cache", isDirectory: true)
+        let coord = ArchiveCoordinator()
+        var liveSettings = AppSettings()
+        liveSettings.exportDirectoryPath = archiveDir.path
+        liveSettings.defaultRedaction = .allEnabled
+        liveSettings.ambientEnabled = true
+        liveSettings.ambientOCREnabled = true
+        liveSettings.rawMemoryHubEnabled = false
+
+        let collector = AmbientWeChatCollector(coordinator: coord, settingsProvider: { liveSettings })
+        let rawTitle = "delete-cache-probe@example.com"
+        // Populate live collector stitcher cache with an initial raw-title frame:
+        let frame1 = RecognizedChatFrame(
+            title: rawTitle,
+            isGroup: false,
+            bubbles: [CapturedBubble(side: .peer, senderLabel: rawTitle, text: "已删除的历史旧消息", timeLabel: "2026-12-22 01:00")],
+            paneLeft: 0.3,
+            paneRight: 0.95,
+            inputFloor: 0.85,
+            frameHash: "h1"
+        )
+        collector.ingestRecognizedOCRFrame(frame1, settings: liveSettings)
+        let cachedBeforeDelete = collector.sessionStitcher(forTitle: rawTitle)
+            .buildDraft(source: .ambientOCR, fallbackTitle: rawTitle)
+            .messages.map(\.text)
+        XCTAssertEqual(cachedBeforeDelete, ["已删除的历史旧消息"])
+
+        let firstDraft = ChatSessionDraft(
+            title: rawTitle,
+            isGroup: false,
+            source: .ambientOCR,
+            messages: [
+                ChatMessage(sender: rawTitle, side: .peer, text: "已删除的历史旧消息", timeLabel: "2026-12-22 01:00")
+            ]
+        )
+        let exported = try await coord.exportExplicit(
+            draft: firstDraft,
+            to: archiveDir,
+            redaction: .allEnabled,
+            mergeExisting: true,
+            pushRawMemory: false,
+            rawMemoryEndpoint: ""
+        )
+        let summary = exported.summary
+        let sk = try XCTUnwrap(summary.sessionKey)
+        XCTAssertEqual(summary.title, "[EMAIL_1]")
+        // Delete using redacted display title + sessionKey (the exact AppState.deleteChat path):
+        collector.forgetSession(title: summary.title, sessionKey: sk)
+        try await coord.deleteChat(
+            title: summary.title,
+            fileURL: summary.fileURL,
+            in: archiveDir,
+            sessionKey: sk,
+            moveToTrash: true
+        )
+        let epochAfterDelete = await coord.currentEpoch(forTitle: rawTitle)
+        XCTAssertEqual(epochAfterDelete, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: summary.fileURL.path))
+
+        // Ingest a fresh frame for the same raw title AFTER redacted deletion -> deleted row MUST NOT return!
+        let frame2 = RecognizedChatFrame(
+            title: rawTitle,
+            isGroup: false,
+            bubbles: [CapturedBubble(side: .peer, senderLabel: rawTitle, text: "删除后的全新消息", timeLabel: "2026-12-22 01:05")],
+            paneLeft: 0.3,
+            paneRight: 0.95,
+            inputFloor: 0.85,
+            frameHash: "h2"
+        )
+        collector.ingestRecognizedOCRFrame(frame2, settings: liveSettings)
+        let cachedAfterFreshFrame = collector.sessionStitcher(forTitle: rawTitle)
+            .buildDraft(source: .ambientOCR, fallbackTitle: rawTitle)
+            .messages.map(\.text)
+        XCTAssertEqual(cachedAfterFreshFrame, ["删除后的全新消息"], "Evicted redacted collector cache must NEVER resurrect deleted rows")
+
+        // C) Two distinct keyed redacted archives with identical same-minute replies yield 2 global search hits
+        //    AND raw `--chat` filter matches the corresponding redacted archive!
+        let searchDir = dir.appendingPathComponent("keyed-search", isDirectory: true)
+        _ = try exporter.export(
+            draft: ChatSessionDraft(
+                title: "alpha@example.com",
+                isGroup: false,
+                source: .ambientOCR,
+                messages: [ChatMessage(sender: "我", side: .selfUser, text: "同意方案", timeLabel: "2026-12-22 02:00")]
+            ),
+            to: searchDir,
+            redaction: .allEnabled,
+            mergeExisting: true
+        )
+        _ = try exporter.export(
+            draft: ChatSessionDraft(
+                title: "beta@example.com",
+                isGroup: false,
+                source: .ambientOCR,
+                messages: [ChatMessage(sender: "我", side: .selfUser, text: "同意方案", timeLabel: "2026-12-22 02:00")]
+            ),
+            to: searchDir,
+            redaction: .allEnabled,
+            mergeExisting: true
+        )
+        var searchSettings = AppSettings()
+        searchSettings.exportDirectoryPath = searchDir.path
+        searchSettings.rawMemoryHubEnabled = false
+        let globalHits = repo.search(query: "同意方案", settings: searchSettings)
+        XCTAssertEqual(globalHits.count, 2, "Two distinct keyed redacted archives with same-minute identical text must yield 2 search hits")
+        let alphaOnly = repo.search(query: "同意方案", chatFilter: "alpha@example.com", settings: searchSettings)
+        XCTAssertEqual(alphaOnly.count, 1, "Raw --chat filter must match redacted archive via canonical sessionKey")
+        XCTAssertEqual(alphaOnly.first?.sessionKey, MarkdownExporter.computeSessionKey(forRawTitle: "alpha@example.com"))
+
+        // D) Unmounted external source row returns empty in loadMessages
+        let extDir = dir.appendingPathComponent("ext-mounted", isDirectory: true)
+        try FileManager.default.createDirectory(at: extDir, withIntermediateDirectories: true)
+        let extFile = extDir.appendingPathComponent("外接群.md")
+        try "# 外接群\n- **Alice**: 外部机密消息\n".write(to: extFile, atomically: true, encoding: .utf8)
+        let staleExtSummary = ExportedChatSummary(
+            title: "外接群",
+            fileURL: extFile,
+            relativePath: "外接群.md",
+            messageCount: 1,
+            source: .fileImport,
+            isGroup: false,
+            redacted: false,
+            exportedAt: Date(),
+            dateRange: nil,
+            origin: .externalFolder
+        )
+        var unmountedSettings = AppSettings()
+        unmountedSettings.exportDirectoryPath = dir.appendingPathComponent("empty-export", isDirectory: true).path
+        unmountedSettings.rawMemoryHubEnabled = false
+        unmountedSettings.externalSourceDirs = []
+        XCTAssertTrue(
+            repo.loadMessages(for: staleExtSummary, settings: unmountedSettings, scope: .all).isEmpty,
+            "Unmounted external source row must NOT be readable after directory is unmounted"
+        )
+
+        // E) Symlink `evil.md -> chats/secret.txt` is rejected by deleteChat(moveToTrash: true)
+        let symRoot = dir.appendingPathComponent("sym-trash", isDirectory: true)
+        let symChats = symRoot.appendingPathComponent("chats", isDirectory: true)
+        try FileManager.default.createDirectory(at: symChats, withIntermediateDirectories: true)
+        let secretTxt = symChats.appendingPathComponent("secret.txt")
+        try Data("do-not-trash".utf8).write(to: secretTxt)
+        let evilLink = symChats.appendingPathComponent("evil.md")
+        try FileManager.default.createSymbolicLink(at: evilLink, withDestinationURL: secretTxt)
+        do {
+            try await coord.deleteChat(title: "evil", fileURL: evilLink, in: symRoot, moveToTrash: true)
+            XCTFail("Expected symlink trash target to be rejected")
+        } catch {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: secretTxt.path))
+        }
+
+        // F) Adjacent identical-text messages across an unbridged gap preserve the gap boundary
+        let dupAcrossGap = [
+            ChatMessage(sender: "Alice", side: .peer, text: "收到", timeLabel: "2026-12-10 09:00"),
+            ChatMessage(sender: "系统", side: .system, text: "此处跳过部分消息", isGapMarker: true),
+            ChatMessage(sender: "Alice", side: .peer, text: "收到", timeLabel: nil),
+            ChatMessage(sender: "Alice", side: .peer, text: "收到", timeLabel: nil),
+        ]
+        let nextMsg = [
+            ChatMessage(sender: "Alice", side: .peer, text: "收到", timeLabel: nil),
+            ChatMessage(sender: "Bob", side: .peer, text: "继续讨论", timeLabel: "2026-12-22 11:00"),
+        ]
+        let mergedDupGap = MarkdownExporter.mergeChronologicalMessages(stored: dupAcrossGap, fresh: nextMsg, redaction: .disabled)
+        XCTAssertTrue(
+            mergedDupGap.contains(where: \.isGapMarker),
+            "Identical adjacent post-gap messages in the same list must NOT erase the earlier unbridged gap"
+        )
+    }
 }

@@ -588,11 +588,15 @@ private enum WeChatContextCLI {
                 let newBefore = Array(msgs.prefix(beforeCount))
                 let newMatch = msgs[beforeCount]
                 let newAfter = Array(msgs.dropFirst(beforeCount + 1))
+                let keyPart = (hit.sessionKey?.isEmpty == false)
+                    ? hit.sessionKey!
+                    : TextSanitizer.safeFileSlug(for: redactedDraft.title)
                 return ChatSearchHit(
-                    id: "\(hit.origin.rawValue):\(TextSanitizer.safeFileSlug(for: redactedDraft.title)):\(newMatch.id)",
+                    id: "\(hit.origin.rawValue):\(keyPart):\(newMatch.id)",
                     chatTitle: redactedDraft.title,
                     origin: hit.origin,
                     fileURL: nil,
+                    sessionKey: hit.sessionKey,
                     match: newMatch,
                     contextBefore: newBefore,
                     contextAfter: newAfter

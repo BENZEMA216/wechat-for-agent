@@ -217,14 +217,19 @@ public final class AmbientWeChatCollector: ObservableObject {
     }
 
     /// Drops cached in-memory stitcher & pixel hash for a chat when user deletes or excludes it,
-    /// and bumps its forget-generation so any in-flight async OCR/backfill cannot resurrect it.
-    public func forgetSession(title: String) {
+    /// and bumps its forget-generation for both raw title and canonical `sessionKey` so redacted
+    /// delete/exclude actions ALWAYS evict the raw-title stitcher cache and block in-flight resurrection!
+    public func forgetSession(title: String, sessionKey: String? = nil) {
         let slug = TextSanitizer.safeFileSlug(for: title).lowercased()
         let canonKey = Self.canonicalStitcherKey(forTitle: title)
         forgetGenerationsBySlug[slug, default: 0] &+= 1
         forgetGenerationsBySlug[canonKey, default: 0] &+= 1
         stitchersBySlug.removeValue(forKey: slug)
         stitchersBySlug.removeValue(forKey: canonKey)
+        if let sk = sessionKey, !sk.isEmpty {
+            forgetGenerationsBySlug[sk, default: 0] &+= 1
+            stitchersBySlug.removeValue(forKey: sk)
+        }
         lastFrameHashes.removeAll()
     }
 
@@ -1356,7 +1361,7 @@ public final class AmbientWeChatCollector: ObservableObject {
         return TextSanitizer.sha256Prefix(canon, length: 16)
     }
 
-    private func sessionStitcher(forTitle title: String) -> TimelineStitcher {
+    func sessionStitcher(forTitle title: String) -> TimelineStitcher {
         let key = Self.canonicalStitcherKey(forTitle: title)
         if let existing = stitchersBySlug[key] {
             return existing
@@ -1498,7 +1503,7 @@ public final class AmbientWeChatCollector: ObservableObject {
         }
     }
 
-    private func ingestRecognizedOCRFrame(_ frame: RecognizedChatFrame, settings: AppSettings, preCapturedEpoch: UInt64? = nil) {
+    func ingestRecognizedOCRFrame(_ frame: RecognizedChatFrame, settings: AppSettings, preCapturedEpoch: UInt64? = nil) {
         if isWeChatFrontmost, let title = Self.meaningfulTitle(frame.title), title != currentWeChatWindowTitle {
             currentWeChatWindowTitle = title
         }
@@ -1563,18 +1568,23 @@ public final class AmbientWeChatCollector: ObservableObject {
     private func persistDraft(_ draft: ChatSessionDraft, preCapturedEpoch: UInt64? = nil) {
         let coord = coordinator
         let slug = TextSanitizer.safeFileSlug(for: draft.title).lowercased()
-        let expectedForgetGen = forgetGenerationsBySlug[slug, default: 0]
+        let canonKey = Self.canonicalStitcherKey(forTitle: draft.title)
+        let expectedSlugForgetGen = forgetGenerationsBySlug[slug, default: 0]
+        let expectedCanonForgetGen = forgetGenerationsBySlug[canonKey, default: 0]
         Task { [weak self] in
             let expectedEpoch: UInt64
             if let preCapturedEpoch {
                 expectedEpoch = preCapturedEpoch
             } else {
-                expectedEpoch = await coord.currentEpoch(forTitle: draft.title)
+                expectedEpoch = await coord.currentEpoch(forTitle: draft.title, sessionKey: draft.sessionKey)
             }
-            // Re-read live settings and verify the chat was not forgotten/excluded before touching disk.
+            // Re-read live settings and verify the chat was not forgotten/excluded (by slug OR canonical sessionKey) before touching disk.
             let gate: AppSettings? = await MainActor.run { [weak self] in
                 guard let self else { return nil }
-                guard self.forgetGenerationsBySlug[slug, default: 0] == expectedForgetGen else { return nil }
+                guard self.forgetGenerationsBySlug[slug, default: 0] == expectedSlugForgetGen,
+                      self.forgetGenerationsBySlug[canonKey, default: 0] == expectedCanonForgetGen else {
+                    return nil
+                }
                 let live = self.settingsProvider()
                 guard self.isRunning, live.allowsAmbientCapture(forTitle: draft.title) else { return nil }
                 return live
