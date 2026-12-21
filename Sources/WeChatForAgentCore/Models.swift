@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 public enum ChatSource: String, Codable, CaseIterable, Sendable {
@@ -77,6 +78,25 @@ public struct ChatMessage: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
+public enum CapturedBubbleKind: String, Codable, Equatable, Sendable {
+    case text
+    case linkCard
+    case image
+}
+
+/// Shared entropy-gated perceptual dHash matcher so low-entropy solid/diagram hashes never collide.
+public enum PerceptualHash: Sendable {
+    public static func hasUsableEntropy(_ hash: UInt64) -> Bool {
+        let ones = hash.nonzeroBitCount
+        return ones >= 6 && ones <= 58
+    }
+
+    public static func matches(_ a: UInt64, _ b: UInt64, maxHamming: Int = 6) -> Bool {
+        guard hasUsableEntropy(a), hasUsableEntropy(b) else { return false }
+        return (a ^ b).nonzeroBitCount <= maxHamming
+    }
+}
+
 public struct CapturedBubble: Equatable, Sendable {
     public var side: BubbleSide
     public var senderLabel: String?
@@ -85,6 +105,13 @@ public struct CapturedBubble: Equatable, Sendable {
     public var isGreen: Bool
     public var isTopClipped: Bool
     public var isBottomClipped: Bool
+    public var kind: CapturedBubbleKind
+    public var sharedURL: String?
+    public var mediaPath: String?
+    public var mediaHash: UInt64?
+    public var isOriginalMedia: Bool
+    /// Normalized Quartz top-left `[0...1]` rect inside the WeChat window (used at capture time for Plan B enrichment).
+    public var windowNormalizedRect: CGRect?
 
     public init(
         side: BubbleSide,
@@ -93,7 +120,13 @@ public struct CapturedBubble: Equatable, Sendable {
         timeLabel: String? = nil,
         isGreen: Bool = false,
         isTopClipped: Bool = false,
-        isBottomClipped: Bool = false
+        isBottomClipped: Bool = false,
+        kind: CapturedBubbleKind = .text,
+        sharedURL: String? = nil,
+        mediaPath: String? = nil,
+        mediaHash: UInt64? = nil,
+        isOriginalMedia: Bool = false,
+        windowNormalizedRect: CGRect? = nil
     ) {
         self.side = side
         self.senderLabel = senderLabel
@@ -102,6 +135,12 @@ public struct CapturedBubble: Equatable, Sendable {
         self.isGreen = isGreen
         self.isTopClipped = isTopClipped
         self.isBottomClipped = isBottomClipped
+        self.kind = kind
+        self.sharedURL = sharedURL
+        self.mediaPath = mediaPath
+        self.mediaHash = mediaHash
+        self.isOriginalMedia = isOriginalMedia
+        self.windowNormalizedRect = windowNormalizedRect
     }
 }
 
@@ -389,6 +428,10 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var rawMemoryIncludeLocalOnly: Bool
     public var externalSourceDirs: [String]
     public var defaultDeliveryAction: DeliveryAction
+    /// Plan A: crop & attach visible chat image/screenshot bubbles during explicit session copy.
+    public var captureImagesInOCR: Bool
+    /// Plan B: use Accessibility right-click copy during explicit session copy to extract true card URLs & original images.
+    public var enrichLinksAndOriginalMedia: Bool
 
     public init(
         exportDirectoryPath: String = AppSettings.defaultExportDirectoryPath(),
@@ -413,7 +456,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
         rawMemoryHubPath: String = AppSettings.defaultRawMemoryHubPath(),
         rawMemoryIncludeLocalOnly: Bool = false,
         externalSourceDirs: [String] = [],
-        defaultDeliveryAction: DeliveryAction = .clipboardOnly
+        defaultDeliveryAction: DeliveryAction = .clipboardOnly,
+        captureImagesInOCR: Bool = true,
+        enrichLinksAndOriginalMedia: Bool = true
     ) {
         self.exportDirectoryPath = exportDirectoryPath
         self.defaultRedaction = defaultRedaction
@@ -438,6 +483,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.rawMemoryIncludeLocalOnly = rawMemoryIncludeLocalOnly
         self.externalSourceDirs = externalSourceDirs
         self.defaultDeliveryAction = defaultDeliveryAction
+        self.captureImagesInOCR = captureImagesInOCR
+        self.enrichLinksAndOriginalMedia = enrichLinksAndOriginalMedia
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -449,6 +496,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case companionDockEnabled, clipboardAutoWatchEnabled, clipboardAutoArchiveEnabled
         case rawMemoryHubEnabled, rawMemoryHubPath, rawMemoryIncludeLocalOnly
         case externalSourceDirs, defaultDeliveryAction
+        case captureImagesInOCR, enrichLinksAndOriginalMedia
     }
 
     public init(from decoder: Decoder) throws {
@@ -476,6 +524,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.rawMemoryIncludeLocalOnly = try c.decodeIfPresent(Bool.self, forKey: .rawMemoryIncludeLocalOnly) ?? false
         self.externalSourceDirs = try c.decodeIfPresent([String].self, forKey: .externalSourceDirs) ?? []
         self.defaultDeliveryAction = try c.decodeIfPresent(DeliveryAction.self, forKey: .defaultDeliveryAction) ?? .clipboardOnly
+        self.captureImagesInOCR = try c.decodeIfPresent(Bool.self, forKey: .captureImagesInOCR) ?? true
+        self.enrichLinksAndOriginalMedia = try c.decodeIfPresent(Bool.self, forKey: .enrichLinksAndOriginalMedia) ?? true
     }
 
     /// Evaluates whether a WeChat session title is eligible for passive ambient collection.

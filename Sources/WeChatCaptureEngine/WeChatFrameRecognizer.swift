@@ -15,6 +15,7 @@ public struct RecognizedChatFrame: Sendable {
     public let frameHash: String
     public let usedFallbackTitle: Bool
     public let skippedMediaCount: Int
+    public let newlyCreatedMediaPaths: Set<String>
 
     public init(
         title: String,
@@ -25,7 +26,8 @@ public struct RecognizedChatFrame: Sendable {
         inputFloor: Double,
         frameHash: String,
         usedFallbackTitle: Bool = false,
-        skippedMediaCount: Int = 0
+        skippedMediaCount: Int = 0,
+        newlyCreatedMediaPaths: Set<String> = []
     ) {
         self.title = title
         self.isGroup = isGroup
@@ -36,6 +38,7 @@ public struct RecognizedChatFrame: Sendable {
         self.frameHash = frameHash
         self.usedFallbackTitle = usedFallbackTitle
         self.skippedMediaCount = skippedMediaCount
+        self.newlyCreatedMediaPaths = newlyCreatedMediaPaths
     }
 }
 
@@ -136,6 +139,23 @@ public final class WeChatFrameRecognizer: Sendable {
         public var isCardSized: Bool {
             widthPt <= 340.0 && heightPt <= 225.0
         }
+    }
+
+    /// Detected non-text image/photo/screenshot bubble inside the chat pane (Plan A).
+    public struct DetectedMediaRegion: Equatable, Sendable {
+        public let boxL: Int
+        public let boxR: Int
+        public let boxT: Int
+        public let boxB: Int
+        public let side: BubbleSide
+        public let isTopClipped: Bool
+        public let isBottomClipped: Bool
+        public let dHash: UInt64
+        /// Quartz top-left normalized `[0...1]` rect inside the full WeChat window.
+        public let windowNormalizedRect: CGRect
+        /// Vision bottom-left normalized bounds inside the full window (for time/sender association).
+        public let visionYTop: Double
+        public let visionYBottom: Double
     }
 
     public struct ObsItem: Sendable {
@@ -1140,6 +1160,346 @@ public final class WeChatFrameRecognizer: Sendable {
             }
             return false
         }
+
+        /// Converts a crop pixel rectangle `(boxL, boxR, boxT, boxB)` to Quartz top-left normalized `[0...1]`
+        /// coordinates in the full WeChat window.
+        public func windowNormalizedRect(boxL: Int, boxR: Int, boxT: Int, boxB: Int) -> CGRect {
+            guard width > 0, height > 0 else { return .zero }
+            let winX = Double(area.minX) + (Double(boxL) / Double(width)) * Double(area.width)
+            let winW = (Double(max(1, boxR - boxL)) / Double(width)) * Double(area.width)
+            let winY = (1.0 - Double(area.maxY)) + (Double(boxT) / Double(height)) * Double(area.height)
+            let winH = (Double(max(1, boxB - boxT)) / Double(height)) * Double(area.height)
+            return CGRect(x: winX, y: winY, width: winW, height: winH)
+        }
+
+        /// Computes a 64-bit grayscale difference hash (9x8 box-averaged grid dHash) directly from RGBA bytes
+        /// for subpixel-tolerant cross-frame image deduplication in `TimelineStitcher`. Strictly bounds-clamped.
+        public func computeDHash(boxL: Int, boxR: Int, boxT: Int, boxB: Int) -> UInt64 {
+            guard width > 0, height > 0, bytes.count >= width * height * 4 else { return 0 }
+            let clampedL = max(0, min(width - 1, boxL))
+            let clampedR = max(clampedL, min(width - 1, boxR))
+            let clampedT = max(0, min(height - 1, boxT))
+            let clampedB = max(clampedT, min(height - 1, boxB))
+            let bw = clampedR - clampedL
+            let bh = clampedB - clampedT
+            guard bw >= 2, bh >= 2 else { return 0 }
+
+            let insetX = min(bw / 4, max(1, bw / 24))
+            let insetY = min(bh / 4, max(1, bh / 24))
+            let loX = max(0, min(width - 1, clampedL + insetX))
+            let hiX = max(loX, min(width - 1, clampedR - insetX))
+            let loY = max(0, min(height - 1, clampedT + insetY))
+            let hiY = max(loY, min(height - 1, clampedB - insetY))
+            let spanX = max(0, hiX - loX)
+            let spanY = max(0, hiY - loY)
+
+            // Small 3x3 cell-neighborhood average smooths 1-2px scroll jitter and preserves diagram contrast.
+            let cellRadX = max(0, min(3, spanX / 24))
+            let cellRadY = max(0, min(3, spanY / 24))
+
+            @inline(__always)
+            func sampleCellLuma(cx: Int, cy: Int) -> Int {
+                let x0 = max(loX, cx - cellRadX)
+                let x1 = min(hiX, cx + cellRadX)
+                let y0 = max(loY, cy - cellRadY)
+                let y1 = min(hiY, cy + cellRadY)
+                let xs: [Int] = x0 == x1 ? [x0] : [x0, cx, x1]
+                let ys: [Int] = y0 == y1 ? [y0] : [y0, cy, y1]
+                var sum = 0
+                var count = 0
+                for py in ys {
+                    let rowBase = min(height - 1, max(0, py)) * width
+                    for px in xs {
+                        let cpx = min(width - 1, max(0, px))
+                        let idx = (rowBase + cpx) * 4
+                        sum += (Int(bytes[idx]) * 77 + Int(bytes[idx + 1]) * 150 + Int(bytes[idx + 2]) * 29) >> 8
+                        count += 1
+                    }
+                }
+                return count > 0 ? (sum / count) : 0
+            }
+
+            var hash: UInt64 = 0
+            var bit: UInt64 = 0
+            for gy in 0..<8 {
+                let cy = min(height - 1, loY + (spanY * (gy * 2 + 1)) / 16)
+                var prevLuma = 0
+                for gx in 0..<9 {
+                    let cx = min(width - 1, loX + (spanX * (gx * 2 + 1)) / 18)
+                    let luma = sampleCellLuma(cx: cx, cy: cy)
+                    if gx > 0 {
+                        if luma > prevLuma {
+                            hash |= (1 << bit)
+                        }
+                        bit += 1
+                    }
+                    prevLuma = luma
+                }
+            }
+            return hash
+        }
+
+        /// Detects non-text chat image / photo / screenshot bubbles inside the chat column while strictly
+        /// masking out accepted text/card bubbles, time dividers, sender labels, and avatar gutters.
+        public func detectMediaRegions(
+            occupiedBoxes: [(boxL: Int, boxR: Int, boxT: Int, boxB: Int)],
+            excludedYRanges: [(yT: Int, yB: Int)],
+            droppedMediaBoxes: [(boxL: Int, boxR: Int, boxT: Int, boxB: Int)]
+        ) -> [DetectedMediaRegion] {
+            let scale = max(1.0, displayScale)
+            let paneWidthPt = Double(width) / scale
+            guard width >= 160, height >= 80, paneWidthPt >= 220 else { return [] }
+
+            // Real WeChat peer/self avatars sit at ~20..54pt from pane edges; start at 56pt so avatar edges
+            // never bleed into cropped photos or distort dHash.
+            let avatarEdgePx = Int((56.0 * scale).rounded())
+            let scanL = max(0, avatarEdgePx)
+            let scanR = min(width - 1, width - 1 - avatarEdgePx)
+            guard scanR - scanL >= Int((60.0 * scale).rounded()) else { return [] }
+
+            let yPad = max(2, Int((2.5 * scale).rounded()))
+            var rowMasked = [Bool](repeating: false, count: height)
+            for box in occupiedBoxes {
+                let lo = max(0, box.boxT - yPad)
+                let hi = min(height - 1, box.boxB + yPad)
+                if lo <= hi {
+                    for y in lo...hi { rowMasked[y] = true }
+                }
+            }
+            for rng in excludedYRanges {
+                let lo = max(0, rng.yT - yPad)
+                let hi = min(height - 1, rng.yB + yPad)
+                if lo <= hi {
+                    for y in lo...hi {
+                        // Do not bisect a filtered WeChat-in-WeChat screenshot if an inner system notice
+                        // (e.g. "加入了群聊") happened to register in `excludedYRanges`.
+                        let insideDroppedMedia = droppedMediaBoxes.contains { d in
+                            y >= d.boxT && y <= d.boxB
+                        }
+                        if !insideDroppedMedia {
+                            rowMasked[y] = true
+                        }
+                    }
+                }
+            }
+
+            @inline(__always)
+            func isCanvas(_ x: Int, _ y: Int) -> Bool {
+                let idx = (y * width + x) * 4
+                let r = Int(bytes[idx]), g = Int(bytes[idx + 1]), b = Int(bytes[idx + 2])
+                let chroma = max(r, max(g, b)) - min(r, min(g, b))
+                let luma = (r + g + b) / 3
+                return chroma <= 14 && abs(luma - canvasLuma) <= 4
+            }
+
+            let stepY = scale < 1.5 ? 2 : 4
+            let stepX = scale < 1.5 ? 2 : 4
+            let minSpanPx = Int((34.0 * scale).rounded())
+            let maxBridgeGapPx = Int((7.0 * scale).rounded())
+            let horizSplitGapPx = max(stepX * 2, Int((8.0 * scale).rounded()))
+
+            struct RawSpan {
+                var minX: Int
+                var maxX: Int
+                var minY: Int
+                var maxY: Int
+            }
+            var spans: [RawSpan] = []
+
+            for y in stride(from: 0, to: height, by: stepY) {
+                if rowMasked[y] { continue }
+                // Split disconnected horizontal non-canvas runs separated by a >= 8pt canvas gap so
+                // unrelated edge artifacts never fuse horizontally into a photo bubble.
+                var rowSegments: [(minX: Int, maxX: Int, hits: Int)] = []
+                var segMinX = -1
+                var segMaxX = -1
+                var segHits = 0
+                var canvasGapPx = 0
+
+                for x in stride(from: scanL, through: scanR, by: stepX) {
+                    if !isCanvas(x, y) {
+                        if segMinX < 0 {
+                            segMinX = x
+                            segMaxX = x
+                            segHits = 1
+                            canvasGapPx = 0
+                        } else if canvasGapPx >= horizSplitGapPx {
+                            if segHits >= 4 && (segMaxX - segMinX) >= minSpanPx {
+                                rowSegments.append((segMinX, segMaxX, segHits))
+                            }
+                            segMinX = x
+                            segMaxX = x
+                            segHits = 1
+                            canvasGapPx = 0
+                        } else {
+                            segMaxX = x
+                            segHits += 1
+                            canvasGapPx = 0
+                        }
+                    } else if segMinX >= 0 {
+                        canvasGapPx += stepX
+                    }
+                }
+                if segMinX >= 0 && segHits >= 4 && (segMaxX - segMinX) >= minSpanPx {
+                    rowSegments.append((segMinX, segMaxX, segHits))
+                }
+
+                for seg in rowSegments {
+                    var mergedIdx: Int? = nil
+                    for idx in stride(from: spans.count - 1, through: 0, by: -1) {
+                        let s = spans[idx]
+                        if (y - s.maxY) > maxBridgeGapPx { continue }
+                        let ovL = max(s.minX, seg.minX)
+                        let ovR = min(s.maxX, seg.maxX)
+                        let minW = max(1, min(s.maxX - s.minX, seg.maxX - seg.minX))
+                        if ovR > ovL && (ovR - ovL) * 100 >= minW * 30 {
+                            mergedIdx = idx
+                            break
+                        }
+                    }
+                    if let idx = mergedIdx {
+                        spans[idx].minX = min(spans[idx].minX, seg.minX)
+                        spans[idx].maxX = max(spans[idx].maxX, seg.maxX)
+                        spans[idx].maxY = y
+                    } else {
+                        spans.append(RawSpan(minX: seg.minX, maxX: seg.maxX, minY: y, maxY: y))
+                    }
+                }
+            }
+
+            var regions: [DetectedMediaRegion] = []
+            for raw in spans {
+                var boxL = max(scanL, raw.minX - stepX)
+                var boxR = min(scanR, raw.maxX + stepX)
+                var boxT = max(0, raw.minY - stepY)
+                var boxB = min(height - 1, raw.maxY + stepY)
+
+                while boxT < boxB {
+                    var hit = false
+                    let sx = max(1, (boxR - boxL) / 16)
+                    for x in stride(from: boxL, through: boxR, by: sx) {
+                        if !isCanvas(x, boxT) { hit = true; break }
+                    }
+                    if hit { break }
+                    boxT += 1
+                }
+                while boxB > boxT {
+                    var hit = false
+                    let sx = max(1, (boxR - boxL) / 16)
+                    for x in stride(from: boxL, through: boxR, by: sx) {
+                        if !isCanvas(x, boxB) { hit = true; break }
+                    }
+                    if hit { break }
+                    boxB -= 1
+                }
+                while boxL < boxR {
+                    var hit = false
+                    let sy = max(1, (boxB - boxT) / 16)
+                    for y in stride(from: boxT, through: boxB, by: sy) {
+                        if !isCanvas(boxL, y) { hit = true; break }
+                    }
+                    if hit { break }
+                    boxL += 1
+                }
+                while boxR > boxL {
+                    var hit = false
+                    let sy = max(1, (boxB - boxT) / 16)
+                    for y in stride(from: boxT, through: boxB, by: sy) {
+                        if !isCanvas(boxR, y) { hit = true; break }
+                    }
+                    if hit { break }
+                    boxR -= 1
+                }
+
+                let isTopClipped = (boxT <= 4)
+                let isBotClipped = (boxB >= height - 5)
+                let widthPt = Double(boxR - boxL) / scale
+                let heightPt = Double(boxB - boxT) / scale
+                let minH = (isTopClipped || isBotClipped) ? 40.0 : 48.0
+                guard widthPt >= 48.0, heightPt >= minH, widthPt <= paneWidthPt - 88.0 else { continue }
+
+                let boxLeftPt = Double(boxL) / scale
+                let boxRightInsetPt = Double(width - 1 - boxR) / scale
+                let hasLeftPeerAnchor = (boxLeftPt >= 46.0 && boxLeftPt <= 108.0)
+                let hasRightSelfAnchor = (boxRightInsetPt >= 46.0 && boxRightInsetPt <= 108.0)
+                let side: BubbleSide
+                if hasLeftPeerAnchor && !hasRightSelfAnchor {
+                    side = .peer
+                } else if hasRightSelfAnchor && !hasLeftPeerAnchor {
+                    side = .selfUser
+                } else if hasLeftPeerAnchor && hasRightSelfAnchor {
+                    side = (boxLeftPt <= boxRightInsetPt + 12.0) ? .peer : .selfUser
+                } else {
+                    continue
+                }
+
+                let areaBox = max(1, (boxR - boxL) * (boxB - boxT))
+                let overlapsAccepted = occupiedBoxes.contains { occ in
+                    let ovW = max(0, min(boxR, occ.boxR) - max(boxL, occ.boxL))
+                    let ovH = max(0, min(boxB, occ.boxB) - max(boxT, occ.boxT))
+                    return (ovW * ovH) * 100 >= areaBox * 25
+                }
+                if overlapsAccepted { continue }
+
+                let overlapsDroppedScreenshot = droppedMediaBoxes.contains { d in
+                    let ovW = max(0, min(boxR, d.boxR) - max(boxL, d.boxL))
+                    let ovH = max(0, min(boxB, d.boxB) - max(boxT, d.boxT))
+                    return ovW > 0 && ovH > 0
+                }
+
+                var nonCanvasCount = 0
+                var greenCount = 0
+                var maxChroma = 0
+                var minLuma = 255
+                var maxLuma = 0
+                var totalSamples = 0
+                for gy in 1...8 {
+                    let py = boxT + ((boxB - boxT) * gy) / 9
+                    for gx in 1...8 {
+                        let px = boxL + ((boxR - boxL) * gx) / 9
+                        let idx = (py * width + px) * 4
+                        let r = Int(bytes[idx]), g = Int(bytes[idx + 1]), b = Int(bytes[idx + 2])
+                        let chroma = max(r, max(g, b)) - min(r, min(g, b))
+                        let luma = (r + g + b) / 3
+                        totalSamples += 1
+                        if !(chroma <= 14 && abs(luma - canvasLuma) <= 4) {
+                            nonCanvasCount += 1
+                        }
+                        if Self.isGreenPixel(r: r, g: g, b: b) {
+                            greenCount += 1
+                        }
+                        if chroma > maxChroma { maxChroma = chroma }
+                        if luma < minLuma { minLuma = luma }
+                        if luma > maxLuma { maxLuma = luma }
+                    }
+                }
+                guard totalSamples > 0, nonCanvasCount * 100 >= totalSamples * 22 else { continue }
+                let lumaSpread = maxLuma - minLuma
+                if greenCount * 100 >= totalSamples * 85 && lumaSpread < 20 { continue }
+                guard overlapsDroppedScreenshot || maxChroma >= 12 || lumaSpread >= 24 else { continue }
+
+                let dHash = computeDHash(boxL: boxL, boxR: boxR, boxT: boxT, boxB: boxB)
+                let winRect = windowNormalizedRect(boxL: boxL, boxR: boxR, boxT: boxT, boxB: boxB)
+                let visionYTop = Double(area.minY) + (1.0 - Double(boxT) / Double(height)) * Double(area.height)
+                let visionYBottom = Double(area.minY) + (1.0 - Double(boxB) / Double(height)) * Double(area.height)
+                regions.append(DetectedMediaRegion(
+                    boxL: boxL,
+                    boxR: boxR,
+                    boxT: boxT,
+                    boxB: boxB,
+                    side: side,
+                    isTopClipped: isTopClipped,
+                    isBottomClipped: isBotClipped,
+                    dHash: dHash,
+                    windowNormalizedRect: winRect,
+                    visionYTop: visionYTop,
+                    visionYBottom: visionYBottom
+                ))
+            }
+
+            regions.sort { $0.boxT < $1.boxT }
+            return regions
+        }
     }
 
     public init() {}
@@ -1163,6 +1523,25 @@ public final class WeChatFrameRecognizer: Sendable {
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
         let title = (win.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return (image, win.frame, title)
+    }
+
+    /// Captures any on-screen window (including borderless Qt/native context-menu popups at `windowLayer > 0`)
+    /// strictly in memory for Plan B visual menu-item localization.
+    public func captureAnyWindowImage(windowID: CGWindowID) async throws -> (image: CGImage, windowFrame: CGRect)? {
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        guard let win = content.windows.first(where: { $0.windowID == windowID }),
+              win.isOnScreen,
+              win.frame.width >= 40, win.frame.height >= 28 else {
+            return nil
+        }
+        let filter = SCContentFilter(desktopIndependentWindow: win)
+        let cfg = SCStreamConfiguration()
+        cfg.width = max(1, Int(win.frame.width) * 2)
+        cfg.height = max(1, Int(win.frame.height) * 2)
+        cfg.showsCursor = false
+        cfg.ignoreShadowsSingleWindow = true
+        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+        return (image, win.frame)
     }
 
     /// Computes geometry + pixel hash for fast unchanged-frame detection without running Vision OCR.
@@ -1196,6 +1575,9 @@ public final class WeChatFrameRecognizer: Sendable {
     }
 
     /// Runs Vision OCR on an in-memory CGImage and extracts structured chat bubbles with time dividers.
+    /// When `captureMediaRoot` is non-nil (explicit user-initiated copy only), detected image/screenshot bubbles
+    /// are cropped into `<captureMediaRoot>/attachments/` (`0o700`/`0o600`, SHA-256 deduped) and interleaved
+    /// chronologically with text and link-card bubbles.
     public func recognizeFrame(
         cgImage: CGImage,
         paneLeft: Double,
@@ -1205,7 +1587,8 @@ public final class WeChatFrameRecognizer: Sendable {
         frameHash: String,
         windowTitleHint: String? = nil,
         fallbackSessionTitle: String? = nil,
-        windowFrameSize: CGSize? = nil
+        windowFrameSize: CGSize? = nil,
+        captureMediaRoot: URL? = nil
     ) throws -> RecognizedChatFrame? {
         let resolvedPaneRight = paneRight ?? detectPaneRight(
             cgImage: cgImage,
@@ -1290,7 +1673,7 @@ public final class WeChatFrameRecognizer: Sendable {
             resolvedScale = nil
         }
         let (obs, rgba) = try runVisionOCRWithBuffer(on: cgImage, probeGreen: true, region: area, displayScale: resolvedScale)
-        let (bubbles, skippedMediaCount) = buildBubblesWithDiagnostics(
+        let diag = buildBubblesWithDiagnostics(
             observations: obs,
             paneLeft: paneLeft,
             paneRight: resolvedPaneRight,
@@ -1298,8 +1681,55 @@ public final class WeChatFrameRecognizer: Sendable {
             chatTopY: chatTopY,
             isGroup: isGroup,
             rgba: rgba,
-            logicalWindowSize: windowFrameSize
+            logicalWindowSize: windowFrameSize,
+            detectMediaRegions: captureMediaRoot != nil
         )
+
+        var combined = diag.positionedBubbles
+        var newlyCreatedMediaPaths = Set<String>()
+        if let mediaRoot = captureMediaRoot, !diag.mediaItems.isEmpty {
+            let imgW = CGFloat(cgImage.width)
+            let imgH = CGFloat(cgImage.height)
+            for item in diag.mediaItems {
+                let r = item.region.windowNormalizedRect
+                let cropX = max(0, min(imgW - 1, (r.minX * imgW).rounded(.down)))
+                let cropY = max(0, min(imgH - 1, (r.minY * imgH).rounded(.down)))
+                let cropW = max(1, min(imgW - cropX, (r.width * imgW).rounded(.up)))
+                let cropH = max(1, min(imgH - cropY, (r.height * imgH).rounded(.up)))
+                guard let cropped = cgImage.cropping(to: CGRect(x: cropX, y: cropY, width: cropW, height: cropH)),
+                      let pngData = MediaAttachmentStore.encodePNG(cgImage: cropped),
+                      let saved = MediaAttachmentStore.savePrivateImageDetailed(
+                          data: pngData,
+                          prefix: "img",
+                          fileExtension: "png",
+                          rootDir: mediaRoot
+                      )
+                else { continue }
+
+                if saved.createdNew {
+                    newlyCreatedMediaPaths.insert(saved.url.path)
+                }
+                let bubble = CapturedBubble(
+                    side: item.region.side,
+                    senderLabel: item.senderLabel,
+                    text: MediaAttachmentStore.formatImageBubbleText(fileURL: saved.url),
+                    timeLabel: item.timeLabel,
+                    isGreen: false,
+                    isTopClipped: item.region.isTopClipped,
+                    isBottomClipped: item.region.isBottomClipped,
+                    kind: .image,
+                    sharedURL: nil,
+                    mediaPath: saved.url.path,
+                    mediaHash: item.region.dHash,
+                    isOriginalMedia: false,
+                    windowNormalizedRect: item.region.windowNormalizedRect
+                )
+                combined.append((sortY: Double(r.minY), bubble: bubble))
+            }
+            combined.sort { $0.sortY < $1.sortY }
+        }
+
+        let bubbles = combined.map(\.bubble)
         guard !bubbles.isEmpty else { return nil }
 
         return RecognizedChatFrame(
@@ -1311,7 +1741,8 @@ public final class WeChatFrameRecognizer: Sendable {
             inputFloor: inputFloor,
             frameHash: frameHash,
             usedFallbackTitle: usedFallback,
-            skippedMediaCount: skippedMediaCount
+            skippedMediaCount: diag.skippedMediaCount,
+            newlyCreatedMediaPaths: newlyCreatedMediaPaths
         )
     }
 
@@ -1841,8 +2272,21 @@ public final class WeChatFrameRecognizer: Sendable {
             chatTopY: chatTopY,
             isGroup: isGroup,
             rgba: rgba,
-            logicalWindowSize: logicalWindowSize
-        ).bubbles
+            logicalWindowSize: logicalWindowSize,
+            detectMediaRegions: false
+        ).positionedBubbles.map(\.bubble)
+    }
+
+    private struct MediaItemContext {
+        let region: DetectedMediaRegion
+        let timeLabel: String?
+        let senderLabel: String?
+    }
+
+    private struct BuildBubblesDiagnostics {
+        let positionedBubbles: [(sortY: Double, bubble: CapturedBubble)]
+        let skippedMediaCount: Int
+        let mediaItems: [MediaItemContext]
     }
 
     private func buildBubblesWithDiagnostics(
@@ -1853,8 +2297,9 @@ public final class WeChatFrameRecognizer: Sendable {
         chatTopY: Double,
         isGroup: Bool,
         rgba: RGBABuffer?,
-        logicalWindowSize: CGSize?
-    ) -> (bubbles: [CapturedBubble], skippedMediaCount: Int) {
+        logicalWindowSize: CGSize?,
+        detectMediaRegions: Bool
+    ) -> BuildBubblesDiagnostics {
         let clampedRight = max(paneLeft + 0.15, min(1.0, paneRight))
         let paneWidth = max(0.2, clampedRight - paneLeft)
         let hasSurfaceInfo = (rgba != nil)
@@ -2063,7 +2508,19 @@ public final class WeChatFrameRecognizer: Sendable {
         var pendingSender: (text: String, y: Double, fromCanvas: Bool)? = nil
         var currentTimeDivider: String? = nil
         var sawTimeDivider = false
+        var timeDividerEvents: [(yNorm: Double, label: String)] = []
+        var canvasSenderEvents: [(yNorm: Double, label: String)] = []
+        var excludedYRanges: [(yT: Int, yB: Int)] = []
         let puncChars = CharacterSet(charactersIn: "。？！?!，,")
+
+        func recordExcludedObsY(_ ln: ObsItem) {
+            guard let rgba, rgba.area.height > 1e-6 else { return }
+            let localTop = (ln.y + ln.h - Double(rgba.area.minY)) / Double(rgba.area.height)
+            let localBot = (ln.y - Double(rgba.area.minY)) / Double(rgba.area.height)
+            let pyT = max(0, min(rgba.height - 1, Int((1.0 - localTop) * Double(rgba.height))))
+            let pyB = max(pyT, min(rgba.height - 1, Int((1.0 - localBot) * Double(rgba.height))))
+            excludedYRanges.append((pyT, pyB))
+        }
 
         for ln in lines {
             let txt = ln.text
@@ -2085,7 +2542,10 @@ public final class WeChatFrameRecognizer: Sendable {
                txt.range(of: Self.timeDividerPattern, options: .regularExpression) != nil
             {
                 sawTimeDivider = true
-                currentTimeDivider = TextSanitizer.singleLine(txt)
+                let label = TextSanitizer.singleLine(txt)
+                currentTimeDivider = label
+                timeDividerEvents.append((ln.y, label))
+                recordExcludedObsY(ln)
                 pendingSender = nil
                 continue
             }
@@ -2101,6 +2561,7 @@ public final class WeChatFrameRecognizer: Sendable {
                     || txt.contains("加入了群聊")
                     || txt.contains("以下为新消息")
                 if isSystemCanvasNotice {
+                    recordExcludedObsY(ln)
                     pendingSender = nil
                     continue
                 }
@@ -2112,6 +2573,8 @@ public final class WeChatFrameRecognizer: Sendable {
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     if !cleanedSender.isEmpty {
                         pendingSender = (cleanedSender, ln.y, true)
+                        canvasSenderEvents.append((ln.y, cleanedSender))
+                        recordExcludedObsY(ln)
                     }
                 } else if linePt > 21.0 {
                     pendingSender = nil
@@ -2283,16 +2746,18 @@ public final class WeChatFrameRecognizer: Sendable {
             ))
         }
 
-        guard !working.isEmpty else { return ([], skippedMediaBands.count) }
-
-        // Sanity guard against full-width non-chat pages
-        let greenCount = working.filter(\.isGreen).count
-        let selfCount = working.filter { $0.side == .selfUser }.count
-        if greenCount == 0 && !sawTimeDivider && selfCount == 0 && working.count >= 4 {
-            let avgRelW = working.reduce(0.0) { $0 + $1.maxRelWidth } / Double(working.count)
-            if avgRelW > 0.65 {
-                return ([], skippedMediaBands.count)
+        // Sanity guard against full-width non-chat pages (skip when empty so pure-image frames still detect media).
+        if !working.isEmpty {
+            let greenCount = working.filter(\.isGreen).count
+            let selfCount = working.filter { $0.side == .selfUser }.count
+            if greenCount == 0 && !sawTimeDivider && selfCount == 0 && working.count >= 4 {
+                let avgRelW = working.reduce(0.0) { $0 + $1.maxRelWidth } / Double(working.count)
+                if avgRelW > 0.65 {
+                    return BuildBubblesDiagnostics(positionedBubbles: [], skippedMediaCount: skippedMediaBands.count, mediaItems: [])
+                }
             }
+        } else if !detectMediaRegions {
+            return BuildBubblesDiagnostics(positionedBubbles: [], skippedMediaCount: skippedMediaBands.count, mediaItems: [])
         }
 
         // Point-scaled edge-clip threshold (~13pt) so tall 1300pt displays never false-positive `isTopClipped`
@@ -2317,9 +2782,29 @@ public final class WeChatFrameRecognizer: Sendable {
             return false
         }
 
+        func looksLikeFileAttachmentCard(_ lines: [String]) -> Bool {
+            let joined = lines.joined(separator: "\n")
+            return joined.range(of: #"(?i)\b\d+(?:\.\d+)?\s*(?:kb|mb|gb|bytes?)\b"#, options: .regularExpression) != nil
+                && joined.range(of: #"(?i)\.(?:pdf|docx?|xlsx?|pptx?|zip|rar|7z|csv|txt|md|dmg|pkg|mp4|mov|mp3|wav)\b"#, options: .regularExpression) != nil
+        }
+
+        func looksLikeLinkCardFooter(_ lines: [String]) -> Bool {
+            guard lines.count >= 2, let last = lines.last?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !last.isEmpty, last.count <= 28 else { return false }
+            let lower = last.lowercased()
+            let platforms = [
+                "小红书", "微信公众号", "微信公众平台", "哔哩哔哩", "bilibili", "知乎", "抖音", "微博",
+                "github", "youtube", "掘金", "飞书", "notion", "figma", "即刻", "豆瓣", "美团", "大众点评",
+                "链接", "文章", "小程序",
+            ]
+            if platforms.contains(where: { lower.contains($0) }) { return true }
+            return lower.range(of: #"^[a-z0-9-]+(?:\.[a-z0-9-]+)+$"#, options: .regularExpression) != nil
+        }
+
         // Pass 1: filter non-bubble media, stickers, and structural screenshots BEFORE computing `peerColumnLeftPt`
         // so an unaligned sticker/screenshot can never poison the peer-column alignment baseline.
         var surviving: [(bubble: WorkingBubble, body: String)] = []
+        var droppedMediaBoxes: [(boxL: Int, boxR: Int, boxT: Int, boxB: Int)] = []
         surviving.reserveCapacity(working.count)
         for b in working {
             let body = b.lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2344,20 +2829,24 @@ public final class WeChatFrameRecognizer: Sendable {
 
                 if !c.isTopClipped && c.heightPt >= 85.0 && topGraphicOffsetPt >= 38.0 {
                     skippedMediaBands.insert(Int((b.yBottom * 12.0).rounded()))
+                    droppedMediaBoxes.append((c.boxL, c.boxR, c.boxT, c.boxB))
                     continue
                 }
                 if !c.isTopClipped && rgba.hasTopLeftChromeAboveText(container: c, firstTextTopPx: firstTextTopPx) {
                     skippedMediaBands.insert(Int((b.yBottom * 12.0).rounded()))
+                    droppedMediaBoxes.append((c.boxL, c.boxR, c.boxT, c.boxB))
                     continue
                 }
                 if c.hasNestedNeutralZone || c.hasInteriorGreen || c.hasInteriorHDivider || c.hasInteriorVLine {
                     skippedMediaBands.insert(Int((b.yBottom * 12.0).rounded()))
+                    droppedMediaBoxes.append((c.boxL, c.boxR, c.boxT, c.boxB))
                     continue
                 }
                 if c.hasInteriorLeftColor && !isLegitCompactCard
                     && (b.maxLinePt <= 12.6 || (refBodyLinePt >= 16.0 && medianLinePt <= refBodyLinePt * 0.74))
                 {
                     skippedMediaBands.insert(Int((b.yBottom * 12.0).rounded()))
+                    droppedMediaBoxes.append((c.boxL, c.boxR, c.boxT, c.boxB))
                     continue
                 }
                 if !isLegitCompactCard && ((c.heightPt >= 110.0 && !c.isTopClipped && !c.isBotClipped) || c.heightPt >= 130.0) {
@@ -2369,6 +2858,7 @@ public final class WeChatFrameRecognizer: Sendable {
                         && medianLinePt <= max(14.0, refBodyLinePt * 0.78)
                     if isAbsoluteSmallPrint || isRelativeSmallPrint || isBlurryMultiLineScreenshot {
                         skippedMediaBands.insert(Int((b.yBottom * 12.0).rounded()))
+                        droppedMediaBoxes.append((c.boxL, c.boxR, c.boxT, c.boxB))
                         continue
                     }
                 }
@@ -2376,6 +2866,7 @@ public final class WeChatFrameRecognizer: Sendable {
                     && refBodyLinePt >= 16.0 && b.maxLinePt < refBodyLinePt * 0.68
                 {
                     skippedMediaBands.insert(Int((b.yBottom * 12.0).rounded()))
+                    droppedMediaBoxes.append((c.boxL, c.boxR, c.boxT, c.boxB))
                     continue
                 }
             }
@@ -2397,27 +2888,85 @@ public final class WeChatFrameRecognizer: Sendable {
             return lefts[lefts.count / 2]
         }()
 
-        let bubbles: [CapturedBubble] = surviving.compactMap { item in
+        var occupiedBoxes: [(boxL: Int, boxR: Int, boxT: Int, boxB: Int)] = []
+        var positionedBubbles: [(sortY: Double, bubble: CapturedBubble)] = []
+        positionedBubbles.reserveCapacity(surviving.count)
+
+        for item in surviving {
             let b = item.bubble
             let body = item.body
             if let c = b.container, b.side == .peer, !b.isGreen, !b.isQuoteChip, let colL = peerColumnLeftPt {
                 let boxLeftPt = Double(c.boxL) / max(1.0, c.displayScale)
                 if boxLeftPt >= colL + 18.0 {
                     skippedMediaBands.insert(Int((b.yBottom * 12.0).rounded()))
-                    return nil
+                    droppedMediaBoxes.append((c.boxL, c.boxR, c.boxT, c.boxB))
+                    continue
                 }
             }
 
-            return CapturedBubble(
+            let winRect: CGRect?
+            if let rgba, let c = b.container {
+                occupiedBoxes.append((c.boxL, c.boxR, c.boxT, c.boxB))
+                winRect = rgba.windowNormalizedRect(boxL: c.boxL, boxR: c.boxR, boxT: c.boxT, boxB: c.boxB)
+            } else {
+                winRect = nil
+            }
+
+            let inlineURL = TextSanitizer.extractFirstURL(from: body)
+            let isLinkCard: Bool = {
+                guard !b.isGreen, let c = b.container, c.isCardSized else { return false }
+                guard inlineURL == nil else { return false }
+                guard !looksLikeForwardCard(b.lines) else { return false }
+                guard !looksLikeFileAttachmentCard(b.lines) else { return false }
+                return c.hasRightAccent || looksLikeLinkCardFooter(b.lines)
+            }()
+
+            let sortY = winRect.map { Double($0.minY) } ?? (1.0 - b.yTop)
+            let bubble = CapturedBubble(
                 side: b.side,
                 senderLabel: b.senderLabel,
                 text: body,
                 timeLabel: b.timeLabel,
                 isGreen: b.isGreen,
                 isTopClipped: b.yTop >= topClipThreshold || b.anyTopClipped || (b.container?.isTopClipped ?? false),
-                isBottomClipped: b.yBottom <= bottomClipThreshold || b.anyBotClipped || (b.container?.isBotClipped ?? false)
+                isBottomClipped: b.yBottom <= bottomClipThreshold || b.anyBotClipped || (b.container?.isBotClipped ?? false),
+                kind: isLinkCard ? .linkCard : .text,
+                sharedURL: inlineURL,
+                windowNormalizedRect: winRect
             )
+            positionedBubbles.append((sortY: sortY, bubble: bubble))
         }
-        return (bubbles, skippedMediaBands.count)
+
+        // Pass 3 (Plan A): detect non-text image / photo / screenshot bubbles when requested (explicit copy only).
+        var mediaItems: [MediaItemContext] = []
+        if detectMediaRegions, let rgba {
+            let detected = rgba.detectMediaRegions(
+                occupiedBoxes: occupiedBoxes,
+                excludedYRanges: excludedYRanges,
+                droppedMediaBoxes: droppedMediaBoxes
+            )
+            for region in detected {
+                // Inherit the nearest time divider visually above this image bubble (higher Vision Y).
+                let timeLbl = timeDividerEvents
+                    .filter { $0.yNorm >= region.visionYTop - 0.005 }
+                    .min(by: { $0.yNorm < $1.yNorm })?.label
+                // In group chats, inherit a canvas sender label directly above a peer image bubble.
+                let senderLbl: String?
+                if isGroup && region.side == .peer {
+                    senderLbl = canvasSenderEvents
+                        .filter { $0.yNorm >= region.visionYTop - 0.005 && ($0.yNorm - region.visionYTop) <= 0.065 }
+                        .min(by: { $0.yNorm < $1.yNorm })?.label
+                } else {
+                    senderLbl = nil
+                }
+                mediaItems.append(MediaItemContext(region: region, timeLabel: timeLbl, senderLabel: senderLbl))
+            }
+        }
+
+        return BuildBubblesDiagnostics(
+            positionedBubbles: positionedBubbles,
+            skippedMediaCount: skippedMediaBands.count,
+            mediaItems: mediaItems
+        )
     }
 }

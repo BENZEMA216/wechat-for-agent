@@ -862,7 +862,7 @@ public final class MarkdownExporter {
         return lines.joined(separator: "\n")
     }
 
-    private func parseExistingMessages(from markdown: String) -> [ChatMessage] {
+    func parseExistingMessages(from markdown: String) -> [ChatMessage] {
         var result: [ChatMessage] = []
         var inFrontmatter = false
         var seenFrontmatter = false
@@ -876,7 +876,13 @@ public final class MarkdownExporter {
             let text = activeLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
             if !text.isEmpty {
                 let side: BubbleSide = (sender == "我") ? .selfUser : .peer
-                result.append(ChatMessage(sender: sender, side: side, text: text, timeLabel: activeTime))
+                result.append(ChatMessage(
+                    sender: sender,
+                    side: side,
+                    text: text,
+                    timeLabel: activeTime,
+                    sharedURL: TextSanitizer.extractFirstURL(from: text)
+                ))
             }
             activeSender = nil
             activeLines = []
@@ -1041,6 +1047,26 @@ public final class MarkdownExporter {
                 return false
             }
             if normA == normB { return true }
+            // Never fuzzy-match two distinct image attachment paths sharing the same directory prefix!
+            if a.text.hasPrefix("[图片] @") || b.text.hasPrefix("[图片] @") {
+                return false
+            }
+            // Match a newly URL-enriched link card against its unenriched archived copy even with 1-char OCR jitter.
+            if a.sharedURL != nil || b.sharedURL != nil {
+                func baseWithoutURL(_ msg: ChatMessage, fallback: String) -> String {
+                    guard let u = msg.sharedURL, !u.isEmpty else { return fallback }
+                    let stripped = msg.text.replacingOccurrences(of: u, with: "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let norm = TextSanitizer.normalizeForDedup(alignRedactedPlaceholders ? Self.normalizePlaceholdersForMatch(stripped) : stripped)
+                    return norm.isEmpty ? fallback : norm
+                }
+                let ba = baseWithoutURL(a, fallback: normA)
+                let bb = baseWithoutURL(b, fallback: normB)
+                if ba == bb { return true }
+                if min(ba.count, bb.count) >= 10 && diceBigramSimilarity(ba, bb) >= 0.84 {
+                    return true
+                }
+            }
             let shorter = normA.count <= normB.count ? normA : normB
             let longer = normA.count <= normB.count ? normB : normA
             if shorter.count >= 5 && (longer.hasPrefix(shorter) || longer.hasSuffix(shorter)) {
@@ -1057,6 +1083,10 @@ public final class MarkdownExporter {
             var upgraded = false
             if new.text.count > old.text.count + 1 {
                 out.text = new.text
+                upgraded = true
+            }
+            if old.sharedURL == nil, let u = new.sharedURL, !u.isEmpty {
+                out.sharedURL = u
                 upgraded = true
             }
             if old.sender == "群成员" && new.sender != "群成员" && !new.sender.isEmpty {

@@ -369,6 +369,8 @@ struct SettingsView: View {
     private var instantSendSection: some View {
         Section {
             Toggle("微信前台显示贴窗发送条", isOn: binding(\.companionDockEnabled))
+            Toggle("抓取当前会话时附带聊天图片（裁切存至本地 attachments）", isOn: binding(\.captureImagesInOCR))
+            Toggle("自动提取链接卡片真实网址与高清原图（需辅助功能）", isOn: binding(\.enrichLinksAndOriginalMedia))
             Toggle("微信内 ⌘C 自动收入发送篮（零权限）", isOn: binding(\.clipboardAutoWatchEnabled))
             Toggle("复制后自动沉淀到本地归档（可被 wechat-ctx 检索）", isOn: binding(\.clipboardAutoArchiveEnabled))
             HStack {

@@ -2,13 +2,15 @@
 
 > **用微信原生转发或贴窗胶囊，把微信聊天记录一键交给 Codex / Claude Code，之后在 Agent 里毫秒级查询这些记录。** 100% 本地原生 macOS 应用，只读，不破解微信，不联网，**无需依赖 Raw Memory 即可独立使用**。
 
-v0.5.10：极简重构悬浮权限引导窗并内置「一键清理旧授权记录」（**179/179 自动化测试 + Swift 6 Strict Concurrency 零警告**）：将 `PermissionGuidePanel` 体积缩减过半至 `264×250pt`，去掉假系统设置小窗与多层套框，仅保留顶部双 Tab、72×72 原生可拖拽 App 图标 + 指向系统设置的动态箭头、单行状态文案与顺应操作顺序高亮的「重启 App 生效」按钮；同时在底部「已勾选仍无效？」折叠区新增基于 `/usr/bin/tccutil reset` 的「一键清理旧授权记录」，彻底解决开源 Ad-hoc 版覆盖升级后系统设置开关已亮但 `tccd` 仍按旧 `cdhash` 报 `-67050` 拒绝的痛点。
+v0.6.0：贴窗「复制当前会话」全面支持**聊天图片气泡 + 链接卡片真实网址与高清原图**（方案 A + 方案 B 双擎协同）：
+- **方案 A（图片气泡精准裁切 + dHash 跨屏去重）**：显式点击「复制当前会话」时，自动定位聊天区内的纯照片、图表与被过滤的聊天截图气泡，原子裁切为 `0o600` 本地 PNG 存入 `~/RawContext/WeChat/attachments/`，按时间顺序插入 `[图片] @~/RawContext/WeChat/attachments/img_<hash>.png` 供 Codex / Claude Code 多模态直读，并通过 64-bit 感知哈希（dHash）跨屏自动去重、绝不重复保存（被动后台收录仍严格零截图落盘）。
+- **方案 B（双层安全右键提取卡片真实 URL 与原图）**：开启「辅助功能」时，对可见链接卡片与图片气泡自动走「AX 原生菜单 → ScreenCaptureKit + Vision 弹窗文字」双层定位安全点击「复制链接 / 复制」，把隐藏的真实 `https://...` 网址直接补入卡片、把图片气泡无损升级为原图并清理临时裁切；全程采用白名单精确匹配（绝不误点删除/转发）、敏感剪贴板熔断保护（遇到密码管理器/Vault 隐藏标记立即跳过）以及退出无损还原用户原剪贴板。
 
 ---
 
 ## 快速安装（30 秒上手 · macOS 14+ Apple Silicon）
 
-1. **下载安装包**：打开 [**Latest Release (v0.5.10)**](https://github.com/BENZEMA216/wechat-for-agent/releases/latest)，下载 `WeChat-for-Agent-v0.5.10.dmg`。
+1. **下载安装包**：打开 [**Latest Release (v0.6.0)**](https://github.com/BENZEMA216/wechat-for-agent/releases/latest)，下载 `WeChat-for-Agent-v0.6.0.dmg`。
 2. **拖入应用程序**：双击 DMG，把 `WeChat for Agent.app` 拖进 `/Applications`（建议只保留这一份，避免系统共享菜单出现重复项）。
 3. **首次打开（开源免费版未购苹果公证证书）**：在终端执行一行解除下载隔离标记，然后双击打开即可：
    ```bash

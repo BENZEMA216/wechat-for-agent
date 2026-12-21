@@ -68,7 +68,7 @@ public final class AutoScroller {
         }
     }
 
-    private static let syntheticEventTag: Int64 = 0x5243_5741 // 'RCWA'
+    public static let syntheticEventTag: Int64 = 0x5243_5741 // 'RCWA'
 
     private let monitorBag = MonitorBag()
     private var userIntervenedFlag = false
@@ -162,6 +162,28 @@ public final class AutoScroller {
         if let globalMonitor {
             monitorBag.monitors.append(globalMonitor)
         }
+    }
+
+    public var isMonitoringUserIntervention: Bool { !monitorBag.monitors.isEmpty }
+
+    /// Ensures global user-intervention monitoring is active (including on Step 0 before any scroll burst)
+    /// and updates the pointer anchor & move-suppression window before posting synthetic pointer events.
+    public func ensureMonitoringUserIntervention(at quartzPoint: CGPoint, suppressDuration: TimeInterval = 0.35) {
+        if monitorBag.monitors.isEmpty {
+            beginMonitoringUserIntervention(at: quartzPoint)
+        }
+        updateAnchorForSyntheticPointer(at: quartzPoint, suppressDuration: suppressDuration)
+    }
+
+    /// Updates the pointer anchor & move-suppression window before posting synthetic pointer events
+    /// (e.g., Plan B right-click enrichment) so synthetic motion never self-triggers user intervention,
+    /// while real human clicks or key presses still cancel immediately.
+    public func updateAnchorForSyntheticPointer(at quartzPoint: CGPoint, suppressDuration: TimeInterval = 0.25) {
+        anchorPoint = quartzPoint
+        suppressMoveMonitorUntil = max(
+            suppressMoveMonitorUntil,
+            ProcessInfo.processInfo.systemUptime + max(0.05, suppressDuration)
+        )
     }
 
     public func stopMonitoringUserIntervention() {

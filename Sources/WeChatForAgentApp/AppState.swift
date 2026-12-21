@@ -525,9 +525,17 @@ final class AppState: ObservableObject {
                             return repo.loadMessages(for: found, settings: snapshot, scope: .all)
                         }.value
                     },
+                    setClipboardSuppressed: { [weak self] suppressed in
+                        self?.clipboardWatcher.setInternalCopySuppressed(suppressed)
+                    },
+                    markSelfClipboardWrite: { [weak self] changeCount in
+                        self?.clipboardWatcher.markSelfClipboardWrite(changeCount: changeCount)
+                    },
                     onProgress: { [weak self] prog in
                         guard let self else { return }
-                        if prog.stepIndex > 0 {
+                        if let statusText = prog.statusText, !statusText.isEmpty {
+                            self.grabProgressLabel = statusText
+                        } else if prog.stepIndex > 0 {
                             self.grabProgressLabel = "上滚 \(prog.capturedCount)/\(prog.targetShortLabel)"
                         } else {
                             self.grabProgressLabel = "抓取 \(prog.capturedCount) 条…"
@@ -578,7 +586,15 @@ final class AppState: ObservableObject {
                 return
             }
             let displayTitle = summary?.title ?? title
-            let addedFresh = mergedAll.count > stored.count
+            let hasArchiveUpgrade: Bool = {
+                if mergedAll.count != stored.count { return true }
+                for (a, b) in zip(mergedAll, stored) {
+                    if a.text != b.text || a.sharedURL != b.sharedURL || a.sender != b.sender || a.timeLabel != b.timeLabel {
+                        return true
+                    }
+                }
+                return false
+            }()
 
             // Persist named chats so the copied clipboard carries a durable `@file` address;
             // keep untitled fallback captures clipboard-only (unless the user explicitly asked for `@file`).
@@ -600,7 +616,7 @@ final class AppState: ObservableObject {
                         rawMemoryEndpoint: snapshot.rawMemoryEndpoint
                     ).summary.fileURL
                 }
-            } else if let summary, summary.origin == .localArchive, !addedFresh,
+            } else if let summary, summary.origin == .localArchive, !hasArchiveUpgrade,
                FileManager.default.fileExists(atPath: summary.fileURL.path),
                (!snapshot.defaultRedaction.enabled || summary.redacted) {
                 savedFileURL = summary.fileURL
@@ -628,6 +644,24 @@ final class AppState: ObservableObject {
                 )
             }
 
+            let skippedMedia = backfill?.skippedMediaCount ?? 0
+            let capturedImages = finalMessages.filter { !$0.isGapMarker && $0.text.hasPrefix("[图片] @") }.count
+            let origImages = min(
+                capturedImages,
+                finalMessages.filter { !$0.isGapMarker && $0.text.contains("/attachments/orig_") }.count
+            )
+            let enrichedLinks = min(
+                backfill?.enrichedLinkCount ?? 0,
+                finalMessages.filter { !$0.isGapMarker && $0.sharedURL != nil }.count
+            )
+            var richParts: [String] = []
+            if capturedImages > 0 {
+                richParts.append(origImages > 0 ? "含 \(capturedImages) 张图（\(origImages) 张原图）" : "含 \(capturedImages) 张图")
+            }
+            if enrichedLinks > 0 {
+                richParts.append("\(enrichedLinks) 条卡片链接")
+            }
+
             if asFileRef {
                 guard let fileURL = savedFileURL else {
                     self.showOverlayFlash(title: "保存当前会话失败", subtitle: "无法写入归档文件", isError: true)
@@ -636,12 +670,17 @@ final class AppState: ObservableObject {
                 let ref = CodexDeliveryHelper.codexReference(for: fileURL)
                 self.copyToPasteboard(ref)
                 self.playSuccessSoundIfEnabled()
-                let skipped = backfill?.skippedMediaCount ?? 0
+                let refSub: String
+                if !richParts.isEmpty {
+                    refSub = "\(richParts.joined(separator: " · ")) · 已写入 @路径，不切换窗口"
+                } else if skippedMedia > 0 && !snapshot.captureImagesInOCR {
+                    refSub = "已跳过图片（可在设置开启「附带聊天图片」）"
+                } else {
+                    refSub = "已写入剪贴板，不切换当前窗口"
+                }
                 self.showOverlayFlash(
                     title: "已复制当前会话 @路径「\(displayTitle)」· \(finalMessages.count) 条",
-                    subtitle: skipped > 0
-                        ? "已过滤图片/截图噪点 · 需原图请用微信「合并转发 → 复制给 Agent」"
-                        : "已写入剪贴板，不切换当前窗口",
+                    subtitle: refSub,
                     isError: false
                 )
                 return
@@ -658,10 +697,12 @@ final class AppState: ObservableObject {
 
             let scope = snapshot.quickCopyScope
             let stopReason = backfill?.stopReason ?? .targetSatisfied
-            let skippedMedia = backfill?.skippedMediaCount ?? 0
             let defaultSub: String
-            if skippedMedia > 0 {
-                defaultSub = "已过滤图片/截图噪点 · 需原图请用微信「合并转发 → 复制给 Agent」"
+            if !richParts.isEmpty {
+                let tail = savedFileURL != nil ? "已附 @文件地址，直接 ⌘V 给 Agent" : "已写入剪贴板，直接 ⌘V 给 Agent"
+                defaultSub = "\(richParts.joined(separator: " · ")) · \(tail)"
+            } else if skippedMedia > 0 && !snapshot.captureImagesInOCR {
+                defaultSub = "已跳过图片（可在设置开启「附带聊天图片」）"
             } else if savedFileURL != nil {
                 defaultSub = "已附带 @文件地址，直接 ⌘V 给 Agent"
             } else {

@@ -35,7 +35,9 @@ public final class SettingsStore {
             clipboardAutoWatchEnabled: false,
             clipboardAutoArchiveEnabled: false,
             rawMemoryHubEnabled: false,
-            rawMemoryIncludeLocalOnly: false
+            rawMemoryIncludeLocalOnly: false,
+            captureImagesInOCR: false,
+            enrichLinksAndOriginalMedia: false
         )
     }
 

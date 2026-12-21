@@ -124,6 +124,7 @@ public final class WeChatClipboardWatcher: ObservableObject {
     private var selfNamesProvider: () -> [String] = { [] }
     private var lastSeenChangeCount: Int = 0
     private var ignoredSelfChangeCounts: Set<Int> = []
+    private var isInternalCopySuppressed: Bool = false
     private var savedAttachmentPathByHash: [String: URL] = [:]
 
     public init(pasteboard: NSPasteboard = .general) {
@@ -165,6 +166,17 @@ public final class WeChatClipboardWatcher: ObservableObject {
             ignoredSelfChangeCounts.removeAll(keepingCapacity: true)
         }
         ignoredSelfChangeCounts.insert(changeCount)
+    }
+
+    /// Temporarily pauses clipboard ingestion while internal Plan B media/link enrichment uses the
+    /// clipboard and restores the user's original pasteboard snapshot.
+    public func setInternalCopySuppressed(_ suppressed: Bool) {
+        isInternalCopySuppressed = suppressed
+        if !suppressed {
+            let current = pasteboard.changeCount
+            lastSeenChangeCount = current
+            markSelfClipboardWrite(changeCount: current)
+        }
     }
 
     public func clearBasket() {
@@ -343,6 +355,10 @@ public final class WeChatClipboardWatcher: ObservableObject {
         guard currentCount != lastSeenChangeCount else { return false }
         lastSeenChangeCount = currentCount
 
+        if isInternalCopySuppressed {
+            return false
+        }
+
         if ignoredSelfChangeCounts.remove(currentCount) != nil {
             return false
         }
@@ -429,7 +445,73 @@ public final class WeChatClipboardWatcher: ObservableObject {
         return urls
     }
 
+    /// Extracts a validated `http://` or `https://` URL from a pasteboard (checks `public.url`,
+    /// HTML `<a href>`, and plain text URLs; fails closed on sensitive pasteboards).
+    public static func extractHTTPURL(from pb: NSPasteboard) -> String? {
+        guard !containsSensitiveContent(in: pb) else { return nil }
+        if let companion = extractCompanionWebURLStatic(from: pb) {
+            return companion
+        }
+        if let plain = pb.string(forType: .string) {
+            if let direct = validatedHTTPURLString(plain) {
+                return direct
+            }
+            if let first = TextSanitizer.extractFirstURL(from: plain),
+               let valid = validatedHTTPURLString(first)
+            {
+                return valid
+            }
+        }
+        return nil
+    }
+
+    /// Extracts an image payload (`data` + sniffed extension) from a pasteboard's image data or image file URL.
+    public static func extractImagePayload(from pb: NSPasteboard) -> (data: Data, ext: String)? {
+        guard !containsSensitiveContent(in: pb) else { return nil }
+        if let direct = extractClipboardImageStatic(from: pb) {
+            return direct
+        }
+        // Some WeChat image copies write a local image fileURL onto the pasteboard.
+        var fileURLs: [URL] = []
+        if let read = pb.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL] {
+            fileURLs.append(contentsOf: read.filter(\.isFileURL))
+        }
+        if fileURLs.isEmpty, let raw = pb.string(forType: .fileURL), let u = URL(string: raw), u.isFileURL {
+            fileURLs.append(u)
+        }
+        for url in fileURLs {
+            var statBuf = stat()
+            guard lstat(url.path, &statBuf) == 0,
+                  (statBuf.st_mode & S_IFMT) == S_IFREG,
+                  Int64(statBuf.st_size) > 0,
+                  Int64(statBuf.st_size) <= maxCopyableAttachmentBytes
+            else { continue }
+            let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { continue }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            var fstatBuf = stat()
+            guard fstat(fd, &fstatBuf) == 0,
+                  (fstatBuf.st_mode & S_IFMT) == S_IFREG,
+                  Int64(fstatBuf.st_size) > 0,
+                  Int64(fstatBuf.st_size) <= maxCopyableAttachmentBytes,
+                  let data = readBoundedData(from: handle, maxBytes: maxCopyableAttachmentBytes, initialCapacity: Int(fstatBuf.st_size)),
+                  !data.isEmpty
+            else { continue }
+            if let sniffed = sniffImageExtensionStatic(from: data) {
+                return (data, sniffed)
+            }
+        }
+        return nil
+    }
+
     private func extractClipboardImage(from pb: NSPasteboard) -> (data: Data, ext: String)? {
+        Self.extractClipboardImageStatic(from: pb)
+    }
+
+    private static func extractClipboardImageStatic(from pb: NSPasteboard) -> (data: Data, ext: String)? {
         // Check animated sticker formats (GIF, WebP) BEFORE static PNG so animated stickers aren't flattened,
         // and verify magic bytes so mislabeled/corrupt pasteboard payloads are never written under a wrong extension.
         let candidates: [(NSPasteboard.PasteboardType, String)] = [
@@ -444,7 +526,7 @@ public final class WeChatClipboardWatcher: ObservableObject {
                !data.isEmpty,
                Int64(data.count) <= Self.maxCopyableAttachmentBytes
             {
-                if let sniffed = sniffImageExtension(from: data) {
+                if let sniffed = sniffImageExtensionStatic(from: data) {
                     return (data, sniffed)
                 }
                 if NSBitmapImageRep(data: data) != nil {
@@ -480,6 +562,10 @@ public final class WeChatClipboardWatcher: ObservableObject {
     /// via `public.url` or an `<a href=...>` inside `.html` (strips `<head>`/`<script>`/`<style>`/comments first
     /// and never reads `file://` URLs from HTML).
     private func extractCompanionWebURL(from pb: NSPasteboard) -> String? {
+        Self.extractCompanionWebURLStatic(from: pb)
+    }
+
+    private static func extractCompanionWebURLStatic(from pb: NSPasteboard) -> String? {
         if let rawURL = pb.string(forType: .URL),
            let valid = Self.validatedHTTPURLString(rawURL)
         {
@@ -775,6 +861,10 @@ public final class WeChatClipboardWatcher: ObservableObject {
     }
 
     private func sniffImageExtension(from data: Data) -> String? {
+        Self.sniffImageExtensionStatic(from: data)
+    }
+
+    static func sniffImageExtensionStatic(from data: Data) -> String? {
         let bytes = [UInt8](data.prefix(16))
         // PNG requires full 8-byte signature + minimum IHDR header (>= 24 bytes).
         if data.count >= 24,

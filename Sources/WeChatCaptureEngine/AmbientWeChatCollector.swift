@@ -7,11 +7,13 @@ public struct GrabBackfillProgress: Equatable, Sendable {
     public let capturedCount: Int
     public let targetShortLabel: String
     public let stepIndex: Int
+    public let statusText: String?
 
-    public init(capturedCount: Int, targetShortLabel: String, stepIndex: Int) {
+    public init(capturedCount: Int, targetShortLabel: String, stepIndex: Int, statusText: String? = nil) {
         self.capturedCount = capturedCount
         self.targetShortLabel = targetShortLabel
         self.stepIndex = stepIndex
+        self.statusText = statusText
     }
 }
 
@@ -33,6 +35,9 @@ public struct GrabBackfillResult: Sendable {
     public let scrolledSteps: Int
     public let usedFallbackTitle: Bool
     public let skippedMediaCount: Int
+    public let capturedImageCount: Int
+    public let enrichedLinkCount: Int
+    public let upgradedOriginalImageCount: Int
 
     public init(
         title: String,
@@ -41,7 +46,10 @@ public struct GrabBackfillResult: Sendable {
         stopReason: GrabBackfillStopReason,
         scrolledSteps: Int,
         usedFallbackTitle: Bool = false,
-        skippedMediaCount: Int = 0
+        skippedMediaCount: Int = 0,
+        capturedImageCount: Int = 0,
+        enrichedLinkCount: Int = 0,
+        upgradedOriginalImageCount: Int = 0
     ) {
         self.title = title
         self.isGroup = isGroup
@@ -50,6 +58,9 @@ public struct GrabBackfillResult: Sendable {
         self.scrolledSteps = scrolledSteps
         self.usedFallbackTitle = usedFallbackTitle
         self.skippedMediaCount = skippedMediaCount
+        self.capturedImageCount = capturedImageCount
+        self.enrichedLinkCount = enrichedLinkCount
+        self.upgradedOriginalImageCount = upgradedOriginalImageCount
     }
 }
 
@@ -74,6 +85,7 @@ public final class AmbientWeChatCollector: ObservableObject {
     private let recognizer = WeChatFrameRecognizer()
     private let notifSensor = WeChatNotificationSensor()
     private let autoScroller = AutoScroller()
+    private let richMediaEnricher = RichMediaEnricher()
     private let coordinator: ArchiveCoordinator
     private var isBackfilling = false
 
@@ -484,6 +496,8 @@ public final class AmbientWeChatCollector: ObservableObject {
         scope: CopyMessageScope,
         existingStoredMessages: [ChatMessage] = [],
         storedMessagesProvider: (@Sendable (String) async -> [ChatMessage])? = nil,
+        setClipboardSuppressed: ((Bool) -> Void)? = nil,
+        markSelfClipboardWrite: ((Int) -> Void)? = nil,
         onProgress: ((GrabBackfillProgress) -> Void)? = nil
     ) async -> GrabBackfillResult? {
         guard !isBackfilling else { return nil }
@@ -495,8 +509,13 @@ public final class AmbientWeChatCollector: ObservableObject {
 
         isBackfilling = true
         autoScroller.resetForSession()
+        richMediaEnricher.resetForSession()
         stopForegroundTimer()
         let startForgetGenerations = forgetGenerationsBySlug
+        let initialSettings = settingsProvider()
+        let planAMediaRoot: URL? = initialSettings.captureImagesInOCR ? initialSettings.exportDirectoryURL : nil
+        let enrichAttachmentsRoot = initialSettings.exportDirectoryURL
+        let allowPlanB = initialSettings.enrichLinksAndOriginalMedia
         defer {
             autoScroller.stopMonitoringUserIntervention()
             autoScroller.restoreOriginalCursorIfNeeded()
@@ -508,6 +527,7 @@ public final class AmbientWeChatCollector: ObservableObject {
         }
 
         let windowID = initialWin.windowID
+        let ownerPID = initialWin.ownerPID
         let recognizerRef = recognizer
 
         func captureOneFrame(fallbackTitle: String?) async -> (frame: RecognizedChatFrame, geo: (paneLeft: Double, paneRight: Double, headerBottom: Double, inputFloor: Double, frameHash: String, headerHash: String), winFrame: CGRect)? {
@@ -536,7 +556,8 @@ public final class AmbientWeChatCollector: ObservableObject {
                     frameHash: geo.frameHash,
                     windowTitleHint: titleHint,
                     fallbackSessionTitle: fallbackTitle,
-                    windowFrameSize: captured.windowFrame.size
+                    windowFrameSize: captured.windowFrame.size,
+                    captureMediaRoot: planAMediaRoot
                 ) else {
                     return nil
                 }
@@ -578,10 +599,34 @@ public final class AmbientWeChatCollector: ObservableObject {
         // scroll position can NEVER create a disjoint gap and scramble chronological order.
         let stitcher = TimelineStitcher()
         let firstCaptureTime = Date()
-        let firstBubbles = first.frame.bubbles.map { bubble -> CapturedBubble in
+        var firstBubbles = first.frame.bubbles.map { bubble -> CapturedBubble in
             var copy = bubble
             copy.timeLabel = MarkdownExporter.resolveCanonicalTimeLabel(bubble.timeLabel, referenceDate: firstCaptureTime)
             return copy
+        }
+        var totalEnrichedLinks = 0
+        var totalUpgradedOrigImages = 0
+        var sessionCreatedCropPaths = first.frame.newlyCreatedMediaPaths
+        if allowPlanB {
+            let enriched = await richMediaEnricher.enrichFrameBubbles(
+                firstBubbles,
+                windowID: windowID,
+                windowFrame: first.winFrame,
+                ownerPID: ownerPID,
+                attachmentsRoot: enrichAttachmentsRoot,
+                autoScroller: autoScroller,
+                recognizer: recognizer,
+                sessionCreatedCropPaths: sessionCreatedCropPaths,
+                stitchedMediaPaths: [],
+                setClipboardSuppressed: setClipboardSuppressed,
+                markSelfClipboardWrite: markSelfClipboardWrite,
+                onStatusLabel: { label in
+                    onProgress?(GrabBackfillProgress(capturedCount: firstBubbles.count, targetShortLabel: scope.shortLabel, stepIndex: 0, statusText: label))
+                }
+            )
+            firstBubbles = enriched.bubbles
+            totalEnrichedLinks += enriched.enrichedLinkCount
+            totalUpgradedOrigImages += enriched.upgradedOriginalImageCount
         }
         _ = stitcher.ingestFrame(
             title: targetTitle,
@@ -596,11 +641,15 @@ public final class AmbientWeChatCollector: ObservableObject {
             : currentDraft.nonGapMessageCount
         onProgress?(GrabBackfillProgress(capturedCount: progressCount, targetShortLabel: scope.shortLabel, stepIndex: 0))
 
-        var stopReason: GrabBackfillStopReason = .targetSatisfied
+        var stopReason: GrabBackfillStopReason = autoScroller.isCancelled
+            ? .cancelled
+            : (autoScroller.didUserIntervene ? .userIntervened : .targetSatisfied)
         var scrolledSteps = 0
         var totalSkippedMedia = first.frame.skippedMediaCount
 
-        if !Self.isBackfillSatisfied(scope: scope, freshMessages: currentDraft.messages, storedMessages: resolvedStoredMessages) {
+        if stopReason == .targetSatisfied
+            && !Self.isBackfillSatisfied(scope: scope, freshMessages: currentDraft.messages, storedMessages: resolvedStoredMessages)
+        {
             if autoScroller.isCancelled {
                 stopReason = .cancelled
             } else if !CaptureBoundary.hasAccessibilityPermission() {
@@ -697,10 +746,37 @@ public final class AmbientWeChatCollector: ObservableObject {
                     totalSkippedMedia = max(totalSkippedMedia, next.frame.skippedMediaCount)
 
                     let stepTime = Date()
-                    let canonical = next.frame.bubbles.map { bubble -> CapturedBubble in
+                    sessionCreatedCropPaths.formUnion(next.frame.newlyCreatedMediaPaths)
+                    var canonical = next.frame.bubbles.map { bubble -> CapturedBubble in
                         var copy = bubble
                         copy.timeLabel = MarkdownExporter.resolveCanonicalTimeLabel(bubble.timeLabel, referenceDate: stepTime)
                         return copy
+                    }
+                    if allowPlanB {
+                        let stitchedPaths = Set(currentDraft.messages.compactMap { msg -> String? in
+                            guard msg.text.hasPrefix("[图片] @") else { return nil }
+                            let raw = String(msg.text.dropFirst("[图片] @".count))
+                            return (raw as NSString).expandingTildeInPath
+                        })
+                        let enriched = await richMediaEnricher.enrichFrameBubbles(
+                            canonical,
+                            windowID: windowID,
+                            windowFrame: next.winFrame,
+                            ownerPID: ownerPID,
+                            attachmentsRoot: enrichAttachmentsRoot,
+                            autoScroller: autoScroller,
+                            recognizer: recognizer,
+                            sessionCreatedCropPaths: sessionCreatedCropPaths,
+                            stitchedMediaPaths: stitchedPaths,
+                            setClipboardSuppressed: setClipboardSuppressed,
+                            markSelfClipboardWrite: markSelfClipboardWrite,
+                            onStatusLabel: { label in
+                                onProgress?(GrabBackfillProgress(capturedCount: progressCount, targetShortLabel: scope.shortLabel, stepIndex: step, statusText: label))
+                            }
+                        )
+                        canonical = enriched.bubbles
+                        totalEnrichedLinks += enriched.enrichedLinkCount
+                        totalUpgradedOrigImages += enriched.upgradedOriginalImageCount
                     }
                     let report = stitcher.ingestFrame(
                         title: targetTitle,
@@ -744,6 +820,7 @@ public final class AmbientWeChatCollector: ObservableObject {
             }
         }
 
+        let capturedImageCount = currentDraft.messages.filter { !$0.isGapMarker && $0.text.hasPrefix("[图片] @") }.count
         return GrabBackfillResult(
             title: targetTitle,
             isGroup: isGroup,
@@ -751,7 +828,10 @@ public final class AmbientWeChatCollector: ObservableObject {
             stopReason: stopReason,
             scrolledSteps: scrolledSteps,
             usedFallbackTitle: usedFallbackTitle,
-            skippedMediaCount: totalSkippedMedia
+            skippedMediaCount: totalSkippedMedia,
+            capturedImageCount: capturedImageCount,
+            enrichedLinkCount: totalEnrichedLinks,
+            upgradedOriginalImageCount: totalUpgradedOrigImages
         )
     }
 

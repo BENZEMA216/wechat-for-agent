@@ -378,7 +378,7 @@ public final class TimelineStitcher {
                     timestampMs: nil,
                     timeLabel: b.timeLabel ?? activeTimeLabel,
                     quoteText: nil,
-                    sharedURL: TextSanitizer.extractFirstURL(from: b.text),
+                    sharedURL: b.sharedURL ?? TextSanitizer.extractFirstURL(from: b.text),
                     isGapMarker: false
                 )
             )
@@ -558,6 +558,15 @@ public final class TimelineStitcher {
 
     private func isStrongSingleAnchor(_ a: Entry, _ b: Entry, frameCount: Int) -> Bool {
         guard entriesMatch(a, b) else { return false }
+        if a.bubble.kind == .image && b.bubble.kind == .image {
+            if let pa = a.bubble.mediaPath, let pb = b.bubble.mediaPath, !pa.isEmpty, pa == pb {
+                return true
+            }
+            if let ha = a.bubble.mediaHash, let hb = b.bubble.mediaHash, PerceptualHash.matches(ha, hb) {
+                return true
+            }
+            return false
+        }
         if frameCount <= 2 { return true }
         let minLen = min(a.norm.count, b.norm.count)
         let maxLen = max(a.norm.count, b.norm.count)
@@ -570,10 +579,42 @@ public final class TimelineStitcher {
         return false
     }
 
+    private func baseNormWithoutSharedURL(_ entry: Entry) -> String {
+        guard let url = entry.bubble.sharedURL, !url.isEmpty else { return entry.norm }
+        let stripped = entry.bubble.text.replacingOccurrences(of: url, with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let norm = TextSanitizer.normalizeForDedup(stripped)
+        return norm.isEmpty ? entry.norm : norm
+    }
+
     private func entriesMatch(_ a: Entry, _ b: Entry) -> Bool {
         if a.isGapMarker || b.isGapMarker { return false }
         if a.bubble.side != b.bubble.side { return false }
+
+        // Strict perceptual / path matching for image bubbles: NEVER fuzzy-match two distinct
+        // image attachment paths via Dice bigram similarity (they share the same `@~/.../attachments/` prefix!).
+        if a.bubble.kind == .image || b.bubble.kind == .image {
+            guard a.bubble.kind == .image && b.bubble.kind == .image else { return false }
+            if let pa = a.bubble.mediaPath, let pb = b.bubble.mediaPath, !pa.isEmpty, pa == pb {
+                return true
+            }
+            if let ha = a.bubble.mediaHash, let hb = b.bubble.mediaHash, PerceptualHash.matches(ha, hb) {
+                return true
+            }
+            return a.norm == b.norm
+        }
+
         if a.norm == b.norm { return true }
+
+        // Link card whose URL was enriched in one frame matches the unenriched card in an adjacent scroll frame.
+        if a.bubble.sharedURL != nil || b.bubble.sharedURL != nil {
+            let na = baseNormWithoutSharedURL(a)
+            let nb = baseNormWithoutSharedURL(b)
+            if na == nb { return true }
+            if min(na.count, nb.count) >= 10 && diceBigramSimilarity(na, nb) >= 0.84 {
+                return true
+            }
+        }
 
         // Edge-clipped bubble match (top-clipped keeps tail; bottom-clipped keeps head)
         let shorter = a.norm.count <= b.norm.count ? a : b
@@ -669,9 +710,25 @@ public final class TimelineStitcher {
             var merged = existing
             var changed = false
 
-            // Prefer unclipped superset, or stitch sliding-window multi-line overlaps across >1-viewport-tall
-            // bubbles BEFORE simple length-replacement so partial scroll slices combine without losing either end!
-            if existingClipped && !candidateClipped && candidate.norm.count >= existing.norm.count {
+            // Image bubbles: prefer Plan B full-resolution original over Plan A screen crop,
+            // and unclipped crop over clipped edge crop.
+            if existing.bubble.kind == .image && candidate.bubble.kind == .image {
+                let candidateBeatsExisting = (candidate.bubble.isOriginalMedia && !existing.bubble.isOriginalMedia)
+                    || (existingClipped && !candidateClipped && existing.bubble.isOriginalMedia == candidate.bubble.isOriginalMedia)
+                if candidateBeatsExisting {
+                    merged.bubble.text = candidate.bubble.text
+                    merged.bubble.mediaPath = candidate.bubble.mediaPath ?? existing.bubble.mediaPath
+                    merged.bubble.mediaHash = candidate.bubble.mediaHash ?? existing.bubble.mediaHash
+                    merged.bubble.isOriginalMedia = candidate.bubble.isOriginalMedia
+                    merged.bubble.isTopClipped = candidate.bubble.isTopClipped
+                    merged.bubble.isBottomClipped = candidate.bubble.isBottomClipped
+                    merged.norm = candidate.norm
+                    changed = true
+                } else if merged.bubble.mediaHash == nil, let h = candidate.bubble.mediaHash {
+                    merged.bubble.mediaHash = h
+                    changed = true
+                }
+            } else if existingClipped && !candidateClipped && candidate.norm.count >= existing.norm.count {
                 merged.bubble.text = candidate.bubble.text
                 merged.bubble.isTopClipped = candidate.bubble.isTopClipped
                 merged.bubble.isBottomClipped = candidate.bubble.isBottomClipped
@@ -710,7 +767,7 @@ public final class TimelineStitcher {
                 }
             }
 
-            if !changed {
+            if !changed && existing.bubble.kind != .image {
                 let samePerEndClipping = existing.bubble.isTopClipped == candidate.bubble.isTopClipped
                     && existing.bubble.isBottomClipped == candidate.bubble.isBottomClipped
                 if samePerEndClipping && candidate.bubble.text.count > existing.bubble.text.count + 1 {
@@ -730,6 +787,14 @@ public final class TimelineStitcher {
                     merged.norm = candidate.norm
                     changed = true
                 }
+            }
+            if merged.bubble.sharedURL == nil, let url = candidate.bubble.sharedURL, !url.isEmpty {
+                merged.bubble.sharedURL = url
+                if !merged.bubble.text.contains(url) {
+                    merged.bubble.text = merged.bubble.text.trimmingCharacters(in: .whitespacesAndNewlines) + "\n" + url
+                    merged.norm = TextSanitizer.normalizeForDedup(merged.bubble.text)
+                }
+                changed = true
             }
             if merged.bubble.senderLabel == nil, let label = candidate.bubble.senderLabel {
                 merged.bubble.senderLabel = label
