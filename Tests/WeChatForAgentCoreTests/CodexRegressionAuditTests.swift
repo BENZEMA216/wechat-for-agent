@@ -1061,5 +1061,108 @@ final class CodexRegressionAuditTests: XCTestCase {
         let reloadedHealed = try XCTUnwrap(healExporter.loadDraft(fromArchivedFile: secondBridged.summary.fileURL))
         XCTAssertFalse(reloadedHealed.messages.contains(where: \.isGapMarker), "Bridging [A, GAP, B] with [A, B] MUST persist healed gap to disk")
         XCTAssertEqual(reloadedHealed.messages.map(\.text), ["第一句", "第二句"])
+
+        // F) Round-6 hardening:
+        //    1) Symlinked `chats/` directory itself is rejected by list/export/trash
+        let symDirRoot = dir.appendingPathComponent("sym-chats-root", isDirectory: true)
+        try FileManager.default.createDirectory(at: symDirRoot, withIntermediateDirectories: true)
+        let extTargetDir = dir.appendingPathComponent("ext-target", isDirectory: true)
+        try FileManager.default.createDirectory(at: extTargetDir, withIntermediateDirectories: true)
+        let extTargetFile = extTargetDir.appendingPathComponent("external.md")
+        try "# External\n- **Alice**: 外部文件\n".write(to: extTargetFile, atomically: true, encoding: .utf8)
+        let symlinkChats = symDirRoot.appendingPathComponent("chats")
+        try FileManager.default.createSymbolicLink(at: symlinkChats, withDestinationURL: extTargetDir)
+        XCTAssertTrue(MarkdownExporter().listExportedChats(in: symDirRoot).isEmpty, "Symlinked chats/ directory must NEVER be enumerated")
+        let symDirCoord = ArchiveCoordinator()
+        do {
+            try await symDirCoord.deleteChat(title: "External", fileURL: symlinkChats.appendingPathComponent("external.md"), in: symDirRoot, moveToTrash: true)
+            XCTFail("Expected invalidTargetPath when chats/ itself is a symlink")
+        } catch {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: extTargetFile.path))
+        }
+        do {
+            _ = try MarkdownExporter().export(
+                draft: ChatSessionDraft(title: "Test", isGroup: false, source: .ambientOCR, messages: [ChatMessage(sender: "我", side: .selfUser, text: "hi")]),
+                to: symDirRoot,
+                redaction: .disabled,
+                mergeExisting: true
+            )
+            XCTFail("Expected invalidTargetPath when exporting into symlinked chats/")
+        } catch {}
+
+        //    2) Exporting into a directory with a planted same-name `.md` symlink MUST disambiguate & NOT merge/overwrite symlink target
+        let symMergeRoot = dir.appendingPathComponent("sym-merge-root", isDirectory: true)
+        let symMergeChats = symMergeRoot.appendingPathComponent("chats", isDirectory: true)
+        try FileManager.default.createDirectory(at: symMergeChats, withIntermediateDirectories: true)
+        let oldSecret = extTargetDir.appendingPathComponent("old_secret.md")
+        try "---\ntitle: \"同名测试\"\n---\n# 同名测试\n- **Alice**: 旧机密\n".write(to: oldSecret, atomically: true, encoding: .utf8)
+        let sameNameLink = symMergeChats.appendingPathComponent("同名测试.md")
+        try FileManager.default.createSymbolicLink(at: sameNameLink, withDestinationURL: oldSecret)
+        let safeExport = try MarkdownExporter().export(
+            draft: ChatSessionDraft(title: "同名测试", isGroup: false, source: .ambientOCR, messages: [ChatMessage(sender: "我", side: .selfUser, text: "新消息")]),
+            to: symMergeRoot,
+            redaction: .disabled,
+            mergeExisting: true
+        )
+        XCTAssertNotEqual(safeExport.summary.fileURL.lastPathComponent, "同名测试.md", "Export must disambiguate past same-name symlink")
+        XCTAssertEqual(safeExport.exportedDraft.messages.map(\.text), ["新消息"], "Export must NOT read or merge from same-name symlink target")
+        XCTAssertTrue((try String(contentsOf: oldSecret, encoding: .utf8)).contains("旧机密"), "Symlink target must remain untouched")
+
+        //    3) `[A, X, B, C]` + `[A, GAP, B]` MUST NOT inject a fake gap onto disk!
+        let fakeGapDir = dir.appendingPathComponent("no-fake-gap", isDirectory: true)
+        _ = try healExporter.export(
+            draft: ChatSessionDraft(
+                title: "连续防假断层",
+                isGroup: false,
+                source: .ambientOCR,
+                messages: [
+                    ChatMessage(sender: "Alice", side: .peer, text: "A消息", timeLabel: "2026-12-22 09:00"),
+                    ChatMessage(sender: "Bob", side: .peer, text: "X消息", timeLabel: "2026-12-22 09:01"),
+                    ChatMessage(sender: "Alice", side: .peer, text: "B消息", timeLabel: "2026-12-22 09:02"),
+                    ChatMessage(sender: "Bob", side: .peer, text: "C消息", timeLabel: "2026-12-22 09:03"),
+                ]
+            ),
+            to: fakeGapDir,
+            redaction: .disabled,
+            mergeExisting: true
+        )
+        let fakeGapRes = try healExporter.export(
+            draft: ChatSessionDraft(
+                title: "连续防假断层",
+                isGroup: false,
+                source: .ambientOCR,
+                messages: [
+                    ChatMessage(sender: "Alice", side: .peer, text: "A消息", timeLabel: "2026-12-22 09:00"),
+                    ChatMessage(sender: "系统", side: .system, text: "跳过", isGapMarker: true),
+                    ChatMessage(sender: "Alice", side: .peer, text: "B消息", timeLabel: "2026-12-22 09:02"),
+                ]
+            ),
+            to: fakeGapDir,
+            redaction: .disabled,
+            mergeExisting: true
+        )
+        let reloadedNoFakeGap = try XCTUnwrap(healExporter.loadDraft(fromArchivedFile: fakeGapRes.summary.fileURL))
+        XCTAssertFalse(reloadedNoFakeGap.messages.contains(where: \.isGapMarker), "Existing contiguous [A,X,B,C] must bridge [A,GAP,B] without writing a fake gap")
+
+        //    4) `[A@09, D@09:30]` + `[A@09, X@10, GAP, Y(nil), Z(nil)]` MUST preserve `[A, D, X, GAP, Y, Z]` order!
+        let orderExisting = [
+            ChatMessage(sender: "Alice", side: .peer, text: "A九点", timeLabel: "2026-12-22 09:00"),
+            ChatMessage(sender: "Bob", side: .peer, text: "D九点半", timeLabel: "2026-12-22 09:30"),
+        ]
+        let orderIncoming = [
+            ChatMessage(sender: "Alice", side: .peer, text: "A九点", timeLabel: "2026-12-22 09:00"),
+            ChatMessage(sender: "Alice", side: .peer, text: "X十点", timeLabel: "2026-12-22 10:00"),
+            ChatMessage(sender: "系统", side: .system, text: "跳过", isGapMarker: true),
+            ChatMessage(sender: "Bob", side: .peer, text: "Y无时间", timeLabel: nil),
+            ChatMessage(sender: "Bob", side: .peer, text: "Z无时间", timeLabel: nil),
+        ]
+        let orderMerged = MarkdownExporter.mergeChronologicalMessages(stored: orderExisting, fresh: orderIncoming, redaction: .disabled)
+        XCTAssertEqual(
+            orderMerged.filter { !$0.isGapMarker }.map(\.text),
+            ["A九点", "D九点半", "X十点", "Y无时间", "Z无时间"],
+            "[Y, Z] after X@10 must NEVER jump back to anchor after A@09 ahead of X@10"
+        )
+        let orderGapIdx = try XCTUnwrap(orderMerged.firstIndex(where: \.isGapMarker))
+        XCTAssertEqual(orderMerged[orderGapIdx + 1].text, "Y无时间")
     }
 }

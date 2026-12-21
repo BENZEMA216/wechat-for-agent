@@ -217,6 +217,12 @@ public final class MarkdownExporter {
         guard !nonGap.isEmpty else { throw ExportError.emptyMessages }
 
         let chatsDir = rootDir.appendingPathComponent("chats", isDirectory: true)
+        if let dirAttrs = try? fm.attributesOfItem(atPath: chatsDir.path),
+           let dirType = dirAttrs[.type] as? FileAttributeType,
+           dirType == .typeSymbolicLink
+        {
+            throw ExportError.invalidTargetPath
+        }
         try fm.createDirectory(at: chatsDir, withIntermediateDirectories: true)
 
         let sessionKey: String = {
@@ -229,8 +235,12 @@ public final class MarkdownExporter {
         let (fileURL, relativePath) = resolveTargetFile(
             forTitle: effectiveTitleForPath,
             sessionKey: sessionKey,
-            in: chatsDir
+            in: chatsDir,
+            rootDir: rootDir
         )
+        guard Self.isSafeChatArchiveFile(fileURL, in: rootDir, requireRegularFile: false) else {
+            throw ExportError.invalidTargetPath
+        }
 
         var processedDraft: ChatSessionDraft
         var finalMessages: [ChatMessage]
@@ -243,7 +253,8 @@ public final class MarkdownExporter {
         var existingTextOnDisk: String? = nil
         var existingGapStructureOnDisk: [Bool]? = nil
 
-        if mergeExisting, fm.fileExists(atPath: fileURL.path),
+        if mergeExisting,
+           Self.isSafeChatArchiveFile(fileURL, in: rootDir),
            let existingText = try? String(contentsOf: fileURL, encoding: .utf8)
         {
             existingTextOnDisk = existingText
@@ -513,21 +524,35 @@ public final class MarkdownExporter {
     }
 
     /// Strict boundary validator for local archive files under `<rootDir>/chats/*.md`:
-    /// rejects symlinks (including `.md` symlinks pointing at an older archive directory or non-`.md` file)
-    /// and verifies the resolved file's direct parent is `<rootDir>/chats` with `.md` extension.
-    public static func isSafeChatArchiveFile(_ fileURL: URL, in rootDir: URL) -> Bool {
+    /// 1) Rejects a symlinked `<rootDir>/chats` directory itself (so resolving both sides can never match an external dir).
+    /// 2) Rejects symlinked `.md` entries (and non-regular files when `requireRegularFile == true`).
+    /// 3) Verifies the resolved file's direct parent is the real `<resolvedRoot>/chats` directory with `.md` extension.
+    public static func isSafeChatArchiveFile(
+        _ fileURL: URL,
+        in rootDir: URL,
+        requireRegularFile: Bool = true
+    ) -> Bool {
         let fm = FileManager.default
-        if let attrs = try? fm.attributesOfItem(atPath: fileURL.path),
-           let fileType = attrs[.type] as? FileAttributeType,
-           fileType == .typeSymbolicLink
+        let chatsDir = rootDir.appendingPathComponent("chats", isDirectory: true)
+        if let dirAttrs = try? fm.attributesOfItem(atPath: chatsDir.path),
+           let dirType = dirAttrs[.type] as? FileAttributeType
         {
+            guard dirType == .typeDirectory else { return false }
+        } else if requireRegularFile {
             return false
         }
-        let resolvedChatsDir = rootDir
-            .appendingPathComponent("chats", isDirectory: true)
-            .standardizedFileURL.resolvingSymlinksInPath().path
+        if let fileAttrs = try? fm.attributesOfItem(atPath: fileURL.path),
+           let fileType = fileAttrs[.type] as? FileAttributeType
+        {
+            if fileType == .typeSymbolicLink { return false }
+            if requireRegularFile && fileType != .typeRegular { return false }
+        } else if requireRegularFile {
+            return false
+        }
+        let expectedChatsDir = rootDir.standardizedFileURL.resolvingSymlinksInPath()
+            .appendingPathComponent("chats", isDirectory: true).path
         let resolvedFile = fileURL.standardizedFileURL.resolvingSymlinksInPath()
-        return resolvedFile.deletingLastPathComponent().path == resolvedChatsDir
+        return resolvedFile.deletingLastPathComponent().path == expectedChatsDir
             && resolvedFile.pathExtension.lowercased() == "md"
     }
 
@@ -908,15 +933,24 @@ public final class MarkdownExporter {
     /// Resolves `chats/<slug>.md`, preserving clean readable filenames for non-colliding chats while
     /// deterministically disambiguating distinct chats that sanitize to the same slug, collide
     /// case-insensitively on macOS APFS, or redact to identical placeholders like `[EMAIL_1]`.
-    private func resolveTargetFile(forTitle title: String, sessionKey: String, in chatsDir: URL) -> (URL, String) {
+    private func resolveTargetFile(
+        forTitle title: String,
+        sessionKey: String,
+        in chatsDir: URL,
+        rootDir: URL
+    ) -> (URL, String) {
         let baseSlug = TextSanitizer.safeFileSlug(for: title)
         let hash6 = String(sessionKey.prefix(6))
         let disambigName = "\(baseSlug)_\(hash6).md"
         let disambigURL = chatsDir.appendingPathComponent(disambigName)
 
-        // If this chat already owns a disambiguated file on disk, keep merging into it even if
-        // the original colliding base file was deleted later.
-        if fm.fileExists(atPath: disambigURL.path),
+        func pathExistsOnDisk(_ url: URL) -> Bool {
+            fm.fileExists(atPath: url.path) || (try? fm.attributesOfItem(atPath: url.path)) != nil
+        }
+
+        // If this chat already owns a safe regular disambiguated file on disk, keep merging into it even if
+        // the original colliding base file was deleted later. Never read or overwrite symlinks!
+        if Self.isSafeChatArchiveFile(disambigURL, in: rootDir),
            let text = try? String(contentsOf: disambigURL, encoding: .utf8),
            Self.sameLogicalChat(
                existingSummary: parseSummary(from: text, fileURL: disambigURL),
@@ -929,10 +963,12 @@ public final class MarkdownExporter {
 
         let baseName = "\(baseSlug).md"
         let baseURL = chatsDir.appendingPathComponent(baseName)
-        if !fm.fileExists(atPath: baseURL.path) {
+        if !pathExistsOnDisk(baseURL) {
             return (baseURL, "chats/\(baseName)")
         }
-        if let existingText = try? String(contentsOf: baseURL, encoding: .utf8) {
+        if Self.isSafeChatArchiveFile(baseURL, in: rootDir),
+           let existingText = try? String(contentsOf: baseURL, encoding: .utf8)
+        {
             let existingSummary = parseSummary(from: existingText, fileURL: baseURL)
             if Self.sameLogicalChat(
                 existingSummary: existingSummary,
@@ -943,20 +979,23 @@ public final class MarkdownExporter {
             }
         }
 
-        // Distinct title collided with baseURL (punctuation, redacted placeholder, or APFS case-insensitivity): disambiguate.
-        if fm.fileExists(atPath: disambigURL.path),
+        // Distinct title or unsafe symlink collided with baseURL: disambiguate to a safe regular/free path.
+        if !pathExistsOnDisk(disambigURL) {
+            return (disambigURL, "chats/\(disambigName)")
+        }
+        if Self.isSafeChatArchiveFile(disambigURL, in: rootDir),
            let text = try? String(contentsOf: disambigURL, encoding: .utf8),
-           !Self.sameLogicalChat(
+           Self.sameLogicalChat(
                existingSummary: parseSummary(from: text, fileURL: disambigURL),
                incomingTitle: title,
                incomingSessionKey: sessionKey
            )
         {
-            let hash12 = String(sessionKey.prefix(12))
-            let fallbackName = "\(baseSlug)_\(hash12).md"
-            return (chatsDir.appendingPathComponent(fallbackName), "chats/\(fallbackName)")
+            return (disambigURL, "chats/\(disambigName)")
         }
-        return (disambigURL, "chats/\(disambigName)")
+        let hash12 = String(sessionKey.prefix(12))
+        let fallbackName = "\(baseSlug)_\(hash12).md"
+        return (chatsDir.appendingPathComponent(fallbackName), "chats/\(fallbackName)")
     }
 
     // MARK: - Markdown Rendering & Upgrade-Aware Merging
@@ -2003,8 +2042,15 @@ public final class MarkdownExporter {
             var mergedGaps: [Int: ChatMessage] = [:]
             for (rIdx, gap) in existingGapBefore where rIdx > 0 && rIdx < merged.count {
                 let bridgedByIncoming: Bool = {
-                    guard let inPrev = matchedInIdxByEIdx[rIdx - 1], let inCur = matchedInIdxByEIdx[rIdx] else { return false }
-                    return inCur == inPrev + 1 && incomingGapBefore[inCur] == nil
+                    guard let inPrev = matchedInIdxByEIdx[rIdx - 1],
+                          let inCur = matchedInIdxByEIdx[rIdx],
+                          inPrev < inCur else {
+                        return false
+                    }
+                    for step in (inPrev + 1)...inCur {
+                        if incomingGapBefore[step] != nil { return false }
+                    }
+                    return true
                 }()
                 if !bridgedByIncoming {
                     mergedGaps[rIdx] = gap
@@ -2013,8 +2059,15 @@ public final class MarkdownExporter {
             var incomingKeptGaps: [Int: ChatMessage] = [:]
             for (inIdx, gap) in incomingGapBefore where inIdx > 0 && inIdx < remappedIncoming.count {
                 let bridgedByExisting: Bool = {
-                    guard let ePrev = matchedEIdxByInIdx[inIdx - 1], let eCur = matchedEIdxByInIdx[inIdx] else { return false }
-                    return eCur == ePrev + 1 && existingGapBefore[eCur] == nil
+                    guard let ePrev = matchedEIdxByInIdx[inIdx - 1],
+                          let eCur = matchedEIdxByInIdx[inIdx],
+                          ePrev < eCur else {
+                        return false
+                    }
+                    for step in (ePrev + 1)...eCur {
+                        if existingGapBefore[step] != nil { return false }
+                    }
+                    return true
                 }()
                 if !bridgedByExisting {
                     incomingKeptGaps[inIdx] = gap
@@ -2052,8 +2105,12 @@ public final class MarkdownExporter {
 
         func flushAnchoredOrEnd(_ items: [(inIdx: Int, msg: ChatMessage)]) {
             guard !items.isEmpty else { return }
+            // Never look backward past an already-emitted newer run (`runs.last`), so `[A@09, X@10, GAP, Y(nil), Z(nil)]`
+            // cannot anchor `[Y, Z]` back to `A@09` ahead of `X@10`!
+            let minPrevInIdx = (runs.last?.items.last?.inIdx ?? -1) + 1
             if let firstInIdx = items.first?.inIdx,
-               let prevMatchedEIdx = (0..<firstInIdx).reversed().compactMap({ matchedEIdxByInIdx[$0] }).first
+               firstInIdx > minPrevInIdx,
+               let prevMatchedEIdx = (minPrevInIdx..<firstInIdx).reversed().compactMap({ matchedEIdxByInIdx[$0] }).first
             {
                 runs.append(TimeRun(anchor: .exactSlot(prevMatchedEIdx + 1), items: items))
             } else if let lastInIdx = items.last?.inIdx,
@@ -2096,34 +2153,42 @@ public final class MarkdownExporter {
         let hasAnyExistingTime = mergedCompTimes.contains { $0 != nil }
 
         var buckets = [[(inIdx: Int, msg: ChatMessage)]](repeating: [], count: merged.count + 1)
+        var lastAssignedSlot = 0
         for run in runs {
-            let slot: Int
+            let rawSlot: Int
+            let isUnstampedRun: Bool
             switch run.anchor {
             case .exactSlot(let idx):
-                slot = min(max(idx, 0), merged.count)
+                rawSlot = min(max(idx, 0), merged.count)
+                isUnstampedRun = true
             case .end:
-                slot = merged.count
+                rawSlot = merged.count
+                isUnstampedRun = true
             case .beforeTime(let anchor):
+                isUnstampedRun = true
                 if !hasAnyExistingTime {
-                    slot = merged.count
+                    rawSlot = merged.count
                 } else if let firstGE = mergedCompTimes.firstIndex(where: { $0 != nil && $0! >= anchor }) {
-                    slot = firstGE
+                    rawSlot = firstGE
                 } else {
-                    slot = merged.count
+                    rawSlot = merged.count
                 }
             case .afterTime(let anchor):
+                isUnstampedRun = false
                 if !hasAnyExistingTime {
-                    slot = merged.count
+                    rawSlot = merged.count
                 } else if let lastLE = mergedCompTimes.lastIndex(where: { $0 != nil && $0! <= anchor }) {
                     var insertAt = lastLE + 1
                     while insertAt < merged.count && mergedCompTimes[insertAt] == nil {
                         insertAt += 1
                     }
-                    slot = insertAt
+                    rawSlot = insertAt
                 } else {
-                    slot = 0
+                    rawSlot = 0
                 }
             }
+            let slot = isUnstampedRun ? max(rawSlot, lastAssignedSlot) : rawSlot
+            lastAssignedSlot = max(lastAssignedSlot, slot)
             buckets[slot].append(contentsOf: run.items)
         }
 
