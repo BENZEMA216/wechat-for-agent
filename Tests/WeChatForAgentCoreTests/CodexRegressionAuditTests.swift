@@ -1409,5 +1409,51 @@ final class CodexRegressionAuditTests: XCTestCase {
         XCTAssertNil(reloadedYMid.timeLabel, "Y between two gaps must stay nil on reload")
         let reloadedZSameMin = try XCTUnwrap(reloadedSameMin.messages.first(where: { $0.text == "Z紧跟B" }))
         XCTAssertEqual(reloadedZSameMin.timeLabel, "2026-12-22 11:00", "Z after B@11 must inherit 11:00 on reload")
+
+        //    7) `[B@11, A@11, B@11, C@12]` + `[A@11, X@11, GAP, B@11, Z(nil)]` MUST match the second B@11
+        //       monotonically -> `[B@11, A@11, X@11, GAP, B@11, Z@11, C@12]` on disk reload!
+        let monoDupDir = dir.appendingPathComponent("monotonic-dup-match", isDirectory: true)
+        _ = try healExporter.export(
+            draft: ChatSessionDraft(
+                title: "单调重复匹配测试",
+                isGroup: false,
+                source: .ambientOCR,
+                messages: [
+                    ChatMessage(sender: "Alice", side: .peer, text: "B重复", timeLabel: "2026-12-22 11:00"),
+                    ChatMessage(sender: "Bob", side: .peer, text: "A锚点", timeLabel: "2026-12-22 11:00"),
+                    ChatMessage(sender: "Alice", side: .peer, text: "B重复", timeLabel: "2026-12-22 11:00"),
+                    ChatMessage(sender: "Bob", side: .peer, text: "C十二点", timeLabel: "2026-12-22 12:00"),
+                ]
+            ),
+            to: monoDupDir,
+            redaction: .disabled,
+            mergeExisting: true
+        )
+        let monoDupRes = try healExporter.export(
+            draft: ChatSessionDraft(
+                title: "单调重复匹配测试",
+                isGroup: false,
+                source: .ambientOCR,
+                messages: [
+                    ChatMessage(sender: "Bob", side: .peer, text: "A锚点", timeLabel: "2026-12-22 11:00"),
+                    ChatMessage(sender: "Alice", side: .peer, text: "X插播", timeLabel: "2026-12-22 11:00"),
+                    ChatMessage(sender: "系统", side: .system, text: "跳过消息", isGapMarker: true),
+                    ChatMessage(sender: "Alice", side: .peer, text: "B重复", timeLabel: "2026-12-22 11:00"),
+                    ChatMessage(sender: "Bob", side: .peer, text: "Z紧跟第二B", timeLabel: nil),
+                ]
+            ),
+            to: monoDupDir,
+            redaction: .disabled,
+            mergeExisting: true
+        )
+        let reloadedMonoDup = try XCTUnwrap(healExporter.loadDraft(fromArchivedFile: monoDupRes.summary.fileURL))
+        XCTAssertEqual(
+            reloadedMonoDup.messages.filter { !$0.isGapMarker }.map(\.text),
+            ["B重复", "A锚点", "X插播", "B重复", "Z紧跟第二B", "C十二点"],
+            "Monotonic candidate selection must match the second B@11 after A@11"
+        )
+        XCTAssertEqual(reloadedMonoDup.messages.map(\.isGapMarker), [false, false, false, true, false, false, false])
+        let reloadedZMono = try XCTUnwrap(reloadedMonoDup.messages.first(where: { $0.text == "Z紧跟第二B" }))
+        XCTAssertEqual(reloadedZMono.timeLabel, "2026-12-22 11:00", "Z after second B@11 must inherit 11:00 on reload")
     }
 }

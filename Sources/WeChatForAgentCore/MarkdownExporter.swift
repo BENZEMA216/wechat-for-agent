@@ -1938,47 +1938,53 @@ public final class MarkdownExporter {
             return msgsMatch(existingReal[eIdx], existingNorms[eIdx], msg, inNorm, requireTimeCompat: true)
         }
 
+        var lastMatchedEIdx = -1
         for (inIdx, msg) in incomingReal.enumerated() {
             let inNorm = incomingNorms[inIdx]
             let inEff = incomingEffectiveTimes[inIdx]
+
+            // Prefer the earliest unused candidate strictly AFTER `lastMatchedEIdx` so repeated same-minute
+            // replies (e.g. `[B@11, A@11, B@11, C@12]` + `[A@11, X@11, GAP, B@11, Z(nil)]`) preserve monotonic
+            // match ordering instead of inverting `[lowerSlot, upperSlot]` bounds!
+            func pickCandidate<S: Sequence>(from candidates: S) -> Int? where S.Element == Int {
+                var fallbackEarlier: Int? = nil
+                for eIdx in candidates where !usedExisting.contains(eIdx) {
+                    if isValidStep5Match(eIdx: eIdx, inIdx: inIdx, msg: msg, inNorm: inNorm, inEff: inEff) {
+                        if eIdx > lastMatchedEIdx {
+                            return eIdx
+                        }
+                        if fallbackEarlier == nil {
+                            fallbackEarlier = eIdx
+                        }
+                    }
+                }
+                return fallbackEarlier
+            }
+
             var matchedEIdx: Int? = nil
 
             // Fast path A: O(1) exact normalized + exact comparable-timestamp match anywhere in the archive.
             if let inEff {
                 let exactKey = "\(msg.side.rawValue)|\(inEff)|\(inNorm)"
                 if let exactCandidates = exactStampedByKey[exactKey] {
-                    for eIdx in exactCandidates where !usedExisting.contains(eIdx) {
-                        if isValidStep5Match(eIdx: eIdx, inIdx: inIdx, msg: msg, inNorm: inNorm, inEff: inEff) {
-                            matchedEIdx = eIdx
-                            break
-                        }
-                    }
+                    matchedEIdx = pickCandidate(from: exactCandidates)
                 }
             }
 
             // Fast path B: fuzzy/OCR-jitter match within the EXACT same comparable timestamp section anywhere in archive.
             if matchedEIdx == nil, let inEff, let sectionCandidates = indicesByEffectiveTime[inEff] {
-                for eIdx in sectionCandidates where !usedExisting.contains(eIdx) {
-                    if isValidStep5Match(eIdx: eIdx, inIdx: inIdx, msg: msg, inNorm: inNorm, inEff: inEff) {
-                        matchedEIdx = eIdx
-                        break
-                    }
-                }
+                matchedEIdx = pickCandidate(from: sectionCandidates)
             }
 
             // Fallback C: bounded trailing-window match (handles nil-timestamped or cross-format entries safely).
             if matchedEIdx == nil {
-                for eIdx in windowStart..<existingReal.count where !usedExisting.contains(eIdx) {
-                    if isValidStep5Match(eIdx: eIdx, inIdx: inIdx, msg: msg, inNorm: inNorm, inEff: inEff) {
-                        matchedEIdx = eIdx
-                        break
-                    }
-                }
+                matchedEIdx = pickCandidate(from: windowStart..<existingReal.count)
             }
 
             if let eIdx = matchedEIdx {
                 usedExisting.insert(eIdx)
                 matchedPairs.append((eIdx, inIdx))
+                lastMatchedEIdx = eIdx
                 if alignRedactedPlaceholders {
                     Self.learnPlaceholderRemap(old: existingReal[eIdx], new: msg, into: &remap)
                 }
