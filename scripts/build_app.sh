@@ -19,8 +19,9 @@ EXECUTABLE_NAME="WeChatForAgent"
 CLI_NAME="wechat-ctx"
 SHARE_EXECUTABLE="WeChatForAgentShare"
 BUNDLE_ID="${WECHAT_FOR_AGENT_BUNDLE_ID:-app.rawcontext.wechat-for-agent}"
-VERSION="${WECHAT_FOR_AGENT_VERSION:-0.6.1}"
-BUILD_NUM="${WECHAT_FOR_AGENT_BUILD:-601}"
+VERSION="${WECHAT_FOR_AGENT_VERSION:-0.6.2}"
+BUILD_NUM="${WECHAT_FOR_AGENT_BUILD:-602}"
+ENABLE_OPEN_WITH_LINK_RECEIVER="${WECHAT_FOR_AGENT_OPEN_WITH_RECEIVER:-1}"
 OUT_DIR="${WECHAT_FOR_AGENT_OUT_DIR:-${REPO_ROOT}/dist}"
 RES_SRC="${REPO_ROOT}/Resources"
 SHARE_INFO_TEMPLATE="${RES_SRC}/Share-Info.plist"
@@ -150,6 +151,9 @@ cat > "${CONTENTS}/Info.plist" <<EOF
 </dict>
 </plist>
 EOF
+if [[ "${ENABLE_OPEN_WITH_LINK_RECEIVER}" == "1" ]]; then
+  plutil -insert CFBundleURLTypes -xml "<array><dict><key>CFBundleTypeRole</key><string>Viewer</string><key>LSHandlerRank</key><string>Alternate</string><key>CFBundleURLName</key><string>${BUNDLE_ID}.link-receiver</string><key>CFBundleURLSchemes</key><array><string>http</string><string>https</string></array></dict></array>" "${CONTENTS}/Info.plist"
+fi
 plutil -lint "${CONTENTS}/Info.plist" >/dev/null
 
 # Assemble one .appex per share slot from the single WeChatForAgentShare binary.

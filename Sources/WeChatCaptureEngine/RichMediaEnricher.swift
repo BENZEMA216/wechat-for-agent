@@ -132,9 +132,12 @@ public enum RichMediaMenuPolicy: Sendable {
     private static let imageTier1: Set<String> = [
         "复制", "拷贝", "copy",
     ]
+    private static let openWithTriggerLabels: Set<String> = [
+        "打开方式", "使用其他应用打开", "openwith",
+    ]
 
-    /// Normalizes a menu item title by stripping shortcut hints (`⌘C`, `Ctrl+C`) and whitespace/punctuation
-    /// so exact-match allowlists never misfire on destructive actions (`删除`, `撤回`, `转发`, `多选`).
+    /// Normalizes a menu item title by stripping shortcut hints (`⌘C`, `Ctrl+C`), submenu arrows (`>`, `›`),
+    /// whitespace, punctuation, and symbols so exact-match allowlists never misfire on destructive actions.
     public static func normalizedMenuLabel(_ raw: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         s = s.replacingOccurrences(of: #"\s*[⌘⌃⌥⇧]+.*$"#, with: "", options: .regularExpression)
@@ -142,8 +145,49 @@ public enum RichMediaMenuPolicy: Sendable {
         let collapsed = s.lowercased().unicodeScalars.filter {
             !CharacterSet.whitespacesAndNewlines.contains($0)
                 && !CharacterSet.punctuationCharacters.contains($0)
+                && !CharacterSet.symbols.contains($0)
         }
         return String(String.UnicodeScalarView(collapsed))
+    }
+
+    /// Normalizes an application row in macOS's `打开方式 >` submenu by stripping version/default parentheticals
+    /// (e.g. `(0.6.2)`, `(默认)`) and trailing `.app`, then collapsing whitespace/punctuation/symbols.
+    public static func normalizedAppTargetLabel(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        s = s.replacingOccurrences(of: #"\s*[\(（][^\)）]{1,24}[\)）]\s*$"#, with: "", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"(?i)\.app$"#, with: "", options: .regularExpression)
+        let collapsed = s.lowercased().unicodeScalars.filter {
+            !CharacterSet.whitespacesAndNewlines.contains($0)
+                && !CharacterSet.punctuationCharacters.contains($0)
+                && !CharacterSet.symbols.contains($0)
+        }
+        return String(String.UnicodeScalarView(collapsed))
+    }
+
+    /// Selects the cascading `打开方式 >` submenu trigger on link cards (strictly rejecting `在微信中打开`,
+    /// `使用默认浏览器打开`, `转发`, `收藏`, `删除`, etc.).
+    public static func selectOpenWithTrigger(candidates: [MenuCandidate]) -> MenuCandidate? {
+        for candidate in candidates {
+            let norm = normalizedMenuLabel(candidate.label)
+            if openWithTriggerLabels.contains(norm) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    /// Selects ONLY `WeChat for Agent` inside the `打开方式 >` submenu so no external browser ever opens.
+    public static func selectOpenWithAppTarget(
+        candidates: [MenuCandidate],
+        targetNormalizedName: String = "wechatforagent"
+    ) -> MenuCandidate? {
+        guard !targetNormalizedName.isEmpty else { return nil }
+        for candidate in candidates {
+            if normalizedAppTargetLabel(candidate.label) == targetNormalizedName {
+                return candidate
+            }
+        }
+        return nil
     }
 
     /// Selects the highest-priority safe read-only copy menu item for a `.linkCard` or `.image` bubble.
@@ -281,9 +325,157 @@ public final class PasteboardGuard {
     }
 }
 
+// MARK: - Zero-Flash LaunchServices URL Receiver (`打开方式 > → WeChat for Agent`)
+
+/// Receives validated `http://` / `https://` URLs delivered via macOS LaunchServices (`application(_:open:)`).
+/// During active Plan B capture, resolves the armed capture window in memory (< 5ms, zero browser window flash,
+/// zero clipboard mutation). Outside capture, invokes `onManualLinkReceived` so users can also right-click any
+/// WeChat link card → `打开方式 → WeChat for Agent` to copy its URL directly.
+@MainActor
+public final class RichMediaLinkReceiver {
+    public static let shared = RichMediaLinkReceiver()
+
+    public var onManualLinkReceived: ((String) -> Void)?
+
+    private var armedToken: UUID?
+    private var bufferedURL: (token: UUID, url: String)?
+    private var activeWaiter: (token: UUID, continuation: CheckedContinuation<String?, Never>, watcher: Task<Void, Never>?)?
+    private var activeEnrichmentDepth: Int = 0
+    private var suppressManualUntilUptimeNs: UInt64 = 0
+
+    public init() {}
+
+    /// Marks an automated Plan B enrichment loop as active so delayed LaunchServices callbacks arriving
+    /// between cards can never fall through to `onManualLinkReceived` and mutate the clipboard.
+    public func beginAutomatedEnrichment() {
+        activeEnrichmentDepth += 1
+    }
+
+    public func endAutomatedEnrichment() {
+        activeEnrichmentDepth = max(0, activeEnrichmentDepth - 1)
+    }
+
+    /// Suppresses manual fallback delivery for a short grace window after a timed-out/cancelled automated
+    /// `打开方式 >` click so a late `application(_:open:)` cannot clobber a protected/Vault clipboard.
+    public func suppressManualDelivery(forNanoseconds duration: UInt64 = 3_000_000_000) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        let (sum, overflow) = now.addingReportingOverflow(duration)
+        let until = overflow ? UInt64.max : sum
+        suppressManualUntilUptimeNs = max(suppressManualUntilUptimeNs, until)
+    }
+
+    /// Arms a one-shot capture slot BEFORE clicking `WeChat for Agent` in `打开方式 >` so an immediate
+    /// LaunchServices callback can never race ahead of `awaitArmedURL`.
+    public func armCaptureWindow() -> UUID {
+        if let stale = activeWaiter {
+            activeWaiter = nil
+            stale.watcher?.cancel()
+            stale.continuation.resume(returning: nil)
+        }
+        let token = UUID()
+        armedToken = token
+        bufferedURL = nil
+        return token
+    }
+
+    /// Cancels and cleans up an armed capture slot cleanly without leaking continuations.
+    public func disarmCaptureWindow(token: UUID) {
+        if let waiter = activeWaiter, waiter.token == token {
+            activeWaiter = nil
+            waiter.watcher?.cancel()
+            waiter.continuation.resume(returning: nil)
+        }
+        if armedToken == token {
+            armedToken = nil
+        }
+        if bufferedURL?.token == token {
+            bufferedURL = nil
+        }
+    }
+
+    /// Entry point invoked from `NSApplicationDelegate.application(_:open:)`.
+    public func handleIncomingURLs(_ urls: [URL]) {
+        guard let validURL = urls.lazy.compactMap({ WeChatClipboardWatcher.validatedHTTPURLString($0.absoluteString) }).first else {
+            return
+        }
+        if let waiter = activeWaiter {
+            activeWaiter = nil
+            armedToken = nil
+            bufferedURL = nil
+            waiter.watcher?.cancel()
+            waiter.continuation.resume(returning: validURL)
+            return
+        }
+        if let token = armedToken {
+            if bufferedURL?.token != token {
+                bufferedURL = (token, validURL)
+            }
+            armedToken = nil
+            return
+        }
+        let now = DispatchTime.now().uptimeNanoseconds
+        if activeEnrichmentDepth > 0 || now < suppressManualUntilUptimeNs {
+            return
+        }
+        onManualLinkReceived?(validURL)
+    }
+
+    /// Awaits a URL delivered to `token`, returning immediately if already buffered, or `nil` on timeout/cancel.
+    /// Rejects duplicate concurrent awaits on the same token and honors both `shouldCancel` and Swift `Task` cancellation.
+    public func awaitArmedURL(
+        token: UUID,
+        timeoutNanoseconds: UInt64 = 1_500_000_000,
+        shouldCancel: (@MainActor @Sendable () -> Bool)? = nil
+    ) async -> String? {
+        if let buffered = bufferedURL, buffered.token == token {
+            bufferedURL = nil
+            return buffered.url
+        }
+        guard armedToken == token, activeWaiter == nil else { return nil }
+        if Task.isCancelled || shouldCancel?() == true {
+            disarmCaptureWindow(token: token)
+            return nil
+        }
+
+        let (sum, overflow) = DispatchTime.now().uptimeNanoseconds.addingReportingOverflow(timeoutNanoseconds)
+        let deadline = overflow ? UInt64.max : sum
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                // Re-check after entering continuation in case of concurrent disarm/cancel.
+                if let buffered = bufferedURL, buffered.token == token {
+                    bufferedURL = nil
+                    continuation.resume(returning: buffered.url)
+                    return
+                }
+                guard armedToken == token, activeWaiter == nil, !Task.isCancelled, shouldCancel?() != true else {
+                    disarmCaptureWindow(token: token)
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let watcher = Task { @MainActor [weak self] in
+                    while let self, self.activeWaiter?.token == token {
+                        if Task.isCancelled || shouldCancel?() == true || DispatchTime.now().uptimeNanoseconds >= deadline {
+                            self.disarmCaptureWindow(token: token)
+                            return
+                        }
+                        try? await Task.sleep(nanoseconds: 40_000_000)
+                    }
+                }
+                activeWaiter = (token, continuation, watcher)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.disarmCaptureWindow(token: token)
+            }
+        }
+    }
+}
+
 // MARK: - Plan B: Accessibility + Visual-OCR Right-Click Enricher
 
-/// Enriches visible WeChat link cards (extracting hidden real URLs) and image bubbles (fetching full-resolution
+/// Enriches visible WeChat link cards (extracting hidden real URLs via direct copy OR zero-flash
+/// `打开方式 > → WeChat for Agent` LaunchServices handoff) and image bubbles (fetching full-resolution
 /// originals) via two-tier context-menu automation:
 /// 1. Native Accessibility (`AXMenuItem`) inspection & `AXPress`,
 /// 2. ScreenCaptureKit + Apple Vision OCR strictly on newly appeared Qt/native popup menu windows.
@@ -299,6 +491,12 @@ public final class RichMediaEnricher {
         public let upgradedOriginalImageCount: Int
     }
 
+    private enum MenuActionOutcome {
+        case clipboardCopy
+        case directURL(String)
+        case none
+    }
+
     private struct CachedImageRecord {
         let hash: UInt64
         let path: String
@@ -308,14 +506,16 @@ public final class RichMediaEnricher {
     private static let maxPopupDistancePt: CGFloat = 450.0
 
     private let maxActionsPerSession: Int
+    private let linkReceiver: RichMediaLinkReceiver
     private var actionsUsed: Int = 0
     private var cachedCardURLs: [String: String] = [:]
     private var attemptedCardKeys: Set<String> = []
     private var cachedImages: [CachedImageRecord] = []
     private var attemptedImageHashes: [UInt64] = []
 
-    public init(maxActionsPerSession: Int = 16) {
+    public init(maxActionsPerSession: Int = 16, linkReceiver: RichMediaLinkReceiver? = nil) {
         self.maxActionsPerSession = max(0, maxActionsPerSession)
+        self.linkReceiver = linkReceiver ?? .shared
     }
 
     public func resetForSession() {
@@ -413,9 +613,15 @@ public final class RichMediaEnricher {
             )
         }
 
-        // Fail closed on sensitive / Vault / promised / oversized clipboards.
+        // Fail closed on sensitive / Vault / promised / oversized clipboards for clipboard-based actions.
+        // Link cards can still use zero-clipboard `打开方式 > → WeChat for Agent` safely even if pbGuard is nil.
         let pasteboard = NSPasteboard.general
-        guard let pbGuard = PasteboardGuard.capture(from: pasteboard) else {
+        let pbGuard = PasteboardGuard.capture(from: pasteboard)
+        let allowClipboardCopy = (pbGuard != nil)
+        let eligibleIndices = pendingIndices.filter { idx in
+            bubbles[idx].kind == .linkCard || allowClipboardCopy
+        }
+        guard !eligibleIndices.isEmpty else {
             return EnrichmentResult(
                 bubbles: bubbles,
                 enrichedLinkCount: enrichedLinkCount,
@@ -424,21 +630,27 @@ public final class RichMediaEnricher {
         }
 
         var didMutatePasteboard = false
-        var lastExpectedChangeCount = pbGuard.initialChangeCount
-        setClipboardSuppressed?(true)
+        var lastExpectedChangeCount = pbGuard?.initialChangeCount ?? pasteboard.changeCount
+        linkReceiver.beginAutomatedEnrichment()
+        if allowClipboardCopy {
+            setClipboardSuppressed?(true)
+        }
         defer {
-            if let restoredCount = pbGuard.restoreIfUncontested(
-                didMutate: didMutatePasteboard,
-                expectedChangeCount: lastExpectedChangeCount
-            ) {
-                markSelfClipboardWrite?(restoredCount)
-            } else if didMutatePasteboard {
-                markSelfClipboardWrite?(pasteboard.changeCount)
+            linkReceiver.endAutomatedEnrichment()
+            if let pbGuard {
+                if let restoredCount = pbGuard.restoreIfUncontested(
+                    didMutate: didMutatePasteboard,
+                    expectedChangeCount: lastExpectedChangeCount
+                ) {
+                    markSelfClipboardWrite?(restoredCount)
+                } else if didMutatePasteboard {
+                    markSelfClipboardWrite?(pasteboard.changeCount)
+                }
+                setClipboardSuppressed?(false)
             }
-            setClipboardSuppressed?(false)
         }
 
-        for idx in pendingIndices {
+        for idx in eligibleIndices {
             guard actionsUsed < maxActionsPerSession,
                   Self.canSendSyntheticInput(mainWindowID: windowID, autoScroller: autoScroller) else {
                 break
@@ -479,20 +691,36 @@ public final class RichMediaEnricher {
             try? await Task.sleep(nanoseconds: 25_000_000)
             guard Self.canSendSyntheticInput(mainWindowID: windowID, autoScroller: autoScroller) else { break }
             Self.postSyntheticClick(at: clickPt, button: .right)
-            try? await Task.sleep(nanoseconds: 170_000_000)
+
+            // Poll up to 270ms for the context menu popup window to appear (fast on snappy frames, resilient under load).
+            var popupAppeared = false
+            for _ in 0..<9 {
+                try? await Task.sleep(nanoseconds: 30_000_000)
+                if !Self.canSendSyntheticInput(mainWindowID: windowID, autoScroller: autoScroller) { break }
+                if !Self.newPopupWindows(for: ownerPID, excluding: preWindowIDs, near: clickPt).isEmpty {
+                    popupAppeared = true
+                    break
+                }
+            }
+            if popupAppeared {
+                try? await Task.sleep(nanoseconds: 40_000_000)
+            }
 
             if !Self.canSendSyntheticInput(mainWindowID: windowID, autoScroller: autoScroller) {
-                if CaptureBoundary.findWeChatChatWindow(requireFrontmost: true)?.windowID == windowID,
-                   !Self.newPopupWindows(for: ownerPID, excluding: preWindowIDs, near: clickPt).isEmpty
-                {
-                    Self.postSyntheticEscape()
-                }
+                await Self.dismissMenusIfOpen(
+                    ownerPID: ownerPID,
+                    mainWindowID: windowID,
+                    preWindowIDs: preWindowIDs,
+                    near: clickPt,
+                    autoScroller: autoScroller
+                )
                 break
             }
 
-            // 2. Locate and click the safe copy menu item (Tier 1 AX -> Tier 2 popup-window Vision OCR).
-            let didTrigger = await triggerSafeCopyMenuItem(
+            // 2. Locate and trigger safe read-only extraction (direct copy OR zero-flash `打开方式 > → WeChat for Agent`).
+            let outcome = await triggerSafeExtractionAction(
                 for: b.kind,
+                allowClipboardCopy: allowClipboardCopy,
                 ownerPID: ownerPID,
                 mainWindowID: windowID,
                 clickPoint: clickPt,
@@ -501,14 +729,39 @@ public final class RichMediaEnricher {
                 recognizer: recognizer
             )
 
-            if !didTrigger {
-                if CaptureBoundary.findWeChatChatWindow(requireFrontmost: true)?.windowID == windowID,
-                   !Self.newPopupWindows(for: ownerPID, excluding: preWindowIDs, near: clickPt).isEmpty
-                {
-                    Self.postSyntheticEscape()
-                    try? await Task.sleep(nanoseconds: 65_000_000)
+            switch outcome {
+            case .none:
+                await Self.dismissMenusIfOpen(
+                    ownerPID: ownerPID,
+                    mainWindowID: windowID,
+                    preWindowIDs: preWindowIDs,
+                    near: clickPt,
+                    autoScroller: autoScroller
+                )
+                try? await Task.sleep(nanoseconds: 60_000_000)
+                continue
+
+            case .directURL(let url):
+                await Self.dismissMenusIfOpen(
+                    ownerPID: ownerPID,
+                    mainWindowID: windowID,
+                    preWindowIDs: preWindowIDs,
+                    near: clickPt,
+                    autoScroller: autoScroller
+                )
+                if b.kind == .linkCard {
+                    if let cardKey, !cardKey.isEmpty {
+                        cachedCardURLs[cardKey] = url
+                    }
+                    b.sharedURL = url
+                    b.text = RichMediaMenuPolicy.formatEnrichedCardText(existingText: b.text, url: url)
+                    bubbles[idx] = b
+                    enrichedLinkCount += 1
                 }
                 continue
+
+            case .clipboardCopy:
+                break
             }
 
             // 3. Wait briefly for WeChat to populate NSPasteboard.general (up to 500ms; breaks immediately on change).
@@ -523,13 +776,14 @@ public final class RichMediaEnricher {
                 try? await Task.sleep(nanoseconds: 25_000_000)
             }
 
-            // Dismiss any lingering menu cleanly ONLY if WeChat is still frontmost.
-            if CaptureBoundary.findWeChatChatWindow(requireFrontmost: true)?.windowID == windowID,
-               !Self.newPopupWindows(for: ownerPID, excluding: preWindowIDs, near: clickPt).isEmpty
-            {
-                Self.postSyntheticEscape()
-                try? await Task.sleep(nanoseconds: 50_000_000)
-            }
+            // Dismiss any lingering menu cleanly ONLY if WeChat is still frontmost and user has not intervened.
+            await Self.dismissMenusIfOpen(
+                ownerPID: ownerPID,
+                mainWindowID: windowID,
+                preWindowIDs: preWindowIDs,
+                near: clickPt,
+                autoScroller: autoScroller
+            )
 
             guard updated else { continue }
 
@@ -577,7 +831,7 @@ public final class RichMediaEnricher {
         )
     }
 
-    // MARK: - Two-Tier Menu Locator (Tier 1 AX -> Tier 2 Popup-Only Visual OCR)
+    // MARK: - Two-Tier Menu Locator (Direct Copy + Cascading `打开方式 > → WeChat for Agent`)
 
     private static func canSendSyntheticInput(mainWindowID: CGWindowID, autoScroller: AutoScroller) -> Bool {
         !autoScroller.isCancelled
@@ -585,78 +839,232 @@ public final class RichMediaEnricher {
             && CaptureBoundary.findWeChatChatWindow(requireFrontmost: true)?.windowID == mainWindowID
     }
 
-    private func triggerSafeCopyMenuItem(
+    private static func framesMatch(_ a: CGRect, _ b: CGRect, tol: CGFloat = 4.0) -> Bool {
+        abs(a.minX - b.minX) <= tol
+            && abs(a.minY - b.minY) <= tol
+            && abs(a.width - b.width) <= tol
+            && abs(a.height - b.height) <= tol
+    }
+
+    private static func dismissMenusIfOpen(
+        ownerPID: pid_t,
+        mainWindowID: CGWindowID,
+        preWindowIDs: Set<CGWindowID>,
+        near clickPoint: CGPoint,
+        autoScroller: AutoScroller
+    ) async {
+        for _ in 0..<2 {
+            guard !autoScroller.didUserIntervene,
+                  CaptureBoundary.findWeChatChatWindow(requireFrontmost: true)?.windowID == mainWindowID,
+                  !newPopupWindows(for: ownerPID, excluding: preWindowIDs, near: clickPoint).isEmpty else {
+                break
+            }
+            postSyntheticEscape()
+            try? await Task.sleep(nanoseconds: 35_000_000)
+        }
+    }
+
+    private func triggerSafeExtractionAction(
         for kind: CapturedBubbleKind,
+        allowClipboardCopy: Bool,
         ownerPID: pid_t,
         mainWindowID: CGWindowID,
         clickPoint: CGPoint,
         preWindowIDs: Set<CGWindowID>,
         autoScroller: AutoScroller,
         recognizer: WeChatFrameRecognizer
-    ) async -> Bool {
+    ) async -> MenuActionOutcome {
         guard Self.canSendSyntheticInput(mainWindowID: mainWindowID, autoScroller: autoScroller) else {
-            return false
+            return .none
         }
 
         // Tier 1: Native AXMenu / AXMenuItem lookup scoped near `clickPoint` (~5ms)
         let axItems = Self.collectAXMenuCandidates(ownerPID: ownerPID, near: clickPoint)
         if !axItems.isEmpty {
             let candidates = axItems.map { RichMediaMenuPolicy.MenuCandidate(label: $0.label, screenPoint: $0.center) }
-            if let chosen = RichMediaMenuPolicy.selectBestMenuItem(candidates: candidates, for: kind),
+            if allowClipboardCopy,
+               let chosen = RichMediaMenuPolicy.selectBestMenuItem(candidates: candidates, for: kind),
                let match = axItems.first(where: { $0.label == chosen.label && $0.center == chosen.screenPoint })
             {
                 guard Self.canSendSyntheticInput(mainWindowID: mainWindowID, autoScroller: autoScroller) else {
-                    return false
+                    return .none
                 }
                 if AXUIElementPerformAction(match.element, kAXPressAction as CFString) == .success {
-                    return true
+                    return .clipboardCopy
                 }
                 if match.center.x.isFinite && match.center.y.isFinite && (match.center.x != 0 || match.center.y != 0) {
                     autoScroller.ensureMonitoringUserIntervention(at: match.center, suppressDuration: 0.35)
                     Self.postSyntheticMove(to: match.center)
                     try? await Task.sleep(nanoseconds: 20_000_000)
                     guard Self.canSendSyntheticInput(mainWindowID: mainWindowID, autoScroller: autoScroller) else {
-                        return false
+                        return .none
                     }
                     Self.postSyntheticClick(at: match.center, button: .left)
-                    return true
+                    return .clipboardCopy
                 }
             }
         }
 
         // Tier 2: ScreenCaptureKit + Apple Vision OCR strictly on the nearest newly appeared popup menu window.
-        // Never OCR static chat canvas (prevents untrusted chat messages reading "复制"/"复制链接" from being clicked!).
+        // Never OCR static chat canvas (prevents untrusted chat messages reading "复制"/"打开方式" from being clicked!).
         let popupWins = Self.newPopupWindows(for: ownerPID, excluding: preWindowIDs, near: clickPoint)
         guard let popup = popupWins.first,
               let captured = try? await recognizer.captureAnyWindowImage(windowID: popup.id) else {
-            return false
+            return .none
         }
 
         let visualCandidates = await Task.detached(priority: .userInitiated) {
             Self.recognizeMenuCandidates(in: captured.image, screenFrame: captured.windowFrame)
         }.value
 
-        guard let chosen = RichMediaMenuPolicy.selectBestMenuItem(candidates: visualCandidates, for: kind) else {
-            return false
+        // Fast Path A: Direct read-only copy verb (`复制链接` / `复制图片` / `复制` / `拷贝*`)
+        if allowClipboardCopy,
+           let chosen = RichMediaMenuPolicy.selectBestMenuItem(candidates: visualCandidates, for: kind)
+        {
+            guard Self.canSendSyntheticInput(mainWindowID: mainWindowID, autoScroller: autoScroller),
+                  let livePopupFrame = Self.windowFrameIfOnScreen(windowID: popup.id, ownerPID: ownerPID),
+                  livePopupFrame.insetBy(dx: -2, dy: -2).contains(chosen.screenPoint) else {
+                return .none
+            }
+
+            autoScroller.ensureMonitoringUserIntervention(at: chosen.screenPoint, suppressDuration: 0.35)
+            Self.postSyntheticMove(to: chosen.screenPoint)
+            try? await Task.sleep(nanoseconds: 25_000_000)
+            guard Self.canSendSyntheticInput(mainWindowID: mainWindowID, autoScroller: autoScroller),
+                  let liveFrameAgain = Self.windowFrameIfOnScreen(windowID: popup.id, ownerPID: ownerPID),
+                  liveFrameAgain.insetBy(dx: -2, dy: -2).contains(chosen.screenPoint) else {
+                return .none
+            }
+            Self.postSyntheticClick(at: chosen.screenPoint, button: .left)
+            return .clipboardCopy
         }
 
-        // Re-verify frontmost focus, non-cancellation, and that the popup window is still on screen and contains `chosen`.
+        // Fast Path B (macOS WeChat 4.2.1 link cards have no "复制", only "打开方式 >"):
+        // Hover `打开方式 >` and click ONLY `WeChat for Agent` so LaunchServices delivers the exact URL
+        // directly to our background accessory app with zero browser window flash.
+        if kind == .linkCard,
+           let openWith = RichMediaMenuPolicy.selectOpenWithTrigger(candidates: visualCandidates)
+        {
+            if let url = await triggerOpenWithSubmenu(
+                openWith: openWith,
+                parentPopupID: popup.id,
+                ownerPID: ownerPID,
+                mainWindowID: mainWindowID,
+                autoScroller: autoScroller,
+                recognizer: recognizer
+            ) {
+                return .directURL(url)
+            }
+        }
+
+        return .none
+    }
+
+    private func triggerOpenWithSubmenu(
+        openWith: RichMediaMenuPolicy.MenuCandidate,
+        parentPopupID: CGWindowID,
+        ownerPID: pid_t,
+        mainWindowID: CGWindowID,
+        autoScroller: AutoScroller,
+        recognizer: WeChatFrameRecognizer
+    ) async -> String? {
         guard Self.canSendSyntheticInput(mainWindowID: mainWindowID, autoScroller: autoScroller),
-              let livePopupFrame = Self.windowFrameIfOnScreen(windowID: popup.id, ownerPID: ownerPID),
-              livePopupFrame.insetBy(dx: -2, dy: -2).contains(chosen.screenPoint) else {
-            return false
+              let liveParent = Self.windowFrameIfOnScreen(windowID: parentPopupID, ownerPID: ownerPID),
+              liveParent.insetBy(dx: -2, dy: -2).contains(openWith.screenPoint) else {
+            return nil
         }
 
-        autoScroller.ensureMonitoringUserIntervention(at: chosen.screenPoint, suppressDuration: 0.35)
-        Self.postSyntheticMove(to: chosen.screenPoint)
+        let preSubmenuIDs = Self.currentWindowIDs(for: ownerPID)
+        autoScroller.ensureMonitoringUserIntervention(at: openWith.screenPoint, suppressDuration: 0.60)
+        Self.postSyntheticMove(to: openWith.screenPoint)
+
+        // Poll up to 390ms for Qt 6's cascading `打开方式 >` submenu window to open on hover.
+        var submenuPopup: (id: CGWindowID, frame: CGRect)? = nil
+        for tick in 0..<13 {
+            try? await Task.sleep(nanoseconds: 30_000_000)
+            guard Self.canSendSyntheticInput(mainWindowID: mainWindowID, autoScroller: autoScroller) else {
+                return nil
+            }
+            if let found = Self.newPopupWindows(for: ownerPID, excluding: preSubmenuIDs, near: openWith.screenPoint).first {
+                submenuPopup = found
+                break
+            }
+            if tick == 5, let curParent = Self.windowFrameIfOnScreen(windowID: parentPopupID, ownerPID: ownerPID) {
+                let nudgedX = min(curParent.maxX - 6, openWith.screenPoint.x + 8)
+                let nudged = CGPoint(x: nudgedX, y: openWith.screenPoint.y)
+                if curParent.insetBy(dx: -2, dy: -2).contains(nudged) {
+                    autoScroller.ensureMonitoringUserIntervention(at: nudged, suppressDuration: 0.45)
+                    Self.postSyntheticMove(to: nudged)
+                }
+            }
+        }
+
+        guard let submenu = submenuPopup else { return nil }
+        try? await Task.sleep(nanoseconds: 45_000_000)
+
+        guard Self.canSendSyntheticInput(mainWindowID: mainWindowID, autoScroller: autoScroller),
+              let capturedSub = try? await recognizer.captureAnyWindowImage(windowID: submenu.id) else {
+            return nil
+        }
+
+        let subCandidates = await Task.detached(priority: .userInitiated) {
+            Self.recognizeMenuCandidates(in: capturedSub.image, screenFrame: capturedSub.windowFrame)
+        }.value
+
+        // Strict target allowlist: ONLY click `WeChat for Agent` (never Safari/Chrome/Arc/etc.).
+        guard let appTarget = RichMediaMenuPolicy.selectOpenWithAppTarget(candidates: subCandidates) else {
+            return nil
+        }
+
+        guard Self.canSendSyntheticInput(mainWindowID: mainWindowID, autoScroller: autoScroller),
+              let liveSub = Self.windowFrameIfOnScreen(windowID: submenu.id, ownerPID: ownerPID),
+              Self.framesMatch(liveSub, capturedSub.windowFrame),
+              liveSub.insetBy(dx: -2, dy: -2).contains(appTarget.screenPoint) else {
+            return nil
+        }
+
+        let token = linkReceiver.armCaptureWindow()
+        var didPostClick = false
+        var receivedURL: String? = nil
+        defer {
+            linkReceiver.disarmCaptureWindow(token: token)
+            if didPostClick && receivedURL == nil {
+                // Prevent a delayed LaunchServices `openURL` from falling through to manual clipboard copy.
+                linkReceiver.suppressManualDelivery(forNanoseconds: 3_000_000_000)
+            }
+        }
+
+        autoScroller.ensureMonitoringUserIntervention(at: appTarget.screenPoint, suppressDuration: 0.45)
+        Self.postSyntheticMove(to: appTarget.screenPoint)
         try? await Task.sleep(nanoseconds: 25_000_000)
+
         guard Self.canSendSyntheticInput(mainWindowID: mainWindowID, autoScroller: autoScroller),
-              let liveFrameAgain = Self.windowFrameIfOnScreen(windowID: popup.id, ownerPID: ownerPID),
-              liveFrameAgain.insetBy(dx: -2, dy: -2).contains(chosen.screenPoint) else {
-            return false
+              let liveSubAgain = Self.windowFrameIfOnScreen(windowID: submenu.id, ownerPID: ownerPID),
+              Self.framesMatch(liveSubAgain, capturedSub.windowFrame),
+              liveSubAgain.insetBy(dx: -2, dy: -2).contains(appTarget.screenPoint) else {
+            return nil
         }
-        Self.postSyntheticClick(at: chosen.screenPoint, button: .left)
-        return true
+
+        didPostClick = true
+        Self.postSyntheticClick(at: appTarget.screenPoint, button: .left)
+
+        receivedURL = await linkReceiver.awaitArmedURL(
+            token: token,
+            timeoutNanoseconds: 1_500_000_000,
+            shouldCancel: { autoScroller.isCancelled || autoScroller.didUserIntervene }
+        )
+
+        // If LaunchServices briefly focused *our own* accessory process when delivering `openURL`,
+        // smoothly hand focus back to WeChat (NEVER if the user manually switched to another app!).
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        if !autoScroller.isCancelled && !autoScroller.didUserIntervene,
+           NSWorkspace.shared.frontmostApplication?.processIdentifier == myPID
+        {
+            NSRunningApplication(processIdentifier: ownerPID)?.activate(options: [])
+            try? await Task.sleep(nanoseconds: 40_000_000)
+        }
+
+        return receivedURL
     }
 
     // MARK: - AX & Vision Helpers
@@ -712,7 +1120,7 @@ public final class RichMediaEnricher {
                 let title = ((attr(el, kAXTitleAttribute as String) as? String)
                     ?? (attr(el, kAXDescriptionAttribute as String) as? String)
                     ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                if !title.isEmpty && title.count <= 24 {
+                if !title.isEmpty && title.count <= 40 {
                     out.append(AXMenuCandidate(
                         label: title,
                         center: CGPoint(x: rect.midX, y: rect.midY),
@@ -754,7 +1162,7 @@ public final class RichMediaEnricher {
             for o in obs {
                 guard let top = o.topCandidates(1).first, top.confidence >= 0.45 else { continue }
                 let text = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !text.isEmpty, text.count <= 24 else { continue }
+                guard !text.isEmpty, text.count <= 40 else { continue }
                 let bb = o.boundingBox
                 // Convert Vision bottom-left [0..1] bbox to Quartz top-left global screen point.
                 let cx = screenFrame.minX + bb.midX * screenFrame.width
@@ -805,7 +1213,7 @@ public final class RichMediaEnricher {
                   !preIDs.contains(wid),
                   let dict = w[kCGWindowBounds as String] as? NSDictionary,
                   let rect = CGRect(dictionaryRepresentation: dict),
-                  rect.width >= 60 && rect.width <= 380,
+                  rect.width >= 60 && rect.width <= 440,
                   rect.height >= 36 && rect.height <= 680 else { continue }
             let d = Self.distance(from: clickPoint, to: rect)
             guard d <= Self.maxPopupDistancePt else { continue }

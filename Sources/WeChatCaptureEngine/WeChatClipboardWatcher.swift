@@ -1177,9 +1177,10 @@ public final class WeChatClipboardWatcher: ObservableObject {
         return nil
     }
 
-    private static func validatedHTTPURLString(_ raw: String) -> String? {
+    public static func validatedHTTPURLString(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
+              trimmed.count <= 8192,
               !trimmed.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0) }),
               let comps = URLComponents(string: trimmed),
               let scheme = comps.scheme?.lowercased(),

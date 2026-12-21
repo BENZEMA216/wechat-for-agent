@@ -1014,4 +1014,133 @@ final class RichMediaCaptureTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: retainedCrop.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: originalImg.path))
     }
+
+    @MainActor
+    func testOpenWithMenuPolicyAndLinkReceiverZeroFlashDelivery() async throws {
+        let pt = { (y: CGFloat) in CGPoint(x: 420, y: y) }
+
+        // 1) WeChat 4.2.1 link-card context menu selects ONLY `打开方式 >`, rejecting `在微信中打开` / `删除` / etc.
+        let wechat421CardMenu = [
+            RichMediaMenuPolicy.MenuCandidate(label: "转发...", screenPoint: pt(100)),
+            RichMediaMenuPolicy.MenuCandidate(label: "收藏", screenPoint: pt(130)),
+            RichMediaMenuPolicy.MenuCandidate(label: "多选", screenPoint: pt(160)),
+            RichMediaMenuPolicy.MenuCandidate(label: "提醒", screenPoint: pt(190)),
+            RichMediaMenuPolicy.MenuCandidate(label: "引用", screenPoint: pt(220)),
+            RichMediaMenuPolicy.MenuCandidate(label: "在微信中打开", screenPoint: pt(260)),
+            RichMediaMenuPolicy.MenuCandidate(label: "打开方式 >", screenPoint: pt(290)),
+            RichMediaMenuPolicy.MenuCandidate(label: "删除", screenPoint: pt(330)),
+        ]
+        XCTAssertNil(RichMediaMenuPolicy.selectBestMenuItem(candidates: wechat421CardMenu, for: .linkCard))
+        XCTAssertEqual(RichMediaMenuPolicy.selectOpenWithTrigger(candidates: wechat421CardMenu)?.label, "打开方式 >")
+
+        let enMenu = [
+            RichMediaMenuPolicy.MenuCandidate(label: "Open in WeChat", screenPoint: pt(100)),
+            RichMediaMenuPolicy.MenuCandidate(label: "Open With ›", screenPoint: pt(130)),
+        ]
+        XCTAssertEqual(RichMediaMenuPolicy.selectOpenWithTrigger(candidates: enMenu)?.label, "Open With ›")
+
+        let noOpenWithMenu = [
+            RichMediaMenuPolicy.MenuCandidate(label: "在微信中打开", screenPoint: pt(100)),
+            RichMediaMenuPolicy.MenuCandidate(label: "使用默认浏览器打开", screenPoint: pt(130)),
+            RichMediaMenuPolicy.MenuCandidate(label: "转发...", screenPoint: pt(160)),
+            RichMediaMenuPolicy.MenuCandidate(label: "删除", screenPoint: pt(190)),
+        ]
+        XCTAssertNil(RichMediaMenuPolicy.selectOpenWithTrigger(candidates: noOpenWithMenu))
+
+        // 2) Submenu target matching selects ONLY `WeChat for Agent` (never Safari/Chrome/Arc/iTerm/WeChat)
+        let submenu = [
+            RichMediaMenuPolicy.MenuCandidate(label: "Safari", screenPoint: pt(100)),
+            RichMediaMenuPolicy.MenuCandidate(label: "Google Chrome (默认)", screenPoint: pt(130)),
+            RichMediaMenuPolicy.MenuCandidate(label: "Arc", screenPoint: pt(160)),
+            RichMediaMenuPolicy.MenuCandidate(label: "WeChat for Agent (0.6.2)", screenPoint: pt(190)),
+            RichMediaMenuPolicy.MenuCandidate(label: "iTerm.app", screenPoint: pt(220)),
+        ]
+        XCTAssertEqual(
+            RichMediaMenuPolicy.selectOpenWithAppTarget(candidates: submenu)?.label,
+            "WeChat for Agent (0.6.2)"
+        )
+
+        let browsersOnly = [
+            RichMediaMenuPolicy.MenuCandidate(label: "Safari.app", screenPoint: pt(100)),
+            RichMediaMenuPolicy.MenuCandidate(label: "WeChat", screenPoint: pt(130)),
+            RichMediaMenuPolicy.MenuCandidate(label: "Google Chrome", screenPoint: pt(160)),
+        ]
+        XCTAssertNil(RichMediaMenuPolicy.selectOpenWithAppTarget(candidates: browsersOnly))
+
+        // 3) RichMediaLinkReceiver: pre-armed buffered arrival (race-free) + async arrival + timeout + manual callback
+        let receiver = RichMediaLinkReceiver()
+        var manualReceived: [String] = []
+        receiver.onManualLinkReceived = { manualReceived.append($0) }
+
+        // 3a) Pre-armed buffered delivery before awaitArmedURL is called
+        let t1 = receiver.armCaptureWindow()
+        receiver.handleIncomingURLs([
+            URL(string: "file:///etc/passwd")!,
+            URL(string: "https://example.com/note/42?src=openwith")!,
+        ])
+        let got1 = await receiver.awaitArmedURL(token: t1, timeoutNanoseconds: 500_000_000)
+        XCTAssertEqual(got1, "https://example.com/note/42?src=openwith")
+        XCTAssertTrue(manualReceived.isEmpty, "Armed capture must not trigger manual toast/clipboard callback")
+
+        // 3b) Async delivery while awaiting
+        let t2 = receiver.armCaptureWindow()
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 40_000_000)
+            receiver.handleIncomingURLs([URL(string: "https://example.org/profile/abc")!])
+        }
+        let got2 = await receiver.awaitArmedURL(token: t2, timeoutNanoseconds: 500_000_000)
+        XCTAssertEqual(got2, "https://example.org/profile/abc")
+
+        // 3c) Timeout / cancellation cleanly returns nil and disarms
+        let t3 = receiver.armCaptureWindow()
+        let got3 = await receiver.awaitArmedURL(token: t3, timeoutNanoseconds: 80_000_000)
+        XCTAssertNil(got3)
+
+        // 3d) Unarmed delivery invokes manual callback (only for validated http/https URLs <= 8192 chars)
+        receiver.handleIncomingURLs([URL(string: "javascript:alert(1)")!])
+        let overlongURL = URL(string: "https://example.com/" + String(repeating: "a", count: 8200))!
+        receiver.handleIncomingURLs([overlongURL])
+        XCTAssertTrue(manualReceived.isEmpty)
+        receiver.handleIncomingURLs([URL(string: "https://example.com/manual")!])
+        XCTAssertEqual(manualReceived, ["https://example.com/manual"])
+
+        // 3e) Normalization edge cases: `.app (0.6.2)` and empty target guard
+        XCTAssertEqual(RichMediaMenuPolicy.normalizedAppTargetLabel("WeChat for Agent.app (0.6.2)"), "wechatforagent")
+        XCTAssertNil(RichMediaMenuPolicy.selectOpenWithAppTarget(
+            candidates: [RichMediaMenuPolicy.MenuCandidate(label: ">", screenPoint: pt(100))],
+            targetNormalizedName: ""
+        ))
+
+        // 3f) Re-arming while a waiter is suspended cleanly resumes stale waiter with nil (no leak)
+        let staleToken = receiver.armCaptureWindow()
+        let staleTask = Task { @MainActor in
+            await receiver.awaitArmedURL(token: staleToken, timeoutNanoseconds: 2_000_000_000)
+        }
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        let freshToken = receiver.armCaptureWindow()
+        let staleResult = await staleTask.value
+        XCTAssertNil(staleResult)
+        receiver.disarmCaptureWindow(token: freshToken)
+
+        // 3g) Swift Task cancellation immediately cancels awaitArmedURL without hanging until timeout
+        let cancelToken = receiver.armCaptureWindow()
+        let cancelTask = Task { @MainActor in
+            await receiver.awaitArmedURL(token: cancelToken, timeoutNanoseconds: 5_000_000_000)
+        }
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        cancelTask.cancel()
+        let cancelledResult = await cancelTask.value
+        XCTAssertNil(cancelledResult)
+
+        // 3h) Late openURL during active enrichment OR suppression grace window MUST NOT fire manual clipboard callback
+        let manualCountBefore = manualReceived.count
+        receiver.beginAutomatedEnrichment()
+        receiver.handleIncomingURLs([URL(string: "https://example.com/late-during-enrichment")!])
+        receiver.endAutomatedEnrichment()
+        XCTAssertEqual(manualReceived.count, manualCountBefore)
+
+        receiver.suppressManualDelivery(forNanoseconds: 3_000_000_000)
+        receiver.handleIncomingURLs([URL(string: "https://example.com/late-after-timeout")!])
+        XCTAssertEqual(manualReceived.count, manualCountBefore)
+    }
 }

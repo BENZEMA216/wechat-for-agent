@@ -57,6 +57,10 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
         appState.refreshPermissions()
     }
 
+    func application(_ application: NSApplication, open urls: [URL]) {
+        RichMediaLinkReceiver.shared.handleIncomingURLs(urls)
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         openPopover()
         return true
@@ -147,9 +151,10 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
         appState.onHideScenePicker = { [weak self] in
             self?.scenePickerPanel?.orderOut(nil)
         }
-        // A share may have been drained during AppState.init (before these callbacks existed): catch up.
+        // A share or cold-launch Open-With URL toast may have arrived before callbacks were wired: catch up.
         if appState.pendingSceneForward != nil { showScenePicker() }
         if !appState.collectedBatches.isEmpty { showBatchBar() }
+        if appState.overlayToast != nil { showToastOverlay() }
         appState.shareInboxWatcher.drainReadyBatches()
     }
 

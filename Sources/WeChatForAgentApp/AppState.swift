@@ -139,6 +139,17 @@ final class AppState: ObservableObject {
         clipboardWatcher.onBasketChanged = { [weak self] in
             self?.syncBasketState()
         }
+        RichMediaLinkReceiver.shared.onManualLinkReceived = { [weak self] url in
+            guard let self else { return }
+            self.copyToPasteboard(url)
+            self.playSuccessSoundIfEnabled()
+            let host = URL(string: url)?.host ?? url
+            self.showOverlayFlash(
+                title: "已复制卡片链接",
+                subtitle: host,
+                isError: false
+            )
+        }
 
         refreshAllState()
         collector.start()
