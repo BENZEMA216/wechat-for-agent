@@ -1274,5 +1274,49 @@ final class CodexRegressionAuditTests: XCTestCase {
         )
         XCTAssertEqual(reloadedLead.messages.firstIndex(where: \.isGapMarker), 1, "GAP must remain strictly between Y and X@10")
         XCTAssertNil(reloadedLead.messages.first?.timeLabel, "Leading Y(nil) before GAP+X@10 must stay nil on reload")
+
+        //    4) `[A@09, GAP, B@11]` + `[A@09, Y(nil), GAP, X@12]` MUST keep Y anchored right after matched A@09:
+        //       `[A@09, Y(nil), GAP, B@11, GAP, X@12]` with Y inheriting 09:00 on reload!
+        let matchedPrevDir = dir.appendingPathComponent("matched-prev-pre-gap", isDirectory: true)
+        _ = try healExporter.export(
+            draft: ChatSessionDraft(
+                title: "紧邻前项锚定测试",
+                isGroup: false,
+                source: .ambientOCR,
+                messages: [
+                    ChatMessage(sender: "Alice", side: .peer, text: "A九点", timeLabel: "2026-12-22 09:00"),
+                    ChatMessage(sender: "系统", side: .system, text: "跳过旧消息", isGapMarker: true),
+                    ChatMessage(sender: "Bob", side: .peer, text: "B十一点", timeLabel: "2026-12-22 11:00"),
+                ]
+            ),
+            to: matchedPrevDir,
+            redaction: .disabled,
+            mergeExisting: true
+        )
+        let matchedPrevRes = try healExporter.export(
+            draft: ChatSessionDraft(
+                title: "紧邻前项锚定测试",
+                isGroup: false,
+                source: .ambientOCR,
+                messages: [
+                    ChatMessage(sender: "Alice", side: .peer, text: "A九点", timeLabel: "2026-12-22 09:00"),
+                    ChatMessage(sender: "Alice", side: .peer, text: "Y紧跟A", timeLabel: nil),
+                    ChatMessage(sender: "系统", side: .system, text: "跳过新消息", isGapMarker: true),
+                    ChatMessage(sender: "Bob", side: .peer, text: "X十二点", timeLabel: "2026-12-22 12:00"),
+                ]
+            ),
+            to: matchedPrevDir,
+            redaction: .disabled,
+            mergeExisting: true
+        )
+        let reloadedMatchedPrev = try XCTUnwrap(healExporter.loadDraft(fromArchivedFile: matchedPrevRes.summary.fileURL))
+        XCTAssertEqual(
+            reloadedMatchedPrev.messages.filter { !$0.isGapMarker }.map(\.text),
+            ["A九点", "Y紧跟A", "B十一点", "X十二点"],
+            "Y(nil) contiguous after matched A@09 must stay right after A@09 (NEVER jump after B@11!)"
+        )
+        XCTAssertEqual(reloadedMatchedPrev.messages.map(\.isGapMarker), [false, false, true, false, true, false])
+        let reloadedYAfterA = try XCTUnwrap(reloadedMatchedPrev.messages.first(where: { $0.text == "Y紧跟A" }))
+        XCTAssertEqual(reloadedYAfterA.timeLabel, "2026-12-22 09:00", "Y contiguous after matched A@09 must inherit 09:00 on reload")
     }
 }

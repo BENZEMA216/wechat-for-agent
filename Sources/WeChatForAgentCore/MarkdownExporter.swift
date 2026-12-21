@@ -2102,15 +2102,17 @@ public final class MarkdownExporter {
 
         func flushAnchoredOrEnd(_ items: [(inIdx: Int, msg: ChatMessage)]) {
             guard !items.isEmpty else { return }
-            // Never look backward past an already-emitted newer run (`runs.last`), so `[A@09, X@10, GAP, Y(nil), Z(nil)]`
-            // cannot anchor `[Y, Z]` back to `A@09` ahead of `X@10`!
+            // Prefer an immediately adjacent contiguous matched predecessor (`incomingGapBefore[firstInIdx] == nil`)
+            // and never look backward past an already-emitted newer run (`runs.last`).
             let minPrevInIdx = (runs.last?.items.last?.inIdx ?? -1) + 1
             if let firstInIdx = items.first?.inIdx,
                firstInIdx > minPrevInIdx,
+               incomingGapBefore[firstInIdx] == nil,
                let prevMatchedEIdx = (minPrevInIdx..<firstInIdx).reversed().compactMap({ matchedEIdxByInIdx[$0] }).first
             {
                 runs.append(TimeRun(anchor: .exactSlot(prevMatchedEIdx + 1), items: items))
             } else if let lastInIdx = items.last?.inIdx,
+                      incomingGapBefore[lastInIdx + 1] == nil,
                       let nextMatchedEIdx = ((lastInIdx + 1)..<incomingReal.count).compactMap({ matchedEIdxByInIdx[$0] }).first
             {
                 runs.append(TimeRun(anchor: .exactSlot(nextMatchedEIdx), items: items))
@@ -2132,7 +2134,18 @@ public final class MarkdownExporter {
             let compTime = msg.timeLabel.flatMap { isComparableFullDate($0) ? $0 : nil }
             if let t = compTime {
                 if !leadingUnstamped.isEmpty {
-                    runs.append(TimeRun(anchor: .beforeTime(t), items: leadingUnstamped))
+                    // Prefer an immediately adjacent contiguous matched predecessor (e.g. `[A@09, Y(nil), GAP, X@12]`)
+                    // before falling back to `.beforeTime(t)` (e.g. `[Y(nil), GAP, X@10]`).
+                    let minPrevInIdx = (runs.last?.items.last?.inIdx ?? -1) + 1
+                    if let firstInIdx = leadingUnstamped.first?.inIdx,
+                       firstInIdx > minPrevInIdx,
+                       incomingGapBefore[firstInIdx] == nil,
+                       let prevMatchedEIdx = matchedEIdxByInIdx[firstInIdx - 1]
+                    {
+                        runs.append(TimeRun(anchor: .exactSlot(prevMatchedEIdx + 1), items: leadingUnstamped))
+                    } else {
+                        runs.append(TimeRun(anchor: .beforeTime(t), items: leadingUnstamped))
+                    }
                     leadingUnstamped.removeAll(keepingCapacity: true)
                 }
                 if case .afterTime(let lastT) = runs.last?.anchor, lastT == t, isContiguousWithLastRun {
