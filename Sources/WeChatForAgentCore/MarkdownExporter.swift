@@ -232,7 +232,7 @@ public final class MarkdownExporter {
             return Self.computeSessionKey(forRawTitle: draft.title)
         }()
         let effectiveTitleForPath = effectiveTitleForFilename(draftTitle: draft.title, redaction: redaction)
-        let (fileURL, relativePath) = resolveTargetFile(
+        let (fileURL, relativePath) = try resolveTargetFile(
             forTitle: effectiveTitleForPath,
             sessionKey: sessionKey,
             in: chatsDir,
@@ -938,64 +938,61 @@ public final class MarkdownExporter {
         sessionKey: String,
         in chatsDir: URL,
         rootDir: URL
-    ) -> (URL, String) {
+    ) throws -> (URL, String) {
         let baseSlug = TextSanitizer.safeFileSlug(for: title)
         let hash6 = String(sessionKey.prefix(6))
-        let disambigName = "\(baseSlug)_\(hash6).md"
-        let disambigURL = chatsDir.appendingPathComponent(disambigName)
+        let hash12 = String(sessionKey.prefix(12))
+
+        // Ordered lookup for EXISTING owned archives (preferring previously disambiguated files so deleting
+        // an earlier base file never orphans an existing disambiguated session), then ordered allocation for NEW files.
+        var existingLookupOrder: [String] = [
+            "\(baseSlug)_\(hash6).md",
+            "\(baseSlug).md",
+            "\(baseSlug)_\(hash12).md",
+            "\(baseSlug)_\(sessionKey).md",
+        ]
+        var allocationOrder: [String] = [
+            "\(baseSlug).md",
+            "\(baseSlug)_\(hash6).md",
+            "\(baseSlug)_\(hash12).md",
+            "\(baseSlug)_\(sessionKey).md",
+        ]
+        for suffix in 2...64 {
+            let name = "\(baseSlug)_\(sessionKey)_\(suffix).md"
+            existingLookupOrder.append(name)
+            allocationOrder.append(name)
+        }
 
         func pathExistsOnDisk(_ url: URL) -> Bool {
             fm.fileExists(atPath: url.path) || (try? fm.attributesOfItem(atPath: url.path)) != nil
         }
 
-        // If this chat already owns a safe regular disambiguated file on disk, keep merging into it even if
-        // the original colliding base file was deleted later. Never read or overwrite symlinks!
-        if Self.isSafeChatArchiveFile(disambigURL, in: rootDir),
-           let text = try? String(contentsOf: disambigURL, encoding: .utf8),
-           Self.sameLogicalChat(
-               existingSummary: parseSummary(from: text, fileURL: disambigURL),
-               incomingTitle: title,
-               incomingSessionKey: sessionKey
-           )
-        {
-            return (disambigURL, "chats/\(disambigName)")
-        }
-
-        let baseName = "\(baseSlug).md"
-        let baseURL = chatsDir.appendingPathComponent(baseName)
-        if !pathExistsOnDisk(baseURL) {
-            return (baseURL, "chats/\(baseName)")
-        }
-        if Self.isSafeChatArchiveFile(baseURL, in: rootDir),
-           let existingText = try? String(contentsOf: baseURL, encoding: .utf8)
-        {
-            let existingSummary = parseSummary(from: existingText, fileURL: baseURL)
-            if Self.sameLogicalChat(
-                existingSummary: existingSummary,
-                incomingTitle: title,
-                incomingSessionKey: sessionKey
-            ) {
-                return (baseURL, "chats/\(baseName)")
+        // Pass 1: Reuse an ALREADY-OWNED safe regular file (`sameLogicalChat == true`). Never read symlinks!
+        var checkedExisting = Set<String>()
+        for name in existingLookupOrder where checkedExisting.insert(name).inserted {
+            let url = chatsDir.appendingPathComponent(name)
+            if Self.isSafeChatArchiveFile(url, in: rootDir),
+               let text = try? String(contentsOf: url, encoding: .utf8),
+               Self.sameLogicalChat(
+                   existingSummary: parseSummary(from: text, fileURL: url),
+                   incomingTitle: title,
+                   incomingSessionKey: sessionKey
+               )
+            {
+                return (url, "chats/\(name)")
             }
         }
 
-        // Distinct title or unsafe symlink collided with baseURL: disambiguate to a safe regular/free path.
-        if !pathExistsOnDisk(disambigURL) {
-            return (disambigURL, "chats/\(disambigName)")
+        // Pass 2: Allocate the FIRST strictly unoccupied non-symlink path (NEVER overwriting another chat's file!).
+        var checkedAlloc = Set<String>()
+        for name in allocationOrder where checkedAlloc.insert(name).inserted {
+            let url = chatsDir.appendingPathComponent(name)
+            if !pathExistsOnDisk(url) {
+                return (url, "chats/\(name)")
+            }
         }
-        if Self.isSafeChatArchiveFile(disambigURL, in: rootDir),
-           let text = try? String(contentsOf: disambigURL, encoding: .utf8),
-           Self.sameLogicalChat(
-               existingSummary: parseSummary(from: text, fileURL: disambigURL),
-               incomingTitle: title,
-               incomingSessionKey: sessionKey
-           )
-        {
-            return (disambigURL, "chats/\(disambigName)")
-        }
-        let hash12 = String(sessionKey.prefix(12))
-        let fallbackName = "\(baseSlug)_\(hash12).md"
-        return (chatsDir.appendingPathComponent(fallbackName), "chats/\(fallbackName)")
+
+        throw ExportError.invalidTargetPath
     }
 
     // MARK: - Markdown Rendering & Upgrade-Aware Merging
@@ -2124,18 +2121,26 @@ public final class MarkdownExporter {
 
         for inIdx in newIndices {
             let msg = remappedIncoming[inIdx]
+            let isContiguousWithLastRun = (runs.last?.items.last?.inIdx == inIdx - 1) && incomingGapBefore[inIdx] == nil
+            let isContiguousWithLeading = (leadingUnstamped.last?.inIdx == inIdx - 1) && incomingGapBefore[inIdx] == nil
+
+            if !leadingUnstamped.isEmpty && !isContiguousWithLeading {
+                flushAnchoredOrEnd(leadingUnstamped)
+                leadingUnstamped.removeAll(keepingCapacity: true)
+            }
+
             let compTime = msg.timeLabel.flatMap { isComparableFullDate($0) ? $0 : nil }
             if let t = compTime {
                 if !leadingUnstamped.isEmpty {
                     runs.append(TimeRun(anchor: .beforeTime(t), items: leadingUnstamped))
                     leadingUnstamped.removeAll(keepingCapacity: true)
                 }
-                if case .afterTime(let lastT) = runs.last?.anchor, lastT == t, incomingGapBefore[inIdx] == nil {
+                if case .afterTime(let lastT) = runs.last?.anchor, lastT == t, isContiguousWithLastRun {
                     runs[runs.count - 1].items.append((inIdx, msg))
                 } else {
                     runs.append(TimeRun(anchor: .afterTime(t), items: [(inIdx, msg)]))
                 }
-            } else if !runs.isEmpty && leadingUnstamped.isEmpty && incomingGapBefore[inIdx] == nil {
+            } else if !runs.isEmpty && leadingUnstamped.isEmpty && isContiguousWithLastRun {
                 runs[runs.count - 1].items.append((inIdx, msg))
             } else {
                 leadingUnstamped.append((inIdx, msg))

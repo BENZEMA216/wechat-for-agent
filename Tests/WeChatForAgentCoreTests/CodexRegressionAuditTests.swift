@@ -1164,5 +1164,75 @@ final class CodexRegressionAuditTests: XCTestCase {
         )
         let orderGapIdx = try XCTUnwrap(orderMerged.firstIndex(where: \.isGapMarker))
         XCTAssertEqual(orderMerged[orderGapIdx + 1].text, "Y无时间")
+
+        // G) Round-7 hardening (disk-reload verified):
+        //    1) Occupied base + hash6 + hash12 belonging to another session MUST allocate a separate file (never overwrite!)
+        let occDir = dir.appendingPathComponent("occupied-candidates", isDirectory: true)
+        let occChats = occDir.appendingPathComponent("chats", isDirectory: true)
+        try FileManager.default.createDirectory(at: occChats, withIntermediateDirectories: true)
+        let targetTitle = "冲突测试群"
+        let targetKey = MarkdownExporter.computeSessionKey(forRawTitle: targetTitle)
+        let baseSlug = TextSanitizer.safeFileSlug(for: targetTitle)
+        let otherFrontmatter = "---\ntitle: \"别的群\"\nsession_key: \"deadbeefcafebabe\"\n---\n# 别的群\n- **Alice**: 别人的私密记录\n"
+        for name in ["\(baseSlug).md", "\(baseSlug)_\(targetKey.prefix(6)).md", "\(baseSlug)_\(targetKey.prefix(12)).md"] {
+            try otherFrontmatter.write(to: occChats.appendingPathComponent(name), atomically: true, encoding: .utf8)
+        }
+        let isolatedExport = try healExporter.export(
+            draft: ChatSessionDraft(
+                title: targetTitle,
+                isGroup: true,
+                source: .ambientOCR,
+                messages: [ChatMessage(sender: "我", side: .selfUser, text: "我的独有消息", timeLabel: "2026-12-22 10:00")]
+            ),
+            to: occDir,
+            redaction: .disabled,
+            mergeExisting: true
+        )
+        XCTAssertEqual(isolatedExport.summary.fileURL.lastPathComponent, "\(baseSlug)_\(targetKey).md")
+        let reloadedIsolated = try XCTUnwrap(healExporter.loadDraft(fromArchivedFile: isolatedExport.summary.fileURL))
+        XCTAssertEqual(reloadedIsolated.messages.map(\.text), ["我的独有消息"], "Must NEVER mix with another chat occupying hash12")
+        let hash12Content = try String(contentsOf: occChats.appendingPathComponent("\(baseSlug)_\(targetKey.prefix(12)).md"), encoding: .utf8)
+        XCTAssertTrue(hash12Content.contains("别人的私密记录"), "Existing hash12 file owned by another chat must remain untouched")
+
+        //    2) `[B@11, C@12]` + `[X@10, GAP, B@11, Y(nil)]` MUST split across matched B -> `[X@10, GAP, B@11, Y(nil), C@12]` on disk reload!
+        let splitGapDir = dir.appendingPathComponent("split-across-matched", isDirectory: true)
+        _ = try healExporter.export(
+            draft: ChatSessionDraft(
+                title: "跨匹配分段测试",
+                isGroup: false,
+                source: .ambientOCR,
+                messages: [
+                    ChatMessage(sender: "Alice", side: .peer, text: "B十一点", timeLabel: "2026-12-22 11:00"),
+                    ChatMessage(sender: "Bob", side: .peer, text: "C十二点", timeLabel: "2026-12-22 12:00"),
+                ]
+            ),
+            to: splitGapDir,
+            redaction: .disabled,
+            mergeExisting: true
+        )
+        let splitGapRes = try healExporter.export(
+            draft: ChatSessionDraft(
+                title: "跨匹配分段测试",
+                isGroup: false,
+                source: .ambientOCR,
+                messages: [
+                    ChatMessage(sender: "Alice", side: .peer, text: "X十点", timeLabel: "2026-12-22 10:00"),
+                    ChatMessage(sender: "系统", side: .system, text: "跳过消息", isGapMarker: true),
+                    ChatMessage(sender: "Alice", side: .peer, text: "B十一点", timeLabel: "2026-12-22 11:00"),
+                    ChatMessage(sender: "Bob", side: .peer, text: "Y紧跟B", timeLabel: nil),
+                ]
+            ),
+            to: splitGapDir,
+            redaction: .disabled,
+            mergeExisting: true
+        )
+        let reloadedSplit = try XCTUnwrap(healExporter.loadDraft(fromArchivedFile: splitGapRes.summary.fileURL))
+        XCTAssertEqual(
+            reloadedSplit.messages.filter { !$0.isGapMarker }.map(\.text),
+            ["X十点", "B十一点", "Y紧跟B", "C十二点"],
+            "Y(nil) after matched B@11 must stay right after B@11 (NEVER jump behind X@10!)"
+        )
+        let reloadedY = try XCTUnwrap(reloadedSplit.messages.first(where: { $0.text == "Y紧跟B" }))
+        XCTAssertEqual(reloadedY.timeLabel, "2026-12-22 11:00", "Reloaded Y must inherit B's 11:00 section, NOT X's 10:00")
     }
 }
