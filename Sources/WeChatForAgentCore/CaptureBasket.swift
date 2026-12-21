@@ -399,6 +399,16 @@ public final class CaptureBasket: @unchecked Sendable {
             lines.append("[附件]")
             for att in snapshot.attachments {
                 let refPath = Self.tildeAbbreviatedPath(att.fileURL.path)
+                if redaction.enabled {
+                    let (redactedPath, pathStats) = redactor.redactText(refPath, options: redaction)
+                    if pathStats.total > 0 {
+                        // Never expose a filename containing raw PII when redaction is enabled.
+                        let ext = att.fileURL.pathExtension
+                        let extLabel = ext.isEmpty ? "" : ".\(ext)"
+                        lines.append("[已脱敏附件路径\(extLabel)] (\(redactedPath.split(separator: "/").last.map(String.init) ?? "redacted"))")
+                        continue
+                    }
+                }
                 lines.append("@\(refPath)")
             }
         }

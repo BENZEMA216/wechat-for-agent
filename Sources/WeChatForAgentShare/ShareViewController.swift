@@ -329,10 +329,15 @@ final class ShareAttachmentImporter: @unchecked Sendable {
     }
 
     /// Streams the bytes of a regular file into a fresh 0o600 file (O_EXCL|O_NOFOLLOW).
-    /// Never copies a symlink as a symlink; every written byte is charged against the cap.
+    /// Rejects leaf symlinks at the source with `O_NOFOLLOW`; every written byte is charged against the cap.
     private func copyFile(at source: URL, originalName: String, typeIdentifier: String) throws -> ShareManifestItem {
-        let src = open(source.path, O_RDONLY | O_CLOEXEC)
-        guard src >= 0 else { throw ShareImportError.unreadable("open source (errno \(errno))") }
+        let src = open(source.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard src >= 0 else {
+            if errno == ELOOP {
+                throw ShareImportError.unsupported("symlink")
+            }
+            throw ShareImportError.unreadable("open source (errno \(errno))")
+        }
         defer { close(src) }
         var st = stat()
         guard fstat(src, &st) == 0, st.st_mode & S_IFMT == S_IFREG else {

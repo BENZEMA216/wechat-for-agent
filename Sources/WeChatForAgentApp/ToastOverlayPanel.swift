@@ -42,7 +42,7 @@ final class ToastOverlayPanel: NSPanel {
     override func makeKey() {}
     override func makeMain() {}
 
-    func positionTopCenter(preferredScreen: NSScreen? = nil) {
+    func positionTopCenter(preferredScreen: NSScreen? = nil, avoidRect: NSRect? = nil) {
         if frame.size != Self.canvasSize {
             setContentSize(Self.canvasSize)
         }
@@ -55,7 +55,25 @@ final class ToastOverlayPanel: NSPanel {
         guard let screen else { return }
         let visible = screen.visibleFrame
         let x = (visible.midX - frame.width / 2).rounded()
-        let y = (visible.maxY - frame.height - 20).rounded()
+        var y = (visible.maxY - frame.height - 20).rounded()
+
+        // Never obscure the visible WeChat Companion Dock Pill! If the visible top pill area of this
+        // toast canvas intersects `avoidRect`, drop the toast cleanly below the dock pill.
+        if let avoid = avoidRect, !avoid.isEmpty {
+            let pillVisualHeight: CGFloat = 68
+            let toastVisualRect = NSRect(
+                x: x + (frame.width - 440) / 2,
+                y: y + frame.height - 6 - pillVisualHeight,
+                width: 440,
+                height: pillVisualHeight
+            )
+            if toastVisualRect.intersects(avoid.insetBy(dx: -4, dy: -4)) {
+                let shiftedY = (avoid.minY - frame.height - 8).rounded()
+                if shiftedY >= visible.minY + 12 {
+                    y = shiftedY
+                }
+            }
+        }
         setFrameOrigin(NSPoint(x: x, y: y))
     }
 }

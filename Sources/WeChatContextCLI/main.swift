@@ -566,9 +566,13 @@ private enum WeChatContextCLI {
 
         let redaction: RedactionOptions = forceRedact ? .allEnabled : settings.defaultRedaction
         var anyRedacted = false
+        let displayQuery: String
         let hits: [ChatSearchHit]
         if redaction.enabled {
             let redactor = PrivacyRedactor()
+            let (redactedQ, qStats) = redactor.redactText(query, options: redaction)
+            displayQuery = redactedQ
+            if qStats.total > 0 { anyRedacted = true }
             hits = rawHits.map { hit in
                 let combined = hit.contextBefore + [hit.match] + hit.contextAfter
                 let draft = ChatSessionDraft(
@@ -595,12 +599,13 @@ private enum WeChatContextCLI {
                 )
             }
         } else {
+            displayQuery = query
             hits = rawHits
         }
 
         if overrides.jsonOutput {
             let payload = SearchJSONOutput(
-                query: query,
+                query: displayQuery,
                 count: hits.count,
                 redacted: anyRedacted,
                 hits: hits
@@ -610,11 +615,11 @@ private enum WeChatContextCLI {
         }
 
         if hits.isEmpty {
-            print("No matches found for \"\(query)\".")
+            print("No matches found for \"\(displayQuery)\".")
             return
         }
 
-        var lines: [String] = ["Found \(hits.count) match(es) for \"\(query)\":"]
+        var lines: [String] = ["Found \(hits.count) match(es) for \"\(displayQuery)\":"]
         for (idx, hit) in hits.enumerated() {
             lines.append("")
             lines.append("[\(idx + 1)] \(hit.chatTitle) (\(hit.origin.displayName))")

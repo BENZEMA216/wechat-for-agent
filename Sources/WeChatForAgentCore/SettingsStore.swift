@@ -41,8 +41,15 @@ public final class SettingsStore {
         )
     }
 
+    private var corruptSentinelURL: URL {
+        fileURL.deletingLastPathComponent().appendingPathComponent(".settings.json.corrupt-lock")
+    }
+
     public func load() -> AppSettings {
         guard fm.fileExists(atPath: fileURL.path) else {
+            if fm.fileExists(atPath: corruptSentinelURL.path) {
+                return Self.failClosedFallback()
+            }
             return AppSettings()
         }
         do {
@@ -50,20 +57,35 @@ public final class SettingsStore {
             let decoder = JSONDecoder()
             return try decoder.decode(AppSettings.self, from: data)
         } catch {
-            // Back up malformed settings without overwriting an earlier backup, then fail closed.
+            // Back up malformed settings without overwriting an earlier backup, then fail closed
+            // durably across restarts and sibling processes until the user explicitly saves again.
             let ts = Int(Date().timeIntervalSince1970)
             let dir = fileURL.deletingLastPathComponent()
             var backup = dir.appendingPathComponent("settings.json.corrupt-\(ts)")
             if fm.fileExists(atPath: backup.path) {
                 backup = dir.appendingPathComponent("settings.json.corrupt-\(ts)-\(UUID().uuidString.prefix(8))")
             }
+            let fallback = Self.failClosedFallback()
             try? fm.moveItem(at: fileURL, to: backup)
             _ = chmod(backup.path, 0o600)
-            return Self.failClosedFallback()
+            // Persist a corrupt sentinel and fail-closed settings so a 2nd launch or CLI process
+            // never falls back to permissive defaults (unredacted / ambient ON).
+            _ = fm.createFile(
+                atPath: corruptSentinelURL.path,
+                contents: Data("corrupt_at=\(ts)\n".utf8),
+                attributes: [.posixPermissions: 0o600]
+            )
+            _ = chmod(corruptSentinelURL.path, 0o600)
+            try? save(fallback, clearCorruptSentinel: false)
+            return fallback
         }
     }
 
     public func save(_ settings: AppSettings) throws {
+        try save(settings, clearCorruptSentinel: true)
+    }
+
+    private func save(_ settings: AppSettings, clearCorruptSentinel: Bool) throws {
         let dir = fileURL.deletingLastPathComponent()
         if !fm.fileExists(atPath: dir.path) {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -81,6 +103,9 @@ public final class SettingsStore {
             let err = Darwin.errno
             try? fm.removeItem(at: tmp)
             throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+        }
+        if clearCorruptSentinel {
+            try? fm.removeItem(at: corruptSentinelURL)
         }
     }
 }

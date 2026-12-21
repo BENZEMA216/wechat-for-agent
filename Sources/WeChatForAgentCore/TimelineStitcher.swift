@@ -752,6 +752,26 @@ public final class TimelineStitcher {
         if a.isGapMarker || b.isGapMarker { return false }
         if a.bubble.side != b.bubble.side { return false }
 
+        // Never merge two messages from distinct known group members (only allow upgrading generic placeholders).
+        if a.bubble.side == .peer {
+            let genericSenders: Set<String> = ["群成员", "对方", "未知", ""]
+            let sa = (a.bubble.senderLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let sb = (b.bubble.senderLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !genericSenders.contains(sa), !genericSenders.contains(sb),
+               sa.caseInsensitiveCompare(sb) != .orderedSame
+            {
+                return false
+            }
+        }
+
+        // Never merge two link cards whose known shared URLs explicitly disagree.
+        if let ua = a.bubble.sharedURL?.trimmingCharacters(in: .whitespacesAndNewlines), !ua.isEmpty,
+           let ub = b.bubble.sharedURL?.trimmingCharacters(in: .whitespacesAndNewlines), !ub.isEmpty,
+           ua != ub
+        {
+            return false
+        }
+
         // Strict perceptual / path matching for image bubbles: NEVER fuzzy-match two distinct
         // image attachment paths via Dice bigram similarity (they share the same `@~/.../attachments/` prefix!).
         if a.bubble.kind == .image || b.bubble.kind == .image {

@@ -2225,46 +2225,187 @@ public final class WeChatFrameRecognizer: Sendable {
         return digest.prefix(12).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Extracts a 96x16 grayscale fingerprint of the left header-title strip (`0.32 * paneW`) for perceptual
-    /// same-chat comparison tolerant of 1-2 luma vibrancy shimmer while catching even single-emoji switches.
+    private static let headerFPWidth = 32
+    private static let headerFPHeight = 32
+    private static let headerFPChannels = 3
+    private static let headerFPHeaderBytes = 2
+
+    /// Extracts a translation-invariant, color-aware `32x32` RGB fingerprint of the foreground glyph
+    /// bounding box in the left header-title strip (`0.32 * paneW`), prefixed with `[hasFG, aspectBucket]`.
+    /// Tight foreground cropping gives full 32×32 resolution even on a single emoji at 3840px width
+    /// (reliably separating `🙂` vs `😉` and `🐧` vs `🐱`) while absorbing 1–4px header-rect jitter!
     public func computeHeaderFingerprint(cgImage: CGImage, paneLeft: Double, paneRight: Double = 1.0, headerBottom: Double) -> [UInt8] {
         let paneW = max(0.2, min(1.0, paneRight) - paneLeft)
         let x = Int(Double(cgImage.width) * paneLeft)
         let w = max(1, Int(Double(cgImage.width) * paneW * 0.32))
         let h = max(1, Int(Double(cgImage.height) * min(0.18, max(0.04, headerBottom - 0.002))))
         guard x + w <= cgImage.width, h <= cgImage.height,
-              let crop = cgImage.cropping(to: CGRect(x: x, y: 0, width: w, height: h)) else {
+              let stripCrop = cgImage.cropping(to: CGRect(x: x, y: 0, width: w, height: h)) else {
             return []
         }
-        var buf = [UInt8](repeating: 0, count: 96 * 16)
-        let ok: Bool = buf.withUnsafeMutableBytes { rawBuf in
+
+        // Step 1: Pixel-accurate scan of `stripCrop` (capped at 768x192) to locate the exact tight
+        // foreground glyph/emoji bounding box without coarse-grid quantization jitter.
+        let scanW = min(stripCrop.width, 768)
+        let scanH = min(stripCrop.height, 192)
+        var scanRGBA = [UInt8](repeating: 0, count: scanW * scanH * 4)
+        let scanOK: Bool = scanRGBA.withUnsafeMutableBytes { rawBuf in
             guard let base = rawBuf.baseAddress,
                   let ctx = CGContext(
-                      data: base, width: 96, height: 16, bitsPerComponent: 8, bytesPerRow: 96,
-                      space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue
+                      data: base, width: scanW, height: scanH, bitsPerComponent: 8, bytesPerRow: scanW * 4,
+                      space: CGColorSpaceCreateDeviceRGB(),
+                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
                   ) else {
                 return false
             }
-            ctx.interpolationQuality = .low
-            ctx.draw(crop, in: CGRect(x: 0, y: 0, width: 96, height: 16))
+            ctx.interpolationQuality = .none
+            ctx.draw(stripCrop, in: CGRect(x: 0, y: 0, width: scanW, height: scanH))
             return true
         }
-        return ok ? buf : []
-    }
+        guard scanOK else { return [] }
 
-    /// Returns `true` when two fixed-rect header fingerprints visually represent the same chat header.
-    /// Tolerates minor macOS vibrancy/anti-aliasing jitter (< 18 luma diff or <= 6 outlier pixels out of 1536),
-    /// while reliably catching even single-emoji contact switches (e.g. `🐧` -> `🐱` or `🙂` -> `😉`).
-    public static func headerFingerprintsMatch(_ a: [UInt8], _ b: [UInt8]) -> Bool {
-        guard !a.isEmpty, a.count == b.count else { return true }
-        var changedPixels = 0
-        for i in 0..<a.count {
-            if abs(Int(a[i]) - Int(b[i])) >= 18 {
-                changedPixels += 1
-                if changedPixels > 6 { return false }
+        // Estimate background color from the four corners (robust against single-edge window dividers).
+        let cornerIdx = [0, (scanW - 1) * 4, ((scanH - 1) * scanW) * 4, ((scanH - 1) * scanW + (scanW - 1)) * 4]
+        let bgR = cornerIdx.map { Int(scanRGBA[$0]) }.sorted()[1]
+        let bgG = cornerIdx.map { Int(scanRGBA[$0 + 1]) }.sorted()[1]
+        let bgB = cornerIdx.map { Int(scanRGBA[$0 + 2]) }.sorted()[1]
+
+        var minFX = scanW
+        var maxFX = -1
+        var minFY = scanH
+        var maxFY = -1
+        // Skip 1px outer border to ignore macOS window hairline dividers.
+        if scanW >= 4 && scanH >= 4 {
+            for sy in 1..<(scanH - 1) {
+                for sx in 1..<(scanW - 1) {
+                    let off = (sy * scanW + sx) * 4
+                    let dr = abs(Int(scanRGBA[off]) - bgR)
+                    let dg = abs(Int(scanRGBA[off + 1]) - bgG)
+                    let db = abs(Int(scanRGBA[off + 2]) - bgB)
+                    if max(dr, max(dg, db)) >= 20 {
+                        if sx < minFX { minFX = sx }
+                        if sx > maxFX { maxFX = sx }
+                        if sy < minFY { minFY = sy }
+                        if sy > maxFY { maxFY = sy }
+                    }
+                }
             }
         }
-        return true
+
+        let targetCrop: CGImage
+        let hasFG: UInt8
+        let aspectByte: UInt8
+        if maxFX - minFX >= 3 && maxFY - minFY >= 3 {
+            // Map exact foreground bbox (with 1px margin) back to full-res `stripCrop` coordinates,
+            // using exact integer coordinates when unscaled to avoid IEEE-754 `(x / N) * N` round-off.
+            let padX = 1
+            let padY = 1
+            let sx0 = max(0, minFX - padX)
+            let sy0 = max(0, minFY - padY)
+            let sx1 = min(scanW, maxFX + 1 + padX)
+            let sy1 = min(scanH, maxFY + 1 + padY)
+            let rx0 = (scanW == stripCrop.width) ? sx0 : max(0, Int((Double(sx0) * Double(stripCrop.width) / Double(scanW)).rounded()))
+            let ry0 = (scanH == stripCrop.height) ? sy0 : max(0, Int((Double(sy0) * Double(stripCrop.height) / Double(scanH)).rounded()))
+            let rx1 = (scanW == stripCrop.width) ? sx1 : min(stripCrop.width, Int((Double(sx1) * Double(stripCrop.width) / Double(scanW)).rounded()))
+            let ry1 = (scanH == stripCrop.height) ? sy1 : min(stripCrop.height, Int((Double(sy1) * Double(stripCrop.height) / Double(scanH)).rounded()))
+            let rw = max(1, rx1 - rx0)
+            let rh = max(1, ry1 - ry0)
+            if let fgCrop = stripCrop.cropping(to: CGRect(x: rx0, y: ry0, width: rw, height: rh)) {
+                targetCrop = fgCrop
+                hasFG = 1
+                let ratio = Double(rw) / Double(max(1, rh))
+                aspectByte = UInt8(min(255, max(0, Int((ratio * 32.0).rounded()))))
+            } else {
+                targetCrop = stripCrop
+                hasFG = 0
+                aspectByte = 0
+            }
+        } else {
+            targetCrop = stripCrop
+            hasFG = 0
+            aspectByte = 0
+        }
+
+        let fpW = Self.headerFPWidth
+        let fpH = Self.headerFPHeight
+        var rgba = [UInt8](repeating: 0, count: fpW * fpH * 4)
+        let ok: Bool = rgba.withUnsafeMutableBytes { rawBuf in
+            guard let base = rawBuf.baseAddress,
+                  let ctx = CGContext(
+                      data: base, width: fpW, height: fpH, bitsPerComponent: 8, bytesPerRow: fpW * 4,
+                      space: CGColorSpaceCreateDeviceRGB(),
+                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                  ) else {
+                return false
+            }
+            ctx.interpolationQuality = .high
+            ctx.draw(targetCrop, in: CGRect(x: 0, y: 0, width: fpW, height: fpH))
+            return true
+        }
+        guard ok else { return [] }
+        var out = [UInt8]()
+        out.reserveCapacity(Self.headerFPHeaderBytes + fpW * fpH * Self.headerFPChannels)
+        out.append(hasFG)
+        out.append(aspectByte)
+        for i in stride(from: 0, to: rgba.count, by: 4) {
+            out.append(rgba[i])
+            out.append(rgba[i + 1])
+            out.append(rgba[i + 2])
+        }
+        return out
+    }
+
+    /// Returns `true` when two header fingerprints visually represent the same chat header.
+    /// Fails closed on empty/mismatched buffers, verifies foreground presence & aspect ratio, and
+    /// compares `32x32` RGB tight-cropped glyphs with ±1px sub-pixel alignment tolerance.
+    public static func headerFingerprintsMatch(_ a: [UInt8], _ b: [UInt8]) -> Bool {
+        guard !a.isEmpty, a.count == b.count else { return false }
+        let fpW = headerFPWidth
+        let fpH = headerFPHeight
+        let ch = headerFPChannels
+        let hdr = headerFPHeaderBytes
+        guard a.count == hdr + fpW * fpH * ch else {
+            var changed = 0
+            for i in 0..<a.count where abs(Int(a[i]) - Int(b[i])) >= 18 {
+                changed += 1
+                if changed > 6 { return false }
+            }
+            return true
+        }
+        // Foreground presence mismatch (empty header vs non-empty header) or large aspect change -> different chat.
+        if a[0] != b[0] { return false }
+        if a[0] == 1 && abs(Int(a[1]) - Int(b[1])) > 16 { return false }
+
+        // Allow tiny ±1px alignment tolerance for sub-pixel anti-aliasing, while catching subtle
+        // single-emoji eye/expression changes (`🙂` -> `😉` differs by ~140 RGB pixels in 32x32 vs 0 for shifted `🙂`).
+        let maxDiffPixels = 28
+        for dy in -1...1 {
+            for dx in -1...1 {
+                var changedPixels = 0
+                var failed = false
+                for y in max(0, -dy)..<min(fpH, fpH - dy) {
+                    let yB = y + dy
+                    for x in max(0, -dx)..<min(fpW, fpW - dx) {
+                        let xB = x + dx
+                        let offA = hdr + (y * fpW + x) * ch
+                        let offB = hdr + (yB * fpW + xB) * ch
+                        let dr = abs(Int(a[offA]) - Int(b[offB]))
+                        let dg = abs(Int(a[offA + 1]) - Int(b[offB + 1]))
+                        let db = abs(Int(a[offA + 2]) - Int(b[offB + 2]))
+                        if max(dr, max(dg, db)) >= 24 {
+                            changedPixels += 1
+                            if changedPixels > maxDiffPixels {
+                                failed = true
+                                break
+                            }
+                        }
+                    }
+                    if failed { break }
+                }
+                if !failed { return true }
+            }
+        }
+        return false
     }
 
     private enum HeaderTitleResult {

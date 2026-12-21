@@ -214,6 +214,7 @@ struct SettingsView: View {
             .toggleStyle(.switch)
             .labelsHidden()
             .controlSize(.small)
+            .accessibilityLabel("启用转发入口 \(slot.shortName)")
             .disabled(slot.state == .notRegistered || state.isUpdatingShareSlots)
         }
     }
@@ -372,7 +373,7 @@ struct SettingsView: View {
             Toggle("抓取当前会话时附带聊天图片（裁切存至本地 attachments）", isOn: binding(\.captureImagesInOCR))
             Toggle("自动提取链接卡片真实网址与高清原图（需辅助功能）", isOn: binding(\.enrichLinksAndOriginalMedia))
             Toggle("微信内 ⌘C 自动收入发送篮（零权限）", isOn: binding(\.clipboardAutoWatchEnabled))
-            Toggle("复制后自动沉淀到本地归档（可被 wechat-ctx 检索）", isOn: binding(\.clipboardAutoArchiveEnabled))
+            Toggle("发送篮复制正文后自动沉淀到本地归档（可被 wechat-ctx 检索）", isOn: binding(\.clipboardAutoArchiveEnabled))
             HStack {
                 Text("所有默认动作都只写入剪贴板 + 轻提示，不会切换当前窗口")
                     .font(.system(size: 11))
@@ -680,9 +681,17 @@ struct SettingsView: View {
                 Button("重启生效") { state.relaunchApp() }
             }
             HStack {
-                Text("全局快捷键：⌥⇧C 复制当前会话 / 发送篮 · ⌥⇧W 速选会话")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("全局快捷键：⌥⇧C 复制当前会话 / 发送篮 · ⌥⇧W 速选会话")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    if !state.hotKeyConflicts.isEmpty {
+                        Label("快捷键冲突未生效：\(state.hotKeyConflicts.joined(separator: "、"))（已被其他应用占用，可改用菜单栏或贴窗条）", systemImage: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
                 Spacer()
                 Button("刷新状态") {
                     state.refreshAllState()

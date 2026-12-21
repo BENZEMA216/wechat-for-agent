@@ -28,6 +28,8 @@ final class WeChatCompanionDockViewModel: ObservableObject {
     @Published var hasScreenRecordingPermission: Bool = false
     @Published var hasAccessibilityPermission: Bool = false
     @Published var unifiedChatCount: Int = 0
+    /// Automatically hides the redundant short chat title inside the pill when WeChat's window is narrow.
+    @Published var isCompactWidth: Bool = false
 
     /// Default primary action when the basket has items (copy-only).
     var onCopyBasket: (() -> Void)?
@@ -210,7 +212,9 @@ final class WeChatCompanionDockController {
     private var offset: CGVector
     private var dragStartMouse: NSPoint?
     private var dragStartOffset: CGVector = .zero
+    private var didMoveDuringDrag = false
     private var pendingResize = false
+    private var screenChangeObserver: NSObjectProtocol?
 
     init(viewModel providedModel: WeChatCompanionDockViewModel? = nil) {
         let viewModel = providedModel ?? WeChatCompanionDockViewModel()
@@ -322,6 +326,16 @@ final class WeChatCompanionDockController {
             }
         )
 
+        screenChangeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.evaluateVisibility(forceReposition: true)
+            }
+        }
+
         for name in [
             NSWorkspace.willSleepNotification,
             NSWorkspace.screensDidSleepNotification,
@@ -350,6 +364,10 @@ final class WeChatCompanionDockController {
 
     private func removeWorkspaceObservers() {
         teardown.removeObservers()
+        if let obs = screenChangeObserver {
+            NotificationCenter.default.removeObserver(obs)
+            screenChangeObserver = nil
+        }
     }
 
     // MARK: Visibility & Tracking
@@ -371,6 +389,9 @@ final class WeChatCompanionDockController {
 
     private func hideAndStopTracking() {
         stopTracking()
+        dragStartMouse = nil
+        didMoveDuringDrag = false
+        DockMenu.cancelActiveMenu()
         lastWeChatFrame = nil
         if !viewModel.currentChatTitle.isEmpty {
             viewModel.currentChatTitle = ""
@@ -424,6 +445,10 @@ final class WeChatCompanionDockController {
             return
         }
         refreshTitle(windowTitle: win.title)
+        let compact = win.frame.width < 660
+        if viewModel.isCompactWidth != compact {
+            viewModel.isCompactWidth = compact
+        }
 
         let desiredSize = pillSize()
         if win.frame != lastWeChatFrame || !panel.isVisible || panel.frame.size != desiredSize {
@@ -499,22 +524,32 @@ final class WeChatCompanionDockController {
     // MARK: Drag Offset
 
     private func beginDrag() {
+        DockMenu.cancelActiveMenu()
         dragStartMouse = NSEvent.mouseLocation
         dragStartOffset = offset
+        didMoveDuringDrag = false
     }
 
     private func updateDrag() {
         guard let start = dragStartMouse, let frame = lastWeChatFrame else { return }
         let now = NSEvent.mouseLocation
-        offset = CGVector(dx: dragStartOffset.dx + (now.x - start.x), dy: dragStartOffset.dy + (now.y - start.y))
+        let dx = now.x - start.x
+        let dy = now.y - start.y
+        if hypot(dx, dy) >= 3 {
+            didMoveDuringDrag = true
+        }
+        offset = CGVector(dx: dragStartOffset.dx + dx, dy: dragStartOffset.dy + dy)
         applyLayout(weChatFrame: frame)
     }
 
     private func endDrag() {
         guard dragStartMouse != nil else { return }
         dragStartMouse = nil
-        UserDefaults.standard.set(Double(offset.dx), forKey: Self.offsetXKey)
-        UserDefaults.standard.set(Double(offset.dy), forKey: Self.offsetYKey)
+        if didMoveDuringDrag {
+            UserDefaults.standard.set(Double(offset.dx), forKey: Self.offsetXKey)
+            UserDefaults.standard.set(Double(offset.dy), forKey: Self.offsetYKey)
+        }
+        didMoveDuringDrag = false
     }
 }
 
@@ -527,6 +562,13 @@ private extension NSRect {
 /// Pops an `NSMenu` at the cursor. Menus track without activating the app, so WeChat stays frontmost.
 @MainActor
 private enum DockMenu {
+    private static weak var activeMenu: NSMenu?
+
+    static func cancelActiveMenu() {
+        activeMenu?.cancelTracking()
+        activeMenu = nil
+    }
+
     enum Entry {
         case action(String, String?, () -> Void)
         case checkedAction(String, Bool, () -> Void)
@@ -541,6 +583,7 @@ private enum DockMenu {
     }
 
     static func popUp(_ entries: [Entry]) {
+        cancelActiveMenu()
         let menu = NSMenu()
         menu.autoenablesItems = false
         for entry in entries {
@@ -573,8 +616,11 @@ private enum DockMenu {
             }
         }
         let location = NSEvent.mouseLocation
+        activeMenu = menu
         DispatchQueue.main.async {
+            guard activeMenu === menu else { return }
             menu.popUp(positioning: nil, at: NSPoint(x: location.x - 8, y: location.y - 6), in: nil)
+            if activeMenu === menu { activeMenu = nil }
         }
     }
 }
@@ -584,9 +630,12 @@ private enum DockMenu {
 struct WeChatCompanionDockView: View {
     @ObservedObject var model: WeChatCompanionDockViewModel
     @Environment(\.colorScheme) private var colorScheme
+    @State private var isDraggingPill = false
+    @State private var suppressNextOrbTap = false
 
     private static let pillHeight: CGFloat = DockLayoutGeometry.pillHeight
-    private static let accent = Color(red: 0.09, green: 0.67, blue: 0.37)
+    /// High-contrast emerald (~5.2:1 WCAG AA contrast with white text across Light & Dark Mode).
+    private static let accent = Color(red: 0.05, green: 0.49, blue: 0.28)
 
     private var hairlineBorderColor: Color {
         colorScheme == .dark ? Color.white.opacity(0.16) : Color.black.opacity(0.11)
@@ -607,6 +656,11 @@ struct WeChatCompanionDockView: View {
 
     private var collapsedOrb: some View {
         Button {
+            if suppressNextOrbTap {
+                suppressNextOrbTap = false
+                return
+            }
+            DockMenu.cancelActiveMenu()
             model.isCollapsed = false
         } label: {
             ZStack(alignment: .topTrailing) {
@@ -630,7 +684,7 @@ struct WeChatCompanionDockView: View {
         }
         .buttonStyle(.plain)
         .fixedSize()
-        .simultaneousGesture(dragGesture)
+        .simultaneousGesture(orbDragGesture)
         .help(collapsedTooltip)
         .accessibilityLabel("展开 WeChat for Agent 贴窗条")
     }
@@ -682,17 +736,37 @@ struct WeChatCompanionDockView: View {
     private var dragGesture: some Gesture {
         DragGesture(minimumDistance: 3, coordinateSpace: .global)
             .onChanged { _ in
-                // First change event starts the drag; positions come from NSEvent.mouseLocation
-                // so moving the panel never feeds back into the gesture's coordinate space.
-                if !DragState.active {
-                    DragState.active = true
+                if !isDraggingPill {
+                    isDraggingPill = true
                     model.onDragBegan?()
                 }
                 model.onDragChanged?()
             }
             .onEnded { _ in
-                DragState.active = false
+                isDraggingPill = false
                 model.onDragEnded?()
+            }
+    }
+
+    /// Dragging the collapsed circular orb repositions it WITHOUT popping it open on mouse-up.
+    private var orbDragGesture: some Gesture {
+        DragGesture(minimumDistance: 4, coordinateSpace: .global)
+            .onChanged { value in
+                if hypot(value.translation.width, value.translation.height) >= 4 {
+                    suppressNextOrbTap = true
+                }
+                if !isDraggingPill {
+                    isDraggingPill = true
+                    model.onDragBegan?()
+                }
+                model.onDragChanged?()
+            }
+            .onEnded { _ in
+                isDraggingPill = false
+                model.onDragEnded?()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                    suppressNextOrbTap = false
+                }
             }
     }
 
@@ -807,14 +881,14 @@ struct WeChatCompanionDockView: View {
                 }
             }
 
-            if let short = shortChatTitle {
+            if !model.isCompactWidth, let short = shortChatTitle {
                 Text(short)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
                     .help(model.currentChatTitle)
-            } else if DockPermissionPolicy.shouldShowIdleChatIcon(
+            } else if !model.isCompactWidth, DockPermissionPolicy.shouldShowIdleChatIcon(
                 for: permissionStatus,
                 hasShortChatTitle: false
             ) {
@@ -918,9 +992,16 @@ struct WeChatCompanionDockView: View {
                     popEmptyMoreMenu()
                 }
 
-                DockIconButton(symbol: "chevron.right", help: DockCopyStrings.collapseDockHelp) {
+                DockIconButton(
+                    symbol: "chevron.right",
+                    help: model.isGrabbing ? "抓取中，请先点击「停」" : DockCopyStrings.collapseDockHelp
+                ) {
+                    guard !model.isGrabbing else { return }
+                    DockMenu.cancelActiveMenu()
                     model.isCollapsed = true
                 }
+                .disabled(model.isGrabbing)
+                .opacity(model.isGrabbing ? 0.38 : 1.0)
             }
             .fixedSize(horizontal: true, vertical: false)
         }
@@ -928,10 +1009,14 @@ struct WeChatCompanionDockView: View {
     }
 
     private func popEmptyMoreMenu() {
-        var items: [DockMenu.Entry] = [
-            .action("复制当前会话 @路径", "at", { model.onGrabCurrentChatAsFileRef?() }),
-            .action("打开主面板", "menubar.rectangle", { model.onOpenMainPopover?() }),
-        ]
+        var items: [DockMenu.Entry] = []
+        if model.isGrabbing {
+            items.append(.action("立即停止抓取并复制已抓消息", "stop.circle", { model.onCancelGrab?() }))
+            items.append(.info("正在抓取当前会话，暂不可切换 @路径或折叠", "hourglass"))
+        } else {
+            items.append(.action("复制当前会话 @路径", "at", { model.onGrabCurrentChatAsFileRef?() }))
+        }
+        items.append(.action("打开主面板", "menubar.rectangle", { model.onOpenMainPopover?() }))
         let permissionEntries = mapPermissionMenuItems(
             DockPermissionPolicy.moreMenuPermissionItems(for: permissionStatus)
         )
@@ -939,11 +1024,13 @@ struct WeChatCompanionDockView: View {
             items.append(.separator)
             items.append(contentsOf: permissionEntries)
         }
-        items.append(contentsOf: [
-            .separator,
-            .action("折叠胶囊", "chevron.right.circle", { model.isCollapsed = true }),
-            .action("关闭贴窗条", "xmark.circle", { disableDock() }),
-        ])
+        if !model.isGrabbing {
+            items.append(contentsOf: [
+                .separator,
+                .action("折叠胶囊", "chevron.right.circle", { model.isCollapsed = true }),
+                .action("关闭贴窗条", "xmark.circle", { disableDock() }),
+            ])
+        }
         DockMenu.popUp(items)
     }
 
@@ -1015,15 +1102,10 @@ struct WeChatCompanionDockView: View {
     }
 
     private func disableDock() {
+        DockMenu.cancelActiveMenu()
         model.isEnabled = false
         model.onDisableDock?()
     }
-}
-
-/// Tracks whether a drag is in progress across gesture callbacks (only one pill exists).
-@MainActor
-private enum DragState {
-    static var active = false
 }
 
 // MARK: - Pieces

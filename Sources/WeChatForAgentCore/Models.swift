@@ -202,6 +202,18 @@ public struct RedactionOptions: Codable, Equatable, Sendable {
 
     public static let allEnabled = RedactionOptions(enabled: true)
     public static let disabled = RedactionOptions(enabled: false)
+
+    /// Sorted list of redaction category keys enforced by this policy (`[]` when `enabled == false`).
+    public var activeCategoryKeys: [String] {
+        guard enabled else { return [] }
+        var keys: [String] = []
+        if redactAPIKeys { keys.append("api_key") }
+        if redactBankCard { keys.append("bank") }
+        if redactEmail { keys.append("email") }
+        if redactIDCard { keys.append("id_card") }
+        if redactPhone { keys.append("phone") }
+        return keys
+    }
 }
 
 public enum DataSourceOrigin: String, Codable, CaseIterable, Sendable {
@@ -273,6 +285,11 @@ public struct ExportedChatSummary: Identifiable, Codable, Equatable, Sendable {
     public var latestPreview: String?
     public var origin: DataSourceOrigin
     public var externalKey: String?
+    /// Sorted redaction category keys applied when this archive was written (nil on legacy files).
+    public var redactedCategories: [String]?
+    /// Stable opaque session hash computed from the canonical raw chat title so distinct chats
+    /// whose redacted titles collide (e.g. `[EMAIL_1]`) never merge into one file.
+    public var sessionKey: String?
 
     public init(
         title: String,
@@ -286,7 +303,9 @@ public struct ExportedChatSummary: Identifiable, Codable, Equatable, Sendable {
         dateRange: String?,
         latestPreview: String? = nil,
         origin: DataSourceOrigin = .localArchive,
-        externalKey: String? = nil
+        externalKey: String? = nil,
+        redactedCategories: [String]? = nil,
+        sessionKey: String? = nil
     ) {
         self.title = title
         self.fileURL = fileURL
@@ -300,6 +319,20 @@ public struct ExportedChatSummary: Identifiable, Codable, Equatable, Sendable {
         self.latestPreview = latestPreview
         self.origin = origin
         self.externalKey = externalKey
+        self.redactedCategories = redactedCategories
+        self.sessionKey = sessionKey
+    }
+
+    /// Fail-closed check: returns `true` ONLY when this archived file provably satisfies every
+    /// category currently enabled in `options` (never trusting a legacy boolean `redacted: true`
+    /// after the user tightens redaction categories).
+    public func satisfiesRedaction(_ options: RedactionOptions) -> Bool {
+        guard options.enabled else { return true }
+        let required = options.activeCategoryKeys
+        if required.isEmpty { return true }
+        guard let recorded = redactedCategories else { return false }
+        let covered = Set(recorded)
+        return required.allSatisfy { covered.contains($0) }
     }
 }
 

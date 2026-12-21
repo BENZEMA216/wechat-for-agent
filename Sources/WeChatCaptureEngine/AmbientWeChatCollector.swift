@@ -40,6 +40,8 @@ public struct GrabBackfillResult: Sendable {
     public let capturedImageCount: Int
     public let enrichedLinkCount: Int
     public let upgradedOriginalImageCount: Int
+    public let initialEpoch: UInt64
+    public let didActivateWeChat: Bool
 
     public init(
         title: String,
@@ -51,7 +53,9 @@ public struct GrabBackfillResult: Sendable {
         skippedMediaCount: Int = 0,
         capturedImageCount: Int = 0,
         enrichedLinkCount: Int = 0,
-        upgradedOriginalImageCount: Int = 0
+        upgradedOriginalImageCount: Int = 0,
+        initialEpoch: UInt64 = 0,
+        didActivateWeChat: Bool = false
     ) {
         self.title = title
         self.isGroup = isGroup
@@ -63,6 +67,8 @@ public struct GrabBackfillResult: Sendable {
         self.capturedImageCount = capturedImageCount
         self.enrichedLinkCount = enrichedLinkCount
         self.upgradedOriginalImageCount = upgradedOriginalImageCount
+        self.initialEpoch = initialEpoch
+        self.didActivateWeChat = didActivateWeChat
     }
 }
 
@@ -211,8 +217,11 @@ public final class AmbientWeChatCollector: ObservableObject {
     /// and bumps its forget-generation so any in-flight async OCR/backfill cannot resurrect it.
     public func forgetSession(title: String) {
         let slug = TextSanitizer.safeFileSlug(for: title).lowercased()
+        let canonKey = Self.canonicalStitcherKey(forTitle: title)
         forgetGenerationsBySlug[slug, default: 0] &+= 1
+        forgetGenerationsBySlug[canonKey, default: 0] &+= 1
         stitchersBySlug.removeValue(forKey: slug)
+        stitchersBySlug.removeValue(forKey: canonKey)
         lastFrameHashes.removeAll()
     }
 
@@ -321,7 +330,10 @@ public final class AmbientWeChatCollector: ObservableObject {
             if currentWeChatWindowTitle != nil { currentWeChatWindowTitle = nil }
             return
         }
-        guard let win = CaptureBoundary.findWeChatChatWindow(requireFrontmost: true) else { return }
+        guard let win = CaptureBoundary.findWeChatChatWindow(requireFrontmost: true) else {
+            if currentWeChatWindowTitle != nil { currentWeChatWindowTitle = nil }
+            return
+        }
         if let title = Self.meaningfulTitle(win.title), title != currentWeChatWindowTitle {
             currentWeChatWindowTitle = title
         }
@@ -344,7 +356,15 @@ public final class AmbientWeChatCollector: ObservableObject {
         messages: [ChatMessage],
         referenceDate: Date = Date()
     ) -> Bool {
-        let nonGap = messages.filter { !$0.isGapMarker }
+        // Count ONLY the contiguous suffix AFTER the latest gap marker so `15 + gap + 15` is never
+        // mistaken for 30 contiguous messages.
+        let contiguousTail: [ChatMessage]
+        if let lastGapIdx = messages.lastIndex(where: { $0.isGapMarker }) {
+            contiguousTail = Array(messages[(lastGapIdx + 1)...])
+        } else {
+            contiguousTail = messages
+        }
+        let nonGap = contiguousTail.filter { !$0.isGapMarker }
         switch scope {
         case .last30:
             return nonGap.count >= 30
@@ -537,9 +557,18 @@ public final class AmbientWeChatCollector: ObservableObject {
         // bottom-seek & upward backfill so synthetic scroll events actually reach the WeChat chat canvas
         // instead of aborting on Step 1 with `.windowLost`!
         let canSeekBottom = CaptureBoundary.hasAccessibilityPermission()
+        var activatedWeChat = false
         if !initialWin.isFrontmost && canSeekBottom {
             CaptureBoundary.activateWeChat()
-            try? await Task.sleep(nanoseconds: 110_000_000)
+            activatedWeChat = true
+            // Wait up to 220ms polling until WeChat actually becomes frontmost on dual-display setups.
+            for _ in 0..<8 {
+                if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == CaptureBoundary.chatBundleID {
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 30_000_000)
+            }
+            try? await Task.sleep(nanoseconds: 50_000_000)
         }
 
         // Fixed header crop rect anchored from `probeStart` so 1-2px per-frame `detectPaneLeft`/`detectHeaderBottom`
@@ -673,6 +702,7 @@ public final class AmbientWeChatCollector: ObservableObject {
             }
         }
 
+        let initialSlugKey = Self.canonicalStitcherKey(forTitle: targetTitle)
         let targetSlug = TextSanitizer.safeFileSlug(for: targetTitle).lowercased()
         let initialHeaderFp = probeStart.geo.headerFingerprint
 
@@ -818,7 +848,11 @@ public final class AmbientWeChatCollector: ObservableObject {
                                 }
                                 return nil
                             }
-                            Self.cleanupDiscardedSessionCrops(createdPaths: probeStart.frame.newlyCreatedMediaPaths, retainedMessages: [])
+                            let bottomRetained: [ChatMessage] = bottomFrame.frame.bubbles.compactMap { b in
+                                guard let p = b.mediaPath, !p.isEmpty else { return nil }
+                                return ChatMessage(sender: "我", side: .selfUser, text: MediaAttachmentStore.formatImageBubbleText(fileURL: URL(fileURLWithPath: p)))
+                            }
+                            Self.cleanupDiscardedSessionCrops(createdPaths: probeStart.frame.newlyCreatedMediaPaths, retainedMessages: bottomRetained)
                             first = bottomFrame
                             firstHasPlanAMedia = true
                             if bottomFrame.frame.isGroup { isGroup = true }
@@ -984,6 +1018,7 @@ public final class AmbientWeChatCollector: ObservableObject {
                     // Guard against user switching chats mid-scroll (both by title slug and by header-crop hash
                     // for pure-emoji contacts where OCR returns no header text).
                     if !isSameChatFrame(next) {
+                        Self.cleanupDiscardedSessionCrops(createdPaths: next.frame.newlyCreatedMediaPaths, retainedMessages: currentDraft.messages)
                         stopReason = .windowLost
                         break
                     }
@@ -1078,7 +1113,11 @@ public final class AmbientWeChatCollector: ObservableObject {
                             stopReason = .windowLost
                             break
                         }
-                        Self.cleanupDiscardedSessionCrops(createdPaths: sessionCreatedCropPaths, retainedMessages: [])
+                        let recRetained: [ChatMessage] = bottomFrame.frame.bubbles.compactMap { b in
+                            guard let p = b.mediaPath, !p.isEmpty else { return nil }
+                            return ChatMessage(sender: "我", side: .selfUser, text: MediaAttachmentStore.formatImageBubbleText(fileURL: URL(fileURLWithPath: p)))
+                        }
+                        Self.cleanupDiscardedSessionCrops(createdPaths: sessionCreatedCropPaths, retainedMessages: recRetained)
                         sessionCreatedCropPaths = bottomFrame.frame.newlyCreatedMediaPaths
                         if bottomFrame.frame.isGroup { isGroup = true }
                         stitcher.reset()
@@ -1162,8 +1201,9 @@ public final class AmbientWeChatCollector: ObservableObject {
         // Re-read live settings and verify the chat was not deleted/excluded mid-backfill before persisting.
         let liveSettings = settingsProvider()
         let notForgotten = forgetGenerationsBySlug[targetSlug, default: 0] == startForgetGenerations[targetSlug, default: 0]
+            && forgetGenerationsBySlug[initialSlugKey, default: 0] == startForgetGenerations[initialSlugKey, default: 0]
         if !usedFallbackTitle && notForgotten {
-            stitchersBySlug[targetSlug] = stitcher
+            stitchersBySlug[initialSlugKey] = stitcher
         }
         if !usedFallbackTitle, notForgotten, !currentDraft.messages.isEmpty, liveSettings.allowsAmbientCapture(forTitle: targetTitle) {
             let coord = coordinator
@@ -1190,7 +1230,9 @@ public final class AmbientWeChatCollector: ObservableObject {
             skippedMediaCount: totalSkippedMedia,
             capturedImageCount: capturedImageCount,
             enrichedLinkCount: totalEnrichedLinks,
-            upgradedOriginalImageCount: totalUpgradedOrigImages
+            upgradedOriginalImageCount: totalUpgradedOrigImages,
+            initialEpoch: initialEpoch,
+            didActivateWeChat: activatedWeChat
         )
     }
 
@@ -1304,16 +1346,22 @@ public final class AmbientWeChatCollector: ObservableObject {
         return (title: frame.title, messages: draft.messages, newlyAdded: added)
     }
 
+    private static func canonicalStitcherKey(forTitle title: String) -> String {
+        let norm = TextSanitizer.normalizeTitle(title)
+        let canon = norm.isEmpty ? TextSanitizer.singleLine(title) : norm
+        return TextSanitizer.sha256Prefix(canon, length: 16)
+    }
+
     private func sessionStitcher(forTitle title: String) -> TimelineStitcher {
-        let slug = TextSanitizer.safeFileSlug(for: title).lowercased()
-        if let existing = stitchersBySlug[slug] {
+        let key = Self.canonicalStitcherKey(forTitle: title)
+        if let existing = stitchersBySlug[key] {
             return existing
         }
         if stitchersBySlug.count >= 40 {
             stitchersBySlug.removeAll(keepingCapacity: true)
         }
         let created = TimelineStitcher()
-        stitchersBySlug[slug] = created
+        stitchersBySlug[key] = created
         return created
     }
 
@@ -1556,16 +1604,28 @@ public final class AmbientWeChatCollector: ObservableObject {
             statusSummary = "已暂停无感收录"
             return
         }
-        let hasScreen = CaptureBoundary.hasScreenCapturePermission()
-        let hasAX = CaptureBoundary.hasAccessibilityPermission()
-        if !hasScreen && !hasAX {
-            statusSummary = "请开启「屏幕录制」权限以启用自动收录"
+        if !s.ambientOCREnabled && !s.ambientNotifEnabled {
+            statusSummary = "未启用任何后台收录项（可在设置开启）"
             return
         }
-        if isWeChatFrontmost && hasScreen && s.ambientOCREnabled {
+        let hasScreen = CaptureBoundary.hasScreenCapturePermission()
+        let hasAX = CaptureBoundary.hasAccessibilityPermission()
+        let ocrReady = s.ambientOCREnabled && hasScreen
+        let notifReady = s.ambientNotifEnabled && hasAX
+        if !ocrReady && !notifReady {
+            if s.ambientOCREnabled && !hasScreen {
+                statusSummary = "请开启「屏幕录制」权限以启用自动收录"
+            } else {
+                statusSummary = "请开启「辅助功能」权限以启用通知收录"
+            }
+            return
+        }
+        if isWeChatFrontmost && ocrReady {
             statusSummary = "正在无感收录当前微信浏览…"
-        } else if hasAX && s.ambientNotifEnabled {
+        } else if ocrReady && notifReady {
             statusSummary = "后台无感待命中（浏览 + 通知自动攒）"
+        } else if notifReady {
+            statusSummary = "已开启微信通知横幅自动收录"
         } else {
             statusSummary = "已开启微信浏览自动收录（开辅助功能可同步攒通知）"
         }

@@ -1,0 +1,393 @@
+import AppKit
+import CoreGraphics
+import XCTest
+@testable import WeChatCaptureEngine
+@testable import WeChatForAgentCore
+
+final class CodexRegressionAuditTests: XCTestCase {
+
+    private func makeTempDir() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wfa-codex-qa-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    // MARK: 1. Corrupt settings remain fail-closed across consecutive loads / sibling processes
+
+    func testSettingsStoreCorruptConfigRemainsFailClosedAcrossConsecutiveLoads() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let settingsURL = dir.appendingPathComponent("settings.json")
+        try Data("{corrupt json!!!".utf8).write(to: settingsURL)
+
+        let store1 = SettingsStore(fileURL: settingsURL)
+        let first = store1.load()
+        XCTAssertTrue(first.defaultRedaction.enabled)
+        XCTAssertFalse(first.ambientEnabled)
+        XCTAssertFalse(first.clipboardAutoWatchEnabled)
+
+        // Second process / second launch MUST remain strictly fail-closed!
+        let store2 = SettingsStore(fileURL: settingsURL)
+        let second = store2.load()
+        XCTAssertTrue(second.defaultRedaction.enabled)
+        XCTAssertFalse(second.ambientEnabled)
+        XCTAssertFalse(second.clipboardAutoWatchEnabled)
+
+        // Even if the persisted fail-closed settings.json were removed while sentinel exists, stay fail-closed.
+        try? FileManager.default.removeItem(at: settingsURL)
+        let third = SettingsStore(fileURL: settingsURL).load()
+        XCTAssertTrue(third.defaultRedaction.enabled)
+        XCTAssertFalse(third.ambientEnabled)
+
+        // Explicit save clears the corrupt sentinel and restores user's chosen config.
+        var recovered = AppSettings()
+        recovered.ambientEnabled = true
+        try store1.save(recovered)
+        XCTAssertTrue(SettingsStore(fileURL: settingsURL).load().ambientEnabled)
+    }
+
+    // MARK: 2. Malformed bullet markers never crash Swift Range across listing / reading / searching
+
+    func testMalformedSenderMarkerNeverCrashesParsingOrRepositorySearch() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let chatsDir = dir.appendingPathComponent("chats", isDirectory: true)
+        try FileManager.default.createDirectory(at: chatsDir, withIntermediateDirectories: true)
+
+        let badMD = """
+        ---
+        title: "Broken"
+        chat_type: dm
+        source: ambient_ocr
+        ---
+
+        ### 2026-12-22 01:00
+        - **: malformed empty sender with overlapping marker
+        - **:
+        - **Alice**: valid surviving message
+        """
+        let badURL = chatsDir.appendingPathComponent("broken.md")
+        try badMD.write(to: badURL, atomically: true, encoding: .utf8)
+
+        let exporter = MarkdownExporter()
+        let chats = exporter.listExportedChats(in: dir)
+        XCTAssertEqual(chats.count, 1)
+        let latest = exporter.loadLatestMessage(fromArchivedFile: badURL)
+        XCTAssertEqual(latest?.sender, "Alice")
+        XCTAssertEqual(latest?.text, "valid surviving message")
+
+        let draft = exporter.loadDraft(fromArchivedFile: badURL)
+        XCTAssertEqual(draft?.messages.count, 1)
+        XCTAssertEqual(draft?.messages.first?.text, "valid surviving message")
+
+        var settings = AppSettings()
+        settings.exportDirectoryPath = dir.path
+        settings.rawMemoryHubEnabled = false
+        let repo = UnifiedWeChatRepository()
+        let hits = repo.search(query: "surviving", settings: settings)
+        XCTAssertEqual(hits.count, 1)
+    }
+
+    // MARK: 3. Distinct redacted email titles never merge into one file; exact lookup never substring-matches
+
+    func testDistinctRedactedTitlesStayIsolatedAndExactLookupRejectsSubstrings() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let exporter = MarkdownExporter()
+
+        let draftA = ChatSessionDraft(
+            title: "alice@example.com",
+            isGroup: false,
+            source: .ambientOCR,
+            messages: [ChatMessage(sender: "Alice", side: .peer, text: "来自 A 的消息", timeLabel: "2026-12-22 01:00")]
+        )
+        let draftB = ChatSessionDraft(
+            title: "bob@example.com",
+            isGroup: false,
+            source: .ambientOCR,
+            messages: [ChatMessage(sender: "Bob", side: .peer, text: "来自 B 的消息", timeLabel: "2026-12-22 01:05")]
+        )
+
+        let resA = try exporter.export(draft: draftA, to: dir, redaction: .allEnabled, mergeExisting: true)
+        let resB = try exporter.export(draft: draftB, to: dir, redaction: .allEnabled, mergeExisting: true)
+
+        XCTAssertNotEqual(resA.summary.fileURL.path, resB.summary.fileURL.path, "Two distinct redacted email chats MUST NOT collapse into one file")
+        XCTAssertNotEqual(resA.summary.sessionKey, resB.summary.sessionKey)
+        XCTAssertEqual(resA.summary.messageCount, 1)
+        XCTAssertEqual(resB.summary.messageCount, 1)
+
+        // Exact lookup must never match `"项目"` against `"项目组"`
+        _ = try exporter.export(
+            draft: ChatSessionDraft(
+                title: "项目组",
+                isGroup: true,
+                source: .ambientOCR,
+                messages: [ChatMessage(sender: "Carol", side: .peer, text: "讨论排期", timeLabel: "2026-12-22 01:10")]
+            ),
+            to: dir,
+            redaction: .disabled,
+            mergeExisting: true
+        )
+        var settings = AppSettings()
+        settings.exportDirectoryPath = dir.path
+        settings.rawMemoryHubEnabled = false
+        let repo = UnifiedWeChatRepository()
+        XCTAssertNil(repo.findSessionExact(matchingTitle: "项目", settings: settings))
+        XCTAssertEqual(repo.findSessionExact(matchingTitle: "项目组", settings: settings)?.title, "项目组")
+    }
+
+    // MARK: 4. Date scopes (.today / .last7Days) return empty instead of stale fallback
+
+    func testDateScopesNeverFallBackToStaleHistory() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let oldMsgs = [
+            ChatMessage(sender: "Alice", side: .peer, text: "十天前的旧记录", timeLabel: "2026-12-01 10:00"),
+            ChatMessage(sender: "我", side: .selfUser, text: "无时间戳的老消息", timeLabel: nil),
+        ]
+        var comps = DateComponents()
+        comps.year = 2026; comps.month = 12; comps.day = 22; comps.hour = 12; comps.minute = 0
+        let refDate = Calendar.current.date(from: comps)!
+
+        XCTAssertTrue(MarkdownExporter.filterMessagesByScope(.today, messages: oldMsgs, referenceDate: refDate).isEmpty)
+        XCTAssertTrue(MarkdownExporter.filterMessagesByScope(.last7Days, messages: oldMsgs, referenceDate: refDate).isEmpty)
+
+        let exporter = MarkdownExporter()
+        let res = try exporter.export(
+            draft: ChatSessionDraft(title: "旧项目群", isGroup: true, source: .ambientOCR, messages: oldMsgs),
+            to: dir,
+            redaction: .disabled,
+            mergeExisting: true
+        )
+        var settings = AppSettings()
+        settings.exportDirectoryPath = dir.path
+        settings.rawMemoryHubEnabled = false
+        let repo = UnifiedWeChatRepository()
+        XCTAssertTrue(repo.loadMessages(for: res.summary, settings: settings, scope: .today).isEmpty)
+        XCTAssertTrue(repo.loadMessages(for: res.summary, settings: settings, scope: .last7Days).isEmpty)
+    }
+
+    // MARK: 5. Tightening redaction categories invalidates reuse of partially redacted archive
+
+    func testRedactionCategoryUpgradeRejectsReuseOfPartiallyRedactedFile() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let exporter = MarkdownExporter()
+
+        let phoneOnly = RedactionOptions(
+            enabled: true,
+            redactPhone: true,
+            redactEmail: false,
+            redactIDCard: false,
+            redactBankCard: false,
+            redactAPIKeys: false
+        )
+        let draft = ChatSessionDraft(
+            title: "客户沟通",
+            isGroup: false,
+            source: .ambientOCR,
+            messages: [ChatMessage(sender: "Alice", side: .peer, text: "电话 13800138000 邮箱 test@example.com", timeLabel: "2026-12-22 01:00")]
+        )
+        let res = try exporter.export(draft: draft, to: dir, redaction: phoneOnly, mergeExisting: true)
+        let reloaded = try XCTUnwrap(exporter.listExportedChats(in: dir).first)
+
+        XCTAssertTrue(res.summary.satisfiesRedaction(phoneOnly))
+        XCTAssertTrue(reloaded.satisfiesRedaction(phoneOnly))
+        XCTAssertFalse(reloaded.satisfiesRedaction(.allEnabled), "Archive redacted for phone-only MUST NOT satisfy email redaction")
+    }
+
+    // MARK: 6. Merge preserves distinct timestamps, Step 5 anchor order, conflicting URLs & gap boundaries
+
+    func testMergeInvariantsTimestampsAnchorsURLsAndGaps() throws {
+        // 1) Distinct comparable timestamps with identical reply text stay distinct & ordered
+        let existing = [
+            ChatMessage(sender: "Alice", side: .peer, text: "收到", timeLabel: "2026-12-22 10:00"),
+        ]
+        let incoming = [
+            ChatMessage(sender: "Alice", side: .peer, text: "收到", timeLabel: "2026-12-22 11:00"),
+        ]
+        let merged = MarkdownExporter.mergeChronologicalMessages(stored: existing, fresh: incoming, redaction: .disabled)
+        XCTAssertEqual(merged.count, 2)
+        XCTAssertEqual(merged.map(\.timeLabel), ["2026-12-22 10:00", "2026-12-22 11:00"])
+
+        // 2) Step 5 unstamped message sandwiched between matched anchors A and B lands between A and B!
+        let storedABC = [
+            ChatMessage(sender: "Alice", side: .peer, text: "第一条锚点消息内容", timeLabel: "2026-12-22 10:00"),
+            ChatMessage(sender: "Bob", side: .peer, text: "第二条锚点消息内容", timeLabel: "2026-12-22 10:05"),
+            ChatMessage(sender: "Carol", side: .peer, text: "第三条锚点消息内容", timeLabel: "2026-12-22 10:10"),
+        ]
+        let incomingWithMid = [
+            ChatMessage(sender: "Alice", side: .peer, text: "第一条锚点消息内容", timeLabel: "2026-12-22 10:00"),
+            ChatMessage(sender: "Dave", side: .peer, text: "中间插入的无时间消息", timeLabel: nil),
+            ChatMessage(sender: "Bob", side: .peer, text: "第二条锚点消息内容", timeLabel: "2026-12-22 10:05"),
+        ]
+        let placed = MarkdownExporter.mergeChronologicalMessages(stored: storedABC, fresh: incomingWithMid, redaction: .disabled)
+        XCTAssertEqual(
+            placed.map(\.text),
+            ["第一条锚点消息内容", "中间插入的无时间消息", "第二条锚点消息内容", "第三条锚点消息内容"]
+        )
+
+        // 3) Conflicting sharedURLs on same-title cards must NEVER merge into one!
+        let cardA = ChatMessage(sender: "Alice", side: .peer, text: "每周精选文章\nhttps://a.example.com/1", timeLabel: "2026-12-22 10:00", sharedURL: "https://a.example.com/1")
+        let cardB = ChatMessage(sender: "Alice", side: .peer, text: "每周精选文章\nhttps://b.example.com/2", timeLabel: "2026-12-22 10:00", sharedURL: "https://b.example.com/2")
+        let cardMerged = MarkdownExporter.mergeChronologicalMessages(stored: [cardA], fresh: [cardB], redaction: .disabled)
+        XCTAssertEqual(cardMerged.count, 2)
+        XCTAssertEqual(Set(cardMerged.compactMap(\.sharedURL)), ["https://a.example.com/1", "https://b.example.com/2"])
+
+        // 4) Gap marker breaks contiguous scope satisfaction: 15 + gap + 15 != 30 contiguous!
+        var split30: [ChatMessage] = (1...15).map { ChatMessage(sender: "Alice", side: .peer, text: "早段消息_\($0)") }
+        split30.append(ChatMessage(sender: "系统", side: .system, text: "省略部分消息", isGapMarker: true))
+        split30.append(contentsOf: (16...30).map { ChatMessage(sender: "Alice", side: .peer, text: "晚段消息_\($0)") })
+        XCTAssertFalse(AmbientWeChatCollector.isScopeSatisfied(scope: .last30, messages: split30))
+    }
+
+    // MARK: 7. UnifiedWeChatRepository preserves same-batch repeats, distinct senders & leading nil-time order
+
+    func testRepositoryPreservesSameBatchRepeatsSendersAndLeadingUnstampedOrder() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let exporter = MarkdownExporter()
+        let msgs = [
+            ChatMessage(sender: "Alice", side: .peer, text: "先发一条无时间开场白", timeLabel: nil),
+            ChatMessage(sender: "Alice", side: .peer, text: "收到", timeLabel: "2026-12-22 01:00"),
+            ChatMessage(sender: "Alice", side: .peer, text: "收到", timeLabel: "2026-12-22 01:00"),
+            ChatMessage(sender: "Bob", side: .peer, text: "收到", timeLabel: "2026-12-22 01:00"),
+        ]
+        let res = try exporter.export(
+            draft: ChatSessionDraft(title: "测试群", isGroup: true, source: .ambientOCR, messages: msgs),
+            to: dir,
+            redaction: .disabled,
+            mergeExisting: true
+        )
+        var settings = AppSettings()
+        settings.exportDirectoryPath = dir.path
+        settings.rawMemoryHubEnabled = false
+        let repo = UnifiedWeChatRepository()
+
+        let all = repo.loadMessages(for: res.summary, settings: settings, scope: .all)
+        XCTAssertEqual(all.count, 4, "Same-source repeated replies and distinct senders must all be preserved")
+        let last1 = repo.loadMessages(for: res.summary, settings: settings, scope: .all, limit: 1)
+        XCTAssertEqual(last1.first?.sender, "Bob")
+        XCTAssertEqual(last1.first?.text, "收到")
+
+        let hits = repo.search(query: "收到", settings: settings)
+        XCTAssertEqual(Set(hits.map(\.match.sender)), ["Alice", "Bob"])
+    }
+
+    // MARK: 8. Color-aware shift-tolerant header fingerprint rejects empty & separates subtle emojis
+
+    func testHeaderFingerprintRejectsEmptyAndSeparatesSubtleEmojisWithShiftTolerance() throws {
+        XCTAssertFalse(WeChatFrameRecognizer.headerFingerprintsMatch([], []))
+
+        func renderHeader(emoji: String, width: Int, height: Int, xOffset: CGFloat = 0) -> CGImage {
+            let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: width,
+                pixelsHigh: height,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: width * 4,
+                bitsPerPixel: 32
+            )!
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+            NSColor(calibratedWhite: 0.12, alpha: 1).setFill()
+            NSRect(x: 0, y: 0, width: width, height: height).fill()
+            let scale = CGFloat(width) / 1440.0
+            let fontSize = 18.0 * scale
+            let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: fontSize)]
+            // Draw emoji inside WeChat's real top header bar (top ~6.5% of window height, left of chat pane).
+            let drawX = CGFloat(width) * 0.27 + xOffset * scale
+            let drawY = CGFloat(height) - 44.0 * scale
+            NSAttributedString(string: emoji, attributes: attrs).draw(at: NSPoint(x: drawX, y: drawY))
+            NSGraphicsContext.restoreGraphicsState()
+            return rep.cgImage!
+        }
+
+        let rec = WeChatFrameRecognizer()
+        for (w, h) in [(1440, 900), (2880, 1800)] {
+            let imgSmile = renderHeader(emoji: "🙂", width: w, height: h, xOffset: 0)
+            let imgSmileShifted = renderHeader(emoji: "🙂", width: w, height: h, xOffset: 2)
+            let imgWink = renderHeader(emoji: "😉", width: w, height: h, xOffset: 0)
+
+            let fpSmile = rec.computeHeaderFingerprint(cgImage: imgSmile, paneLeft: 0.25, paneRight: 1.0, headerBottom: 0.075)
+            let fpSmileShifted = rec.computeHeaderFingerprint(cgImage: imgSmileShifted, paneLeft: 0.25, paneRight: 1.0, headerBottom: 0.075)
+            let fpWink = rec.computeHeaderFingerprint(cgImage: imgWink, paneLeft: 0.25, paneRight: 1.0, headerBottom: 0.075)
+
+            XCTAssertEqual(fpSmile.first, 1, "Foreground emoji bbox must be detected at \(w)x\(h)")
+            XCTAssertTrue(WeChatFrameRecognizer.headerFingerprintsMatch(fpSmile, fpSmileShifted), "2pt horizontal jitter on same emoji must match at \(w)x\(h)")
+            XCTAssertFalse(WeChatFrameRecognizer.headerFingerprintsMatch(fpSmile, fpWink), "Subtle emoji switch 🙂 -> 😉 must be detected at \(w)x\(h)")
+        }
+    }
+
+    // MARK: 9. Late-callback quarantine & cancelled buffered await
+
+    @MainActor
+    func testRichMediaLateCallbackQuarantineAndCancelledBuffer() async {
+        let receiver = RichMediaLinkReceiver()
+        let token = receiver.armCaptureWindow()
+        receiver.handleIncomingURLs([URL(string: "https://example.com/card-a")!])
+        // Cancelled caller MUST NOT consume the buffered URL
+        let cancelled = await receiver.awaitArmedURL(token: token, timeoutNanoseconds: 200_000_000, shouldCancel: { true })
+        XCTAssertNil(cancelled)
+
+        receiver.suppressManualDelivery(forNanoseconds: 500_000_000)
+        XCTAssertTrue(receiver.isInLateCallbackQuarantine)
+    }
+
+    // MARK: 10. Stale epoch rejection, attachment path PII redaction, and INDEX.md self-heal
+
+    func testStaleEpochRejectionAttachmentRedactionAndIndexSelfHeal() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let coord = ArchiveCoordinator()
+        let draft = ChatSessionDraft(
+            title: "研发讨论",
+            isGroup: true,
+            source: .ambientOCR,
+            messages: [ChatMessage(sender: "Alice", side: .peer, text: "同步进度", timeLabel: "2026-12-22 01:00")]
+        )
+        let ep = await coord.currentEpoch(forTitle: draft.title)
+        _ = await coord.invalidate(title: draft.title)
+        do {
+            _ = try await coord.exportExplicit(
+                draft: draft,
+                to: dir,
+                redaction: .disabled,
+                mergeExisting: true,
+                pushRawMemory: false,
+                rawMemoryEndpoint: "",
+                expectedEpoch: ep
+            )
+            XCTFail("Expected staleSessionEpoch error")
+        } catch {
+            // Expected
+        }
+
+        // INDEX.md self-heal when missing on identical re-export
+        let exporter = MarkdownExporter()
+        _ = try exporter.export(draft: draft, to: dir, redaction: .disabled, mergeExisting: true)
+        let indexURL = dir.appendingPathComponent("INDEX.md")
+        try FileManager.default.removeItem(at: indexURL)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: indexURL.path))
+        _ = try exporter.export(draft: draft, to: dir, redaction: .disabled, mergeExisting: true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: indexURL.path), "Missing INDEX.md must self-heal on re-export")
+
+        // Attachment path containing phone PII must be masked when redaction is enabled
+        let piiAttachment = dir.appendingPathComponent("report_13800138000.pdf")
+        let bundle = CodexDeliveryHelper.formatClipboardBundle(
+            title: "客户沟通",
+            messages: [ChatMessage(sender: "Alice", side: .peer, text: "见附件")],
+            attachments: [piiAttachment],
+            redaction: .allEnabled
+        )
+        XCTAssertFalse(bundle.text.contains("13800138000"), "Redacted bundle must not leak PII inside attachment filenames")
+    }
+}

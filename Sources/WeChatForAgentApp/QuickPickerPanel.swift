@@ -7,6 +7,9 @@ import WeChatForAgentCore
 final class QuickPickerModel: ObservableObject {
     @Published var query: String = ""
     @Published var selectedIndex: Int = 0
+    /// Stable identity of the currently highlighted session so background list refreshes that reorder
+    /// sessions NEVER silently change which chat pressing Return copies.
+    @Published var selectedChatID: String? = nil
     /// Bumped on every `reset()` so the reused picker panel re-focuses its search field on each open.
     @Published var focusTrigger: Int = 0
 
@@ -21,6 +24,34 @@ final class QuickPickerModel: ObservableObject {
     }
 
     @discardableResult
+    func syncSelection(in matches: [ExportedChatSummary]) -> Int {
+        guard !matches.isEmpty else {
+            selectedIndex = 0
+            selectedChatID = nil
+            return 0
+        }
+        if let id = selectedChatID, let foundIdx = matches.firstIndex(where: { $0.id == id }) {
+            if selectedIndex != foundIdx { selectedIndex = foundIdx }
+            return foundIdx
+        }
+        let clamped = QuickPickerSelectionPolicy.clampedIndex(selectedIndex, matchCount: matches.count)
+        selectedIndex = clamped
+        selectedChatID = matches[clamped].id
+        return clamped
+    }
+
+    func select(index: Int, in matches: [ExportedChatSummary]) {
+        guard !matches.isEmpty else {
+            selectedIndex = 0
+            selectedChatID = nil
+            return
+        }
+        let clamped = QuickPickerSelectionPolicy.clampedIndex(index, matchCount: matches.count)
+        selectedIndex = clamped
+        selectedChatID = matches[clamped].id
+    }
+
+    @discardableResult
     func clampSelectedIndex(matchCount: Int) -> Int {
         let clamped = QuickPickerSelectionPolicy.clampedIndex(selectedIndex, matchCount: matchCount)
         if selectedIndex != clamped {
@@ -32,6 +63,7 @@ final class QuickPickerModel: ObservableObject {
     func reset() {
         query = ""
         selectedIndex = 0
+        selectedChatID = nil
         focusTrigger &+= 1
     }
 }
@@ -166,12 +198,16 @@ final class QuickPickerPanel: NSPanel {
             case 126: // Up Arrow
                 self.onKeyAction?(.moveUp)
                 return nil
-            case 48: // Tab
-                self.onKeyAction?(.cycleScope)
-                return nil
+            case 48: // Tab (ignore Shift+Tab so reverse focus navigation isn't hijacked)
+                let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                if mods.isDisjoint(with: [.shift, .command, .option, .control]) {
+                    self.onKeyAction?(.cycleScope)
+                    return nil
+                }
+                return event
             case 36, 76: // Return / Enter
-                let asRef = event.modifierFlags.contains(.command)
-                self.onKeyAction?(.confirm(asFileRef: asRef))
+                let cmdHeld = event.modifierFlags.contains(.command)
+                self.onKeyAction?(.confirm(asFileRef: cmdHeld))
                 return nil
             default:
                 return event
@@ -200,13 +236,27 @@ final class QuickPickerPanel: NSPanel {
 
 struct QuickPickerView: View {
     @ObservedObject var state: AppState
+    @ObservedObject var collector: AmbientWeChatCollector
     @ObservedObject var model: QuickPickerModel
     let onPickAndCopy: (ExportedChatSummary, CopyMessageScope, Bool) -> Void
 
     @FocusState private var searchFocused: Bool
 
+    private static let emerald = Color(red: 0.05, green: 0.49, blue: 0.28)
+
     private var matches: [ExportedChatSummary] {
         model.filteredChats(from: state.exportedChats)
+    }
+
+    private var defaultPrefersFileRef: Bool {
+        state.settings.clipboardOutputMode == .codexFileRef
+    }
+
+    private var collectorOperational: Bool {
+        guard state.settings.ambientEnabled, collector.isRunning else { return false }
+        let ocrOK = state.settings.ambientOCREnabled && state.hasScreenRecordingPermission
+        let notifOK = state.settings.ambientNotifEnabled && state.hasAccessibilityPermission
+        return ocrOK || notifOK
     }
 
     var body: some View {
@@ -223,7 +273,8 @@ struct QuickPickerView: View {
                     .frame(minWidth: 120)
                     .focused($searchFocused)
                     .onChange(of: model.query) { _, _ in
-                        model.selectedIndex = 0
+                        model.selectedChatID = nil
+                        model.select(index: 0, in: matches)
                     }
 
                 HStack(spacing: 3) {
@@ -237,12 +288,14 @@ struct QuickPickerView: View {
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 3.5)
                                 .background(
-                                    active ? Color(red: 0.07, green: 0.65, blue: 0.40) : Color.primary.opacity(0.07),
+                                    active ? Self.emerald : Color.primary.opacity(0.07),
                                     in: Capsule()
                                 )
                                 .foregroundStyle(active ? .white : .secondary)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("复制范围 \(scope.displayLabel)")
+                        .accessibilityAddTraits(active ? .isSelected : [])
                     }
                 }
                 .fixedSize(horizontal: true, vertical: false)
@@ -299,9 +352,9 @@ struct QuickPickerView: View {
             HStack(spacing: 14) {
                 HStack(spacing: 5) {
                     Circle()
-                        .fill(state.collector.isRunning ? Color.green : Color.orange)
+                        .fill(collectorOperational ? Color.green : Color.orange)
                         .frame(width: 7, height: 7)
-                    Text(state.collector.statusSummary)
+                    Text(collector.statusSummary)
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -310,8 +363,8 @@ struct QuickPickerView: View {
                 Spacer()
 
                 HStack(spacing: 9) {
-                    shortcutHint("↵", "复制正文")
-                    shortcutHint("⌘↵", "复制 @路径")
+                    shortcutHint("↵", defaultPrefersFileRef ? "复制 @路径" : "复制正文")
+                    shortcutHint("⌘↵", defaultPrefersFileRef ? "复制正文" : "复制 @路径")
                     shortcutHint("Tab", "切条数")
                     Text("仅复制不切窗")
                         .font(.system(size: 10))
@@ -329,11 +382,11 @@ struct QuickPickerView: View {
                 .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.9)
         )
         .onAppear {
-            model.clampSelectedIndex(matchCount: matches.count)
+            model.syncSelection(in: matches)
             focusSearchFieldSoon()
         }
-        .onChange(of: matches.count) { _, newCount in
-            model.clampSelectedIndex(matchCount: newCount)
+        .onChange(of: matches.map(\.id)) { _, _ in
+            model.syncSelection(in: matches)
         }
         .onChange(of: model.focusTrigger) { _, _ in
             focusSearchFieldSoon()
@@ -396,7 +449,7 @@ struct QuickPickerView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .background(
-            isSelected ? Color(red: 0.07, green: 0.62, blue: 0.39) : Color.clear,
+            isSelected ? Self.emerald : Color.clear,
             in: RoundedRectangle(cornerRadius: 9, style: .continuous)
         )
         .contentShape(Rectangle())

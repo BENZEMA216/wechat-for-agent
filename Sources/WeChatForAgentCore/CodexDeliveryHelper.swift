@@ -170,8 +170,19 @@ public struct CodexDeliveryHelper: Sendable {
         if !attachments.isEmpty {
             lines.append("")
             lines.append("[附件]")
+            let pathRedactor = PrivacyRedactor()
             for attachmentURL in attachments {
                 let ref = codexReference(for: attachmentURL, homeDirectoryPath: homeDirectoryPath)
+                if redaction.enabled {
+                    let (redactedRef, pathStats) = pathRedactor.redactText(ref, options: redaction)
+                    if pathStats.total > 0 {
+                        let ext = attachmentURL.pathExtension
+                        let extLabel = ext.isEmpty ? "" : ".\(ext)"
+                        let baseName = redactedRef.split(separator: "/").last.map(String.init) ?? "redacted"
+                        lines.append("- [已脱敏附件路径\(extLabel)] (\(baseName))")
+                        continue
+                    }
+                }
                 lines.append("- \(ref)")
             }
         }

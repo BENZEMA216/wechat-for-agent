@@ -5,8 +5,9 @@ import WeChatCaptureEngine
 import WeChatForAgentCore
 
 private enum Palette {
-    static let green = Color(red: 0.07, green: 0.65, blue: 0.40)
-    static let greenDeep = Color(red: 0.06, green: 0.56, blue: 0.34)
+    /// High-contrast emerald (~5.2:1 WCAG AA contrast with white text across Light & Dark Mode).
+    static let green = Color(red: 0.05, green: 0.49, blue: 0.28)
+    static let greenDeep = Color(red: 0.04, green: 0.42, blue: 0.24)
 }
 
 struct MainPopoverView: View {
@@ -23,12 +24,16 @@ struct MainPopoverView: View {
             headerBar
             Divider().opacity(0.5)
 
+            // Pinned above ScrollView so bottom-of-list deletions & footer Skill installs are ALWAYS visible.
+            if let msg = state.toastMessage {
+                toastBanner(msg, isError: state.toastIsError)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                Divider().opacity(0.4)
+            }
+
             ScrollView {
                 VStack(spacing: 11) {
-                    if let msg = state.toastMessage {
-                        toastBanner(msg, isError: state.toastIsError)
-                    }
-
                     if state.hasBasketItems {
                         basketBanner
                     }
@@ -332,29 +337,51 @@ struct MainPopoverView: View {
 
             HStack(spacing: 10) {
                 Circle()
-                    .fill(companionDotColor)
+                    .fill(state.settings.companionDockEnabled ? Color.green : Color.secondary)
                     .frame(width: 8, height: 8)
                 VStack(alignment: .leading, spacing: 1.5) {
-                    Text("轻场景 · ⌘C 秒捕 + 贴窗悬浮条")
+                    Text("微信贴窗悬浮条")
                         .font(.system(size: 12.5, weight: .semibold))
-                    Text(companionSubtitle)
+                    Text(state.settings.companionDockEnabled ? "微信前台自动停靠右上角，一键复制" : "已隐藏贴窗条")
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
                 Spacer()
                 Toggle("", isOn: Binding(
-                    get: { state.settings.companionDockEnabled && state.settings.clipboardAutoWatchEnabled },
-                    set: { enabled in
-                        var next = state.settings
-                        next.companionDockEnabled = enabled
-                        next.clipboardAutoWatchEnabled = enabled
-                        state.saveSettings(next, refreshChats: false)
-                    }
+                    get: { state.settings.companionDockEnabled },
+                    set: { state.setCompanionDockEnabled($0) }
                 ))
                 .toggleStyle(.switch)
                 .labelsHidden()
                 .controlSize(.small)
+                .accessibilityLabel("微信贴窗悬浮条")
+                .help("在微信窗口右上角显示一键复制悬浮条")
+            }
+
+            Divider().opacity(0.45)
+
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(state.settings.clipboardAutoWatchEnabled ? Color.green : Color.secondary)
+                    .frame(width: 8, height: 8)
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text("零权限 · ⌘C 自动收入发送篮")
+                        .font(.system(size: 12.5, weight: .semibold))
+                    Text(state.settings.clipboardAutoWatchEnabled ? "微信里多选消息按 ⌘C 自动汇入发送篮" : "已关闭剪贴板自动收入")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Toggle("", isOn: Binding(
+                    get: { state.settings.clipboardAutoWatchEnabled },
+                    set: { state.setClipboardAutoWatchEnabled($0) }
+                ))
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .controlSize(.small)
+                .accessibilityLabel("⌘C 自动收入发送篮")
                 .help("零权限：在微信里多选消息按 ⌘C 即收入发送篮")
             }
 
@@ -390,6 +417,7 @@ struct MainPopoverView: View {
                 .toggleStyle(.switch)
                 .labelsHidden()
                 .controlSize(.small)
+                .accessibilityLabel("后台浏览与通知收录")
             }
 
             switch popoverPermissionBannerMode {
@@ -469,10 +497,6 @@ struct MainPopoverView: View {
         )
     }
 
-    private var companionDotColor: Color {
-        (state.settings.companionDockEnabled || state.settings.clipboardAutoWatchEnabled) ? .green : .secondary
-    }
-
     private var shareSlotDotColor: Color {
         let statuses = state.shareSlotStatuses
         if statuses.isEmpty { return .secondary }
@@ -495,18 +519,11 @@ struct MainPopoverView: View {
         return "已启用 \(enabled.count)/\(statuses.count)：" + enabled.map(\.shortName).joined(separator: " / ")
     }
 
-    private var companionSubtitle: String {
-        switch (state.settings.companionDockEnabled, state.settings.clipboardAutoWatchEnabled) {
-        case (true, true): return "零权限已就绪 · 微信里多选消息按 ⌘C 即收入"
-        case (true, false): return "贴窗条已开 · ⌘C 自动收入已关闭"
-        case (false, true): return "⌘C 自动收入已开 · 贴窗条已隐藏"
-        case (false, false): return "已关闭"
-        }
-    }
-
     private var ambientDotColor: Color {
         if !state.settings.ambientEnabled { return .secondary }
-        if !state.hasScreenRecordingPermission && !state.hasAccessibilityPermission { return .orange }
+        let ocrReady = state.settings.ambientOCREnabled && state.hasScreenRecordingPermission
+        let notifReady = state.settings.ambientNotifEnabled && state.hasAccessibilityPermission
+        if !ocrReady && !notifReady { return .orange }
         return .green
     }
 
@@ -541,23 +558,32 @@ struct MainPopoverView: View {
     // MARK: - Scope & Redaction
 
     private var scopeAndPrivacyRow: some View {
-        HStack(spacing: 8) {
-            Picker("", selection: Binding(
-                get: { state.settings.quickCopyScope },
-                set: { scope in
-                    state.setQuickCopyScope(scope)
-                }
-            )) {
+        HStack(spacing: 6) {
+            HStack(spacing: 3) {
                 ForEach(CopyMessageScope.allCases) { scope in
-                    Text(scope.compactLabel).tag(scope)
+                    let active = state.settings.quickCopyScope == scope
+                    Button {
+                        state.setQuickCopyScope(scope)
+                    } label: {
+                        Text(scope.compactLabel)
+                            .font(.system(size: 10.5, weight: active ? .semibold : .medium))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
+                            .background(
+                                active ? Palette.green : Color.primary.opacity(0.065),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(active ? Color.white : Color.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("复制范围 \(scope.displayLabel)")
+                    .accessibilityAddTraits(active ? .isSelected : [])
                 }
             }
-            .pickerStyle(.segmented)
-            .controlSize(.small)
-            .labelsHidden()
-            .frame(maxWidth: 292)
 
-            Spacer()
+            Spacer(minLength: 4)
 
             Toggle("脱敏", isOn: Binding(
                 get: { state.settings.defaultRedaction.enabled },
@@ -569,6 +595,7 @@ struct MainPopoverView: View {
             ))
             .toggleStyle(.checkbox)
             .font(.system(size: 11.5))
+            .fixedSize()
             .help("复制和归档时自动将手机号、邮箱、证件号、API Key 替换为占位符")
         }
         .padding(.horizontal, 2)
@@ -590,7 +617,7 @@ struct MainPopoverView: View {
                 }
             }
 
-            if state.exportedChats.count >= 5 {
+            if state.exportedChats.count >= 5 || !state.searchQuery.isEmpty {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 11))
@@ -605,6 +632,7 @@ struct MainPopoverView: View {
                                 .foregroundStyle(.tertiary)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("清空搜索")
                     }
                 }
                 .padding(.horizontal, 8)
@@ -613,7 +641,7 @@ struct MainPopoverView: View {
             }
 
             if state.filteredChats.isEmpty {
-                VStack(spacing: 5) {
+                VStack(spacing: 6) {
                     Text(state.exportedChats.isEmpty ? "还没有可用的微信会话" : "没有匹配的会话")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.secondary)
@@ -621,6 +649,12 @@ struct MainPopoverView: View {
                         Text("在微信里多选消息按 ⌘C，或在设置里挂载 Raw Memory / 导出目录")
                             .font(.system(size: 10.5))
                             .foregroundStyle(.tertiary)
+                    } else if !state.searchQuery.isEmpty {
+                        Button("清空搜索条件") {
+                            state.searchQuery = ""
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
                 }
                 .frame(maxWidth: .infinity)
@@ -703,8 +737,9 @@ struct MainPopoverView: View {
                     Button("预览 / 编辑脱敏…") { state.openPreviewForExistingChat(chat) }
                     Button("在访达中显示") { state.revealFileInFinder(chat.fileURL) }
                     Divider()
-                    Button("屏蔽此会话（不再收录）") { state.excludeChat(chat, alsoDeleteFile: true) }
-                    Button("仅删除记录", role: .destructive) { state.deleteChat(chat) }
+                    Button("屏蔽此会话（保留已存记录）") { state.excludeChat(chat, alsoDeleteFile: false) }
+                    Button("屏蔽并移到废纸篓", role: .destructive) { state.excludeChat(chat, alsoDeleteFile: true) }
+                    Button("移到废纸篓", role: .destructive) { state.deleteChat(chat) }
                 }
             } label: {
                 Image(systemName: "ellipsis")
@@ -831,17 +866,28 @@ struct MainPopoverView: View {
     private func toastBanner(_ message: String, isError: Bool) -> some View {
         HStack(spacing: 7) {
             Image(systemName: isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
-                .foregroundStyle(isError ? Color.red : Color.green)
+                .foregroundStyle(isError ? Color.red : Palette.green)
                 .font(.system(size: 12))
             Text(message)
                 .font(.system(size: 11, weight: .medium))
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
+            Button {
+                state.toastMessage = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 18, height: 18)
+            }
+            .buttonStyle(.plain)
+            .help("关闭提示")
+            .accessibilityLabel("关闭提示")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
         .background(
-            (isError ? Color.red : Color.green).opacity(0.11),
+            (isError ? Color.red : Palette.green).opacity(0.11),
             in: RoundedRectangle(cornerRadius: 8.5)
         )
     }

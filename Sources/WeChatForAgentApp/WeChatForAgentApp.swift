@@ -18,7 +18,9 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
     private var scenePickerPanel: ScenePickerPanel?
     private let scenePickerModel = ScenePickerModel()
     private var reviewWindow: NSWindow?
+    private var reviewWindowToken: UUID?
     private var settingsWindow: NSWindow?
+    private var windowsHiddenForPicker: [NSWindow] = []
     private var hotKeyManager: GlobalHotKeyManager?
     private var previousFrontmostApp: NSRunningApplication?
     private var activeScreenForPicker: NSScreen?
@@ -44,6 +46,7 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
             onInstantGrab: { [weak self] in self?.appState.grabCurrentChatAndCopy() }
         )
         hotKeyManager?.registerDefaults()
+        appState.hotKeyConflicts = hotKeyManager?.failedShortcuts ?? []
 
         setupCompanionDock()
 
@@ -278,7 +281,7 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
             self?.appState.setCompanionDockEnabled(false)
             self?.appState.showOverlayFlash(
                 title: "已关闭微信贴窗条",
-                subtitle: "可在 设置 → 微信内秒发 中重新开启",
+                subtitle: "可在 设置 → 轻场景 2 步快发 中重新开启",
                 isError: false
             )
         }
@@ -393,6 +396,7 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
         if quickPickerPanel == nil {
             let pickerView = QuickPickerView(
                 state: appState,
+                collector: appState.collector,
                 model: quickPickerModel,
                 onPickAndCopy: { [weak self] chat, scope, asFileRef in
                     self?.completeQuickPickerSelection(chat: chat, scope: scope, asFileRef: asFileRef)
@@ -411,9 +415,17 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
             quickPickerPanel = panel
         }
 
-        // Order out non-picker windows so bringing the picker key never drags macOS back to another Space.
-        settingsWindow?.orderOut(nil)
-        reviewWindow?.orderOut(nil)
+        // Order out non-picker windows so bringing the picker key never drags macOS back to another Space,
+        // remembering which ones were open so pressing `Esc` restores them cleanly.
+        windowsHiddenForPicker = []
+        if let sw = settingsWindow, sw.isVisible {
+            windowsHiddenForPicker.append(sw)
+            sw.orderOut(nil)
+        }
+        if let rw = reviewWindow, rw.isVisible {
+            windowsHiddenForPicker.append(rw)
+            rw.orderOut(nil)
+        }
 
         // The picker is a `.nonactivatingPanel`: it takes keyboard focus WITHOUT activating WeChat for Agent,
         // so the app the user was in (Codex / WeChat) stays the active app and receives `⌘V` right after.
@@ -425,27 +437,29 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
 
     private func handleQuickPickerKeyAction(_ action: QuickPickerPanel.KeyAction) {
         let matches = quickPickerModel.filteredChats(from: appState.exportedChats)
-        let clamped = quickPickerModel.clampSelectedIndex(matchCount: matches.count)
+        let clamped = quickPickerModel.syncSelection(in: matches)
         switch action {
         case .dismiss:
             closeQuickPicker(restoreFocus: true)
         case .moveDown:
             if !matches.isEmpty {
-                quickPickerModel.selectedIndex = QuickPickerSelectionPolicy.moveDown(from: clamped, matchCount: matches.count)
+                let nextIdx = QuickPickerSelectionPolicy.moveDown(from: clamped, matchCount: matches.count)
+                quickPickerModel.select(index: nextIdx, in: matches)
             }
         case .moveUp:
             if !matches.isEmpty {
-                quickPickerModel.selectedIndex = QuickPickerSelectionPolicy.moveUp(from: clamped, matchCount: matches.count)
+                let prevIdx = QuickPickerSelectionPolicy.moveUp(from: clamped, matchCount: matches.count)
+                quickPickerModel.select(index: prevIdx, in: matches)
             }
         case .cycleScope:
             let all = CopyMessageScope.allCases
             if let idx = all.firstIndex(of: appState.settings.quickCopyScope) {
-                var next = appState.settings
-                next.quickCopyScope = all[(idx + 1) % all.count]
-                appState.saveSettings(next, refreshChats: false)
+                appState.setQuickCopyScope(all[(idx + 1) % all.count])
             }
-        case .confirm(let asFileRef):
+        case .confirm(let cmdHeld):
             if matches.indices.contains(clamped) {
+                let defaultAsRef = (appState.settings.clipboardOutputMode == .codexFileRef)
+                let asFileRef = cmdHeld ? !defaultAsRef : defaultAsRef
                 completeQuickPickerSelection(
                     chat: matches[clamped],
                     scope: appState.settings.quickCopyScope,
@@ -457,16 +471,29 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
 
     private func completeQuickPickerSelection(chat: ExportedChatSummary, scope: CopyMessageScope, asFileRef: Bool) {
         // Copy-only: just hide the picker. Never activate/switch the foreground app.
+        windowsHiddenForPicker.removeAll()
         closeQuickPicker(restoreFocus: false)
         appState.copyChatInstant(chat, scope: scope, forceFileRef: asFileRef)
     }
 
-    /// Hides the picker. `restoreFocus` is only honored on `Esc` and only if WeChat for Agent somehow became
-    /// the active app (e.g. the picker was opened from our own popover); a confirm NEVER switches apps.
+    /// Hides the picker. `restoreFocus` is only honored on `Esc` (restoring previously visible app windows
+    /// or returning focus to the previous app if WeChat for Agent became active).
     private func closeQuickPicker(restoreFocus: Bool) {
         quickPickerPanel?.orderOut(nil)
-        if restoreFocus, NSApp.isActive, let prev = previousFrontmostApp, !prev.isTerminated {
-            prev.activate()
+        activeScreenForPicker = nil
+        if restoreFocus {
+            let hidden = windowsHiddenForPicker
+            windowsHiddenForPicker.removeAll()
+            if !hidden.isEmpty {
+                for w in hidden {
+                    w.orderFrontRegardless()
+                }
+                hidden.last?.makeKey()
+            } else if NSApp.isActive, let prev = previousFrontmostApp, !prev.isTerminated {
+                prev.activate()
+            }
+        } else {
+            windowsHiddenForPicker.removeAll()
         }
         previousFrontmostApp = nil
     }
@@ -499,16 +526,18 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
     private func showToastOverlay() {
         if toastPanel == nil {
             let hosting = NSHostingView(rootView: ToastOverlayView(state: appState))
-            hosting.frame = NSRect(x: 0, y: 0, width: 420, height: 50)
+            hosting.frame = NSRect(origin: .zero, size: ToastOverlayPanel.canvasSize)
             toastPanel = ToastOverlayPanel(contentView: hosting)
         }
-        // Show on the screen of whatever app the user is in (WeChat / Codex) without activating anything.
+        // Show on the screen of whatever app the user is in (WeChat / Codex) without activating anything,
+        // avoiding any overlap with the visible WeChat Companion Dock Pill.
         let myPID = ProcessInfo.processInfo.processIdentifier
         var screen = activeScreenForPicker
         if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != myPID {
             screen = resolveScreen(forPID: front.processIdentifier) ?? screen
         }
-        toastPanel?.positionTopCenter(preferredScreen: screen)
+        let dockAvoidRect: NSRect? = dockController.panel.isVisible ? dockController.panel.frame : nil
+        toastPanel?.positionTopCenter(preferredScreen: screen, avoidRect: dockAvoidRect)
         toastPanel?.orderFrontRegardless()
     }
 
@@ -558,20 +587,25 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
         guard let draft = appState.pendingDraft else { return }
         reviewWindow?.close()
         reviewWindow = nil
+        let token = UUID()
+        reviewWindowToken = token
 
         let view = ExportPreviewView(
             state: appState,
             initialDraft: draft,
             onClose: { [weak self] in
-                self?.reviewWindow?.close()
-                self?.reviewWindow = nil
+                guard let self, self.reviewWindowToken == token else { return }
+                self.reviewWindow?.close()
+                self.reviewWindow = nil
+                self.reviewWindowToken = nil
             }
         )
         let controller = NSHostingController(rootView: view)
         let win = NSWindow(contentViewController: controller)
         win.title = "RAW CONTEXT · WeChat for Agent"
         win.styleMask = [.titled, .closable, .resizable, .miniaturizable]
-        win.setContentSize(NSSize(width: 640, height: 520))
+        win.minSize = NSSize(width: 580, height: 460)
+        win.setContentSize(NSSize(width: 660, height: 540))
         win.center()
         win.isReleasedWhenClosed = false
         reviewWindow = win

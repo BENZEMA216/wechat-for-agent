@@ -12,6 +12,7 @@ final class PermissionGuideModel: ObservableObject {
     @Published var hasScreenRecording: Bool = false
     @Published var hasAccessibility: Bool = false
     @Published var arrowDirection: PermissionGuideArrowDirection = .left
+    @Published var hasSettingsWindowTarget: Bool = true
     @Published var isDragging: Bool = false
     @Published var droppedPanes: Set<SystemSettingsPrivacyPane> = []
     @Published var showUpgradeTip: Bool = false
@@ -68,9 +69,15 @@ final class PermissionGuideModel: ObservableObject {
 
     func syncPermissions(_ status: PermissionStatus) {
         if hasScreenRecording != status.hasScreenRecording {
+            if hasScreenRecording && !status.hasScreenRecording {
+                droppedPanes.remove(.screenCapture)
+            }
             hasScreenRecording = status.hasScreenRecording
         }
         if hasAccessibility != status.hasAccessibility {
+            if hasAccessibility && !status.hasAccessibility {
+                droppedPanes.remove(.accessibility)
+            }
             hasAccessibility = status.hasAccessibility
         }
     }
@@ -579,6 +586,7 @@ final class PermissionGuideController {
         if !panel.isVisible {
             userManuallyMoved = false
             lastDockedSettingsCGFrame = nil
+            model.droppedPanes.removeAll()
         }
 
         repositionPanel(forceRealign: !userManuallyMoved)
@@ -635,13 +643,13 @@ final class PermissionGuideController {
             self.model.resetFeedbackIsError = false
             resetHandler(pane) { [weak self] ok, message in
                 guard let self else { return }
-                if ok {
-                    self.model.droppedPanes.remove(pane)
-                }
                 guard self.resetGeneration == generation,
                       self.panel.isVisible,
                       self.model.selectedPane == pane else {
                     return
+                }
+                if ok {
+                    self.model.droppedPanes.remove(pane)
                 }
                 self.model.isResettingPermission = false
                 if ok {
@@ -770,10 +778,34 @@ final class PermissionGuideController {
         let desiredSize = measureContentSize()
 
         if !forceRealign && panel.isVisible {
-            // Preserve the user's manually dragged top-left origin while adapting height cleanly.
+            // Preserve the user's manually dragged top-left origin while adapting height cleanly,
+            // clamping strictly inside visible screen bounds and keeping arrow direction accurate.
             let oldFrame = panel.frame
-            let newOriginY = (oldFrame.maxY - desiredSize.height).rounded()
-            let updatedFrame = NSRect(x: oldFrame.minX, y: newOriginY, width: desiredSize.width, height: desiredSize.height)
+            let screens = NSScreen.screens
+            let primaryHeight = screens.first?.frame.height ?? 0
+            let settingsCG = CaptureBoundary.findSystemSettingsWindowCGFrame()
+            model.hasSettingsWindowTarget = (settingsCG != nil)
+            if let settingsCG, primaryHeight > 0 {
+                let settingsAppKit = DockLayoutGeometry.appKitWindowRect(
+                    fromCoreGraphics: settingsCG,
+                    primaryScreenHeight: primaryHeight
+                )
+                let nextDir: PermissionGuideArrowDirection = oldFrame.midX >= settingsAppKit.midX ? .left : .right
+                if model.arrowDirection != nextDir {
+                    model.arrowDirection = nextDir
+                }
+            }
+            let screen = screens.first(where: { $0.frame.contains(NSPoint(x: oldFrame.midX, y: oldFrame.midY)) })
+                ?? NSScreen.main
+                ?? screens.first
+            var newX = oldFrame.minX
+            var newY = (oldFrame.maxY - desiredSize.height).rounded()
+            if let visible = screen?.visibleFrame {
+                let pad: CGFloat = 12
+                newX = min(max(newX, visible.minX + pad), max(visible.minX + pad, visible.maxX - desiredSize.width - pad))
+                newY = min(max(newY, visible.minY + pad), max(visible.minY + pad, visible.maxY - desiredSize.height - pad))
+            }
+            let updatedFrame = NSRect(x: newX.rounded(), y: newY.rounded(), width: desiredSize.width, height: desiredSize.height)
             applyPanelFrame(updatedFrame)
             return
         }
@@ -784,6 +816,7 @@ final class PermissionGuideController {
 
         let settingsCG = CaptureBoundary.findSystemSettingsWindowCGFrame()
         lastDockedSettingsCGFrame = settingsCG
+        model.hasSettingsWindowTarget = (settingsCG != nil)
 
         let settingsAppKit: CGRect? = settingsCG.map {
             DockLayoutGeometry.appKitWindowRect(fromCoreGraphics: $0, primaryScreenHeight: primaryHeight)
@@ -835,9 +868,9 @@ struct PermissionGuideView: View {
     @ObservedObject var model: PermissionGuideModel
     @Environment(\.colorScheme) private var colorScheme
 
-    private static let emerald = Color(red: 0.08, green: 0.67, blue: 0.39)
-    private static let emeraldDeep = Color(red: 0.05, green: 0.54, blue: 0.33)
-    private static let warmOrange = Color(red: 0.94, green: 0.54, blue: 0.10)
+    private static let emerald = Color(red: 0.05, green: 0.49, blue: 0.28)
+    private static let emeraldDeep = Color(red: 0.04, green: 0.40, blue: 0.23)
+    private static let warmOrange = Color(red: 0.90, green: 0.48, blue: 0.06)
 
     private var cardBorderColor: Color {
         if model.isDragging {
@@ -951,7 +984,7 @@ struct PermissionGuideView: View {
         VStack(spacing: 12) {
             // Single hero icon with directional chevrons pointing straight toward the real System Settings window.
             HStack(spacing: 10) {
-                if model.arrowDirection == .left {
+                if model.hasSettingsWindowTarget && model.arrowDirection == .left {
                     AnimatedDragChevrons(
                         direction: .left,
                         isHighlighted: model.isDragging || model.hasDroppedInCurrentPane,
@@ -959,7 +992,7 @@ struct PermissionGuideView: View {
                     )
                     heroDraggableIcon
                     Color.clear.frame(width: 28, height: 1)
-                } else {
+                } else if model.hasSettingsWindowTarget {
                     Color.clear.frame(width: 28, height: 1)
                     heroDraggableIcon
                     AnimatedDragChevrons(
@@ -967,6 +1000,8 @@ struct PermissionGuideView: View {
                         isHighlighted: model.isDragging || model.hasDroppedInCurrentPane,
                         accent: Self.emerald
                     )
+                } else {
+                    heroDraggableIcon
                 }
             }
             .padding(.top, 4)
@@ -1070,10 +1105,10 @@ struct PermissionGuideView: View {
             )
 
             if model.hasDroppedInCurrentPane && !model.isDragging {
-                Image(systemName: "checkmark.circle.fill")
+                Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
                     .font(.system(size: 18, weight: .semibold))
                     .symbolRenderingMode(.palette)
-                    .foregroundStyle(.white, Self.emerald)
+                    .foregroundStyle(.white, Self.warmOrange)
                     .shadow(color: Color.black.opacity(0.18), radius: 2, x: 0, y: 1)
                     .offset(x: -2, y: -2)
             }
@@ -1085,13 +1120,16 @@ struct PermissionGuideView: View {
         if !model.isAppBundle {
             return "请从「应用程序」打开 App 后拖入"
         }
+        if !model.hasSettingsWindowTarget {
+            return "请先点击下方「打开设置」，再拖入列表"
+        }
         if model.isDragging {
             return "松手放入\(directionWord)列表"
         }
         if model.hasDroppedInCurrentPane {
             return model.selectedPane == .screenCapture
-                ? "勾选开关后，点下方重启生效"
-                : "打开开关后自动生效"
+                ? "待确认：请在系统设置勾选开关后重启生效"
+                : "待确认：请在系统设置打开开关后自动生效"
         }
         return model.selectedPane == .screenCapture
             ? "按住图标，拖入\(directionWord)列表"
@@ -1286,7 +1324,7 @@ private struct GuideCloseButton: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .help("关闭（Esc）")
+        .help("关闭")
         .accessibilityLabel("关闭权限引导")
     }
 }

@@ -355,13 +355,19 @@ public final class RichMediaLinkReceiver {
         activeEnrichmentDepth = max(0, activeEnrichmentDepth - 1)
     }
 
-    /// Suppresses manual fallback delivery for a short grace window after a timed-out/cancelled automated
-    /// `打开方式 >` click so a late `application(_:open:)` cannot clobber a protected/Vault clipboard.
+    /// Suppresses BOTH manual fallback delivery AND new automated capture windows during the grace
+    /// window after a timed-out/cancelled automated `打开方式 >` click so a late `application(_:open:)`
+    /// from Card A can NEVER misattribute onto Card B OR clobber a protected clipboard.
     public func suppressManualDelivery(forNanoseconds duration: UInt64 = 3_000_000_000) {
         let now = DispatchTime.now().uptimeNanoseconds
         let (sum, overflow) = now.addingReportingOverflow(duration)
         let until = overflow ? UInt64.max : sum
         suppressManualUntilUptimeNs = max(suppressManualUntilUptimeNs, until)
+    }
+
+    /// Returns `true` while a post-timeout late-callback isolation window is still active.
+    public var isInLateCallbackQuarantine: Bool {
+        DispatchTime.now().uptimeNanoseconds < suppressManualUntilUptimeNs
     }
 
     /// Arms a one-shot capture slot BEFORE clicking `WeChat for Agent` in `打开方式 >` so an immediate
@@ -427,15 +433,15 @@ public final class RichMediaLinkReceiver {
         timeoutNanoseconds: UInt64 = 1_500_000_000,
         shouldCancel: (@MainActor @Sendable () -> Bool)? = nil
     ) async -> String? {
+        if Task.isCancelled || shouldCancel?() == true {
+            disarmCaptureWindow(token: token)
+            return nil
+        }
         if let buffered = bufferedURL, buffered.token == token {
             bufferedURL = nil
             return buffered.url
         }
         guard armedToken == token, activeWaiter == nil else { return nil }
-        if Task.isCancelled || shouldCancel?() == true {
-            disarmCaptureWindow(token: token)
-            return nil
-        }
 
         let (sum, overflow) = DispatchTime.now().uptimeNanoseconds.addingReportingOverflow(timeoutNanoseconds)
         let deadline = overflow ? UInt64.max : sum
@@ -1017,6 +1023,7 @@ public final class RichMediaEnricher {
         }
 
         guard Self.canSendSyntheticInput(mainWindowID: mainWindowID, autoScroller: autoScroller),
+              !linkReceiver.isInLateCallbackQuarantine,
               let liveSub = Self.windowFrameIfOnScreen(windowID: submenu.id, ownerPID: ownerPID),
               Self.framesMatch(liveSub, capturedSub.windowFrame),
               liveSub.insetBy(dx: -2, dy: -2).contains(appTarget.screenPoint) else {

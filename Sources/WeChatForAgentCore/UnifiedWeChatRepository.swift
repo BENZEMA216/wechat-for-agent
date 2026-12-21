@@ -157,7 +157,9 @@ public final class UnifiedWeChatRepository: Sendable {
         return filtered
     }
 
-    public func findSession(matchingTitle title: String, settings: AppSettings) -> ExportedChatSummary? {
+    /// Exact session lookup (NEVER substring-matches unrelated chats like `"项目"` -> `"项目组"`).
+    /// Used by automated capture / live backfill / merge flows where fuzzy matching would cross-contaminate chats.
+    public func findSessionExact(matchingTitle title: String, settings: AppSettings) -> ExportedChatSummary? {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let all = listSessions(settings: settings)
@@ -174,9 +176,17 @@ public final class UnifiedWeChatRepository: Sendable {
         if let exactCI = all.first(where: { $0.title.lowercased() == lower }) {
             return exactCI
         }
-        if let normCI = all.first(where: { Self.sessionMergeKey(for: $0.title).lowercased() == targetNormLower }) {
-            return normCI
+        return all.first(where: { Self.sessionMergeKey(for: $0.title).lowercased() == targetNormLower })
+    }
+
+    public func findSession(matchingTitle title: String, settings: AppSettings) -> ExportedChatSummary? {
+        if let exact = findSessionExact(matchingTitle: title, settings: settings) {
+            return exact
         }
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        let all = listSessions(settings: settings)
         return all.first(where: { $0.title.lowercased().contains(lower) })
     }
 
@@ -304,7 +314,7 @@ public final class UnifiedWeChatRepository: Sendable {
                         }
                     }
                 }
-                return summary.exportedAt >= cutoffDate
+                return false
             }
         }
 
@@ -614,13 +624,17 @@ public final class UnifiedWeChatRepository: Sendable {
     private static func hitDedupKey(_ hit: ChatSearchHit) -> String {
         let chatKey = sessionMergeKey(for: hit.chatTitle)
         let normBody = TextSanitizer.normalizeForDedup(hit.match.text)
+        let genericSenders: Set<String> = ["群成员", "对方", "未知", ""]
+        let senderKey = (hit.match.side == .selfUser || genericSenders.contains(hit.match.sender))
+            ? ""
+            : hit.match.sender.lowercased()
         let bucket: String
         if let ts = effectiveTimestampMs(for: hit.match) {
             bucket = String(ts / 60_000) // minute bucket
         } else {
             bucket = hit.match.timeLabel ?? ""
         }
-        return "\(chatKey)|\(hit.match.side.rawValue)|\(bucket)|\(normBody)"
+        return "\(chatKey)|\(hit.match.side.rawValue)|\(senderKey)|\(bucket)|\(normBody)"
     }
 
     private static func shouldPreferHit(_ candidate: ChatSearchHit, over existing: ChatSearchHit) -> Bool {
@@ -640,9 +654,12 @@ public final class UnifiedWeChatRepository: Sendable {
     private static func mergeAndDeduplicateMessages(batches: [[ChatMessage]]) -> [ChatMessage] {
         var indexed: [IndexedMessage] = []
         for (bIdx, batch) in batches.enumerated() {
+            let cleanBatch = batch.filter { !$0.isGapMarker }
+            let firstKnownIdx = cleanBatch.firstIndex { effectiveTimestampMs(for: $0) != nil }
+            let firstKnownTs = firstKnownIdx.flatMap { effectiveTimestampMs(for: cleanBatch[$0]) }
             var lastKnownTs: Int64? = nil
             var offsetSinceKnown: Int64 = 0
-            for (mIdx, msg) in batch.enumerated() where !msg.isGapMarker {
+            for (mIdx, msg) in cleanBatch.enumerated() {
                 let directTs = effectiveTimestampMs(for: msg)
                 let sortTs: Int64?
                 if let directTs {
@@ -652,6 +669,9 @@ public final class UnifiedWeChatRepository: Sendable {
                 } else if let prev = lastKnownTs {
                     offsetSinceKnown += 1
                     sortTs = prev + offsetSinceKnown
+                } else if let firstIdx = firstKnownIdx, let firstTs = firstKnownTs, mIdx < firstIdx {
+                    // Keep leading unstamped messages strictly BEFORE the first stamped message in their batch!
+                    sortTs = firstTs - Int64(firstIdx - mIdx)
                 } else {
                     sortTs = nil
                 }
@@ -677,16 +697,20 @@ public final class UnifiedWeChatRepository: Sendable {
         var result: [ChatMessage] = []
         var resultNorms: [String] = []
         var resultTs: [Int64?] = []
+        var resultBatches: [Set<Int>] = []
 
         for item in indexed {
             let candNorm = TextSanitizer.normalizeForDedup(item.message.text)
             let candTs = effectiveTimestampMs(for: item.message)
 
-            // Look back up to 30 recent messages for cross-source duplicate matching
+            // Cross-source dedup ONLY (never collapse genuine repeated replies within the same source batch!)
             let searchStart = max(0, result.count - 30)
             var matchedIndex: Int? = nil
             if !candNorm.isEmpty {
                 for i in stride(from: result.count - 1, through: searchStart, by: -1) {
+                    if resultBatches[i].contains(item.batchIndex) {
+                        continue
+                    }
                     if messagesAreCrossSourceDuplicate(
                         a: result[i], normA: resultNorms[i], tsA: resultTs[i],
                         b: item.message, normB: candNorm, tsB: candTs
@@ -701,10 +725,12 @@ public final class UnifiedWeChatRepository: Sendable {
                 result[idx] = mergeDuplicateMessage(existing: result[idx], incoming: item.message)
                 resultNorms[idx] = TextSanitizer.normalizeForDedup(result[idx].text)
                 resultTs[idx] = effectiveTimestampMs(for: result[idx])
+                resultBatches[idx].insert(item.batchIndex)
             } else {
                 result.append(item.message)
                 resultNorms.append(candNorm)
                 resultTs.append(candTs)
+                resultBatches.append([item.batchIndex])
             }
         }
 

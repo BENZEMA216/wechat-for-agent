@@ -4,22 +4,51 @@ import Foundation
 /// under `~/RawContext/WeChat/`. Prevents ambient OCR/notification writes from racing with
 /// explicit user imports, excludes, or deletes (no resurrected deleted/excluded chats).
 public actor ArchiveCoordinator {
+    public enum CoordinatorError: Error, LocalizedError {
+        case staleSessionEpoch
+
+        public var errorDescription: String? {
+            switch self {
+            case .staleSessionEpoch:
+                return "该会话在抓取期间已被删除或屏蔽，已中止写入"
+            }
+        }
+    }
+
     private let exporter = MarkdownExporter()
     private let bridge = RawMemoryBridge()
     private var slugEpochs: [String: UInt64] = [:]
 
     public init() {}
 
-    public func currentEpoch(forTitle title: String) -> UInt64 {
+    private func epochKeys(forTitle title: String, sessionKey: String? = nil) -> [String] {
+        var keys: [String] = []
         let slug = TextSanitizer.safeFileSlug(for: title).lowercased()
-        return slugEpochs[slug, default: 0]
+        if !slug.isEmpty { keys.append("slug:\(slug)") }
+        let norm = TextSanitizer.normalizeTitle(title)
+        let canon = norm.isEmpty ? TextSanitizer.singleLine(title) : norm
+        if !canon.isEmpty {
+            keys.append("canon:\(TextSanitizer.sha256Prefix(canon, length: 16))")
+        }
+        if let sessionKey, !sessionKey.isEmpty {
+            keys.append("skey:\(sessionKey)")
+        }
+        return Array(Set(keys))
+    }
+
+    public func currentEpoch(forTitle title: String, sessionKey: String? = nil) -> UInt64 {
+        epochKeys(forTitle: title, sessionKey: sessionKey)
+            .map { slugEpochs[$0, default: 0] }
+            .max() ?? 0
     }
 
     @discardableResult
-    public func invalidate(title: String) -> UInt64 {
-        let slug = TextSanitizer.safeFileSlug(for: title).lowercased()
-        let next = slugEpochs[slug, default: 0] &+ 1
-        slugEpochs[slug] = next
+    public func invalidate(title: String, sessionKey: String? = nil) -> UInt64 {
+        let keys = epochKeys(forTitle: title, sessionKey: sessionKey)
+        let next = (keys.map { slugEpochs[$0, default: 0] }.max() ?? 0) &+ 1
+        for k in keys {
+            slugEpochs[k] = next
+        }
         return next
     }
 
@@ -29,8 +58,7 @@ public actor ArchiveCoordinator {
         settings: AppSettings
     ) -> ExportResult? {
         guard settings.allowsAmbientCapture(forTitle: draft.title) else { return nil }
-        let slug = TextSanitizer.safeFileSlug(for: draft.title).lowercased()
-        guard slugEpochs[slug, default: 0] == expectedEpoch else { return nil }
+        guard currentEpoch(forTitle: draft.title) == expectedEpoch else { return nil }
 
         guard let result = try? exporter.export(
             draft: draft,
@@ -64,8 +92,12 @@ public actor ArchiveCoordinator {
         redaction: RedactionOptions,
         mergeExisting: Bool,
         pushRawMemory: Bool,
-        rawMemoryEndpoint: String
+        rawMemoryEndpoint: String,
+        expectedEpoch: UInt64? = nil
     ) throws -> ExportResult {
+        if let expectedEpoch, currentEpoch(forTitle: draft.title) != expectedEpoch {
+            throw CoordinatorError.staleSessionEpoch
+        }
         let result = try exporter.export(
             draft: draft,
             to: rootDir,
@@ -93,9 +125,23 @@ public actor ArchiveCoordinator {
         return result
     }
 
-    public func deleteChat(title: String, fileURL: URL, in rootDir: URL) throws {
-        _ = invalidate(title: title)
-        try exporter.deleteExportedChat(fileURL: fileURL, in: rootDir)
+    public func deleteChat(
+        title: String,
+        fileURL: URL,
+        in rootDir: URL,
+        sessionKey: String? = nil,
+        moveToTrash: Bool = false
+    ) throws {
+        _ = invalidate(title: title, sessionKey: sessionKey)
+        if moveToTrash {
+            let fm = FileManager.default
+            if fm.fileExists(atPath: fileURL.path) {
+                try fm.trashItem(at: fileURL, resultingItemURL: nil)
+            }
+            try exporter.rebuildIndex(in: rootDir)
+        } else {
+            try exporter.deleteExportedChat(fileURL: fileURL, in: rootDir)
+        }
     }
 
     public func listChats(in rootDir: URL) -> [ExportedChatSummary] {

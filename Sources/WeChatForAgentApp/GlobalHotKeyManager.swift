@@ -21,6 +21,8 @@ final class GlobalHotKeyManager {
     private var eventHandlerRef: EventHandlerRef?
     private let onQuickPicker: @MainActor @Sendable () -> Void
     private let onInstantGrab: (@MainActor @Sendable () -> Void)?
+    /// Human-readable shortcuts (e.g. `"⌥⇧W"`, `"⌥⇧C"`) that failed Carbon registration (e.g. conflict).
+    private(set) var failedShortcuts: [String] = []
 
     /// Legacy single-action initializer (`⌥⇧W` only).
     init(onTrigger: @escaping @MainActor @Sendable () -> Void) {
@@ -43,18 +45,26 @@ final class GlobalHotKeyManager {
     /// Legacy entry point: registers `⌥⇧W` only.
     func registerOptionShiftW() {
         unregister()
-        guard installHandlerIfNeeded() else { return }
-        register(.quickPicker, keyCode: UInt32(kVK_ANSI_W))
+        failedShortcuts = []
+        guard installHandlerIfNeeded() else {
+            failedShortcuts = ["⌥⇧W"]
+            return
+        }
+        register(.quickPicker, keyCode: UInt32(kVK_ANSI_W), label: "⌥⇧W")
     }
 
     /// Registers `⌥⇧W` → quick picker and `⌥⇧C` → instant grab (the latter only when an
     /// `onInstantGrab` callback was supplied).
     func registerDefaults() {
         unregister()
-        guard installHandlerIfNeeded() else { return }
-        register(.quickPicker, keyCode: UInt32(kVK_ANSI_W))
+        failedShortcuts = []
+        guard installHandlerIfNeeded() else {
+            failedShortcuts = onInstantGrab != nil ? ["⌥⇧W", "⌥⇧C"] : ["⌥⇧W"]
+            return
+        }
+        register(.quickPicker, keyCode: UInt32(kVK_ANSI_W), label: "⌥⇧W")
         if onInstantGrab != nil {
-            register(.instantGrab, keyCode: UInt32(kVK_ANSI_C))
+            register(.instantGrab, keyCode: UInt32(kVK_ANSI_C), label: "⌥⇧C")
         }
     }
 
@@ -122,7 +132,7 @@ final class GlobalHotKeyManager {
         }
     }
 
-    private func register(_ action: HotKeyAction, keyCode: UInt32) {
+    private func register(_ action: HotKeyAction, keyCode: UInt32, label: String) {
         var ref: EventHotKeyRef?
         let hotKeyID = EventHotKeyID(signature: Self.signature, id: action.rawValue)
         let status = RegisterEventHotKey(
@@ -135,6 +145,8 @@ final class GlobalHotKeyManager {
         )
         if status == noErr, let ref {
             hotKeyRefs[action] = ref
+        } else {
+            failedShortcuts.append(label)
         }
     }
 }

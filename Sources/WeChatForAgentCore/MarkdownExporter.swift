@@ -219,8 +219,13 @@ public final class MarkdownExporter {
         let chatsDir = rootDir.appendingPathComponent("chats", isDirectory: true)
         try fm.createDirectory(at: chatsDir, withIntermediateDirectories: true)
 
+        let sessionKey = Self.computeSessionKey(forRawTitle: draft.title)
         let effectiveTitleForPath = effectiveTitleForFilename(draftTitle: draft.title, redaction: redaction)
-        let (fileURL, relativePath) = resolveTargetFile(forTitle: effectiveTitleForPath, in: chatsDir)
+        let (fileURL, relativePath) = resolveTargetFile(
+            forTitle: effectiveTitleForPath,
+            sessionKey: sessionKey,
+            in: chatsDir
+        )
 
         var processedDraft: ChatSessionDraft
         var finalMessages: [ChatMessage]
@@ -342,15 +347,28 @@ public final class MarkdownExporter {
             gapCount: processedDraft.gapCount,
             sourceDetail: processedDraft.sourceDetail
         )
+        let recordedRedactionCategories: [String]? = {
+            if redaction.enabled {
+                return redaction.activeCategoryKeys
+            }
+            return nil
+        }()
         let markdown = renderMarkdown(
             draft: finalDraft,
-            redacted: finalRedacted
+            redacted: finalRedacted,
+            redactedCategories: recordedRedactionCategories,
+            sessionKey: sessionKey
         )
 
-        // Skip redundant disk churn & INDEX.md rebuilds when merging produced zero new or upgraded content!
+        // Skip redundant disk churn & INDEX.md rebuilds when merging produced zero new or upgraded content,
+        // EXCEPT always self-heal if INDEX.md is missing on disk (e.g. after a prior transient I/O error).
+        let indexURL = rootDir.appendingPathComponent("INDEX.md")
+        let indexMissing = !fm.fileExists(atPath: indexURL.path)
         let shouldWrite = !mergedWithExisting || addedCount > 0 || upgradedCount > 0 || (redaction.enabled && totalRedactionStats.total > 0) || existingTextOnDisk == nil
         if shouldWrite {
             try atomicWrite(string: markdown, to: fileURL)
+            try rebuildIndex(in: rootDir)
+        } else if indexMissing {
             try rebuildIndex(in: rootDir)
         }
 
@@ -369,7 +387,9 @@ public final class MarkdownExporter {
             redacted: finalRedacted,
             exportedAt: finalDraft.exportedAt,
             dateRange: computeDateRange(for: finalDraft.messages),
-            latestPreview: latestPreview
+            latestPreview: latestPreview,
+            redactedCategories: recordedRedactionCategories,
+            sessionKey: sessionKey
         )
 
         return ExportResult(
@@ -407,6 +427,21 @@ public final class MarkdownExporter {
         return (md, stats)
     }
 
+    /// Bounds-safe parser for archived bullet lines (`- **Sender**: body`).
+    /// Searches for `"**: "` strictly AFTER the opening `"- **"` prefix so malformed lines like `"- **: text"`
+    /// never invert string indices or trigger a Swift Range crash.
+    private static func parseBulletLine(_ trimmed: String) -> (sender: String, body: String)? {
+        guard trimmed.hasPrefix("- **") else { return nil }
+        let senderStart = trimmed.index(trimmed.startIndex, offsetBy: 4)
+        guard senderStart < trimmed.endIndex,
+              let closeRange = trimmed.range(of: "**: ", range: senderStart..<trimmed.endIndex) else {
+            return nil
+        }
+        let sender = String(trimmed[senderStart..<closeRange.lowerBound])
+        let body = String(trimmed[closeRange.upperBound...])
+        return (sender, body)
+    }
+
     /// Reads the full untrimmed latest message (including multiline continuations) from the tail of an archived
     /// Markdown file so callers can redact the entire message body BEFORE truncating to a 48-character preview.
     public func loadLatestMessage(fromArchivedFile url: URL) -> ChatMessage? {
@@ -415,10 +450,8 @@ public final class MarkdownExporter {
         for idx in stride(from: lines.count - 1, through: 0, by: -1) {
             if lines[idx].hasPrefix("  ") { continue }
             let trimmed = lines[idx].trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("- **"), let closeRange = trimmed.range(of: "**: ") {
-                let senderStart = trimmed.index(trimmed.startIndex, offsetBy: 4)
-                let sender = String(trimmed[senderStart..<closeRange.lowerBound])
-                var bodyLines = [String(trimmed[closeRange.upperBound...])]
+            if let parsed = Self.parseBulletLine(trimmed) {
+                var bodyLines = [parsed.body]
                 var nextIdx = idx + 1
                 while nextIdx < lines.count && lines[nextIdx].hasPrefix("  ") {
                     bodyLines.append(String(lines[nextIdx].dropFirst(2)))
@@ -426,8 +459,8 @@ public final class MarkdownExporter {
                 }
                 let body = bodyLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !body.isEmpty else { continue }
-                let side: BubbleSide = (sender == "我") ? .selfUser : .peer
-                return ChatMessage(sender: sender, side: side, text: body)
+                let side: BubbleSide = (parsed.sender == "我") ? .selfUser : .peer
+                return ChatMessage(sender: parsed.sender, side: side, text: body)
             }
         }
         return nil
@@ -721,18 +754,17 @@ public final class MarkdownExporter {
         case .today:
             let todayPrefix = Self.formatDayPrefix(referenceDate)
             let startOfDayMs = Int64(Calendar.current.startOfDay(for: referenceDate).timeIntervalSince1970 * 1000.0)
-            let filtered = clean.filter { msg in
+            return clean.filter { msg in
                 if let ts = msg.timestampMs { return ts >= startOfDayMs }
                 guard let t = msg.timeLabel, !t.isEmpty else { return false }
                 return t.hasPrefix(todayPrefix) || t.hasPrefix("今天")
             }
-            return filtered.isEmpty ? Array(clean.suffix(30)) : filtered
         case .last7Days:
             let cutoffDate = Calendar.current.date(byAdding: .day, value: -7, to: referenceDate)
                 ?? referenceDate.addingTimeInterval(-7.0 * 86_400.0)
             let cutoffMs = Int64(cutoffDate.timeIntervalSince1970 * 1000.0)
             let cutoffPrefix = Self.formatDayPrefix(cutoffDate)
-            let filtered = clean.filter { msg in
+            return clean.filter { msg in
                 if let ts = msg.timestampMs { return ts >= cutoffMs }
                 guard let t = msg.timeLabel, !t.isEmpty else { return false }
                 if t.hasPrefix("今天") || t.hasPrefix("昨天") || t.hasPrefix("前天") { return true }
@@ -744,7 +776,6 @@ public final class MarkdownExporter {
                 }
                 return false
             }
-            return filtered.isEmpty ? Array(clean.suffix(30)) : filtered
         case .all:
             return clean
         }
@@ -771,13 +802,33 @@ public final class MarkdownExporter {
         canonicalChatIdentity(titleA) == canonicalChatIdentity(titleB)
     }
 
+    public static func computeSessionKey(forRawTitle rawTitle: String) -> String {
+        let canon = canonicalChatIdentity(rawTitle)
+        return TextSanitizer.sha256Prefix(canon, length: 16)
+    }
+
+    private static func sameLogicalChat(
+        existingSummary: ExportedChatSummary,
+        incomingTitle: String,
+        incomingSessionKey: String
+    ) -> Bool {
+        if let existingKey = existingSummary.sessionKey, !existingKey.isEmpty {
+            return existingKey == incomingSessionKey
+        }
+        // Legacy file without `session_key`: only match when titles are non-redacted identical logical chats.
+        // Never merge two redacted placeholder titles (e.g. `[EMAIL_1]`) without a matching `session_key`!
+        if !extractPlaceholders(in: existingSummary.title).isEmpty || !extractPlaceholders(in: incomingTitle).isEmpty {
+            return false
+        }
+        return sameLogicalChat(existingSummary.title, incomingTitle)
+    }
+
     /// Resolves `chats/<slug>.md`, preserving clean readable filenames for non-colliding chats while
-    /// deterministically disambiguating distinct chats that sanitize to the same slug (or collide
-    /// case-insensitively on macOS APFS).
-    private func resolveTargetFile(forTitle title: String, in chatsDir: URL) -> (URL, String) {
+    /// deterministically disambiguating distinct chats that sanitize to the same slug, collide
+    /// case-insensitively on macOS APFS, or redact to identical placeholders like `[EMAIL_1]`.
+    private func resolveTargetFile(forTitle title: String, sessionKey: String, in chatsDir: URL) -> (URL, String) {
         let baseSlug = TextSanitizer.safeFileSlug(for: title)
-        let identity = Self.canonicalChatIdentity(title)
-        let hash6 = TextSanitizer.sha256Prefix(identity, length: 6)
+        let hash6 = String(sessionKey.prefix(6))
         let disambigName = "\(baseSlug)_\(hash6).md"
         let disambigURL = chatsDir.appendingPathComponent(disambigName)
 
@@ -785,7 +836,11 @@ public final class MarkdownExporter {
         // the original colliding base file was deleted later.
         if fm.fileExists(atPath: disambigURL.path),
            let text = try? String(contentsOf: disambigURL, encoding: .utf8),
-           Self.sameLogicalChat(parseSummary(from: text, fileURL: disambigURL).title, title)
+           Self.sameLogicalChat(
+               existingSummary: parseSummary(from: text, fileURL: disambigURL),
+               incomingTitle: title,
+               incomingSessionKey: sessionKey
+           )
         {
             return (disambigURL, "chats/\(disambigName)")
         }
@@ -796,18 +851,26 @@ public final class MarkdownExporter {
             return (baseURL, "chats/\(baseName)")
         }
         if let existingText = try? String(contentsOf: baseURL, encoding: .utf8) {
-            let existingTitle = parseSummary(from: existingText, fileURL: baseURL).title
-            if Self.sameLogicalChat(existingTitle, title) {
+            let existingSummary = parseSummary(from: existingText, fileURL: baseURL)
+            if Self.sameLogicalChat(
+                existingSummary: existingSummary,
+                incomingTitle: title,
+                incomingSessionKey: sessionKey
+            ) {
                 return (baseURL, "chats/\(baseName)")
             }
         }
 
-        // Distinct title collided with baseURL (punctuation or APFS case-insensitivity): disambiguate.
+        // Distinct title collided with baseURL (punctuation, redacted placeholder, or APFS case-insensitivity): disambiguate.
         if fm.fileExists(atPath: disambigURL.path),
            let text = try? String(contentsOf: disambigURL, encoding: .utf8),
-           !Self.sameLogicalChat(parseSummary(from: text, fileURL: disambigURL).title, title)
+           !Self.sameLogicalChat(
+               existingSummary: parseSummary(from: text, fileURL: disambigURL),
+               incomingTitle: title,
+               incomingSessionKey: sessionKey
+           )
         {
-            let hash12 = TextSanitizer.sha256Prefix(identity, length: 12)
+            let hash12 = String(sessionKey.prefix(12))
             let fallbackName = "\(baseSlug)_\(hash12).md"
             return (chatsDir.appendingPathComponent(fallbackName), "chats/\(fallbackName)")
         }
@@ -822,7 +885,12 @@ public final class MarkdownExporter {
             .replacingOccurrences(of: "\"", with: "\\\"")
     }
 
-    private func renderMarkdown(draft: ChatSessionDraft, redacted: Bool) -> String {
+    private func renderMarkdown(
+        draft: ChatSessionDraft,
+        redacted: Bool,
+        redactedCategories: [String]? = nil,
+        sessionKey: String? = nil
+    ) -> String {
         let singleTitle = TextSanitizer.singleLine(draft.title)
         let escapedTitle = escapeYAML(singleTitle)
         let dateRange = computeDateRange(for: draft.messages) ?? ""
@@ -837,6 +905,12 @@ public final class MarkdownExporter {
             "redacted: \(redacted ? "true" : "false")",
             "exported_at: \"\(exportedISO)\"",
         ]
+        if let cats = redactedCategories {
+            lines.append("redaction_categories: \"\(cats.sorted().joined(separator: ","))\"")
+        }
+        if let sessionKey, !sessionKey.isEmpty {
+            lines.append("session_key: \"\(sessionKey)\"")
+        }
         if !dateRange.isEmpty {
             lines.append("date_range: \"\(escapeYAML(dateRange))\"")
         }
@@ -854,6 +928,7 @@ public final class MarkdownExporter {
                 lines.append("")
                 lines.append("> --- \(msg.text) ---")
                 lines.append("")
+                lastSectionTime = nil
                 continue
             }
             if let t = msg.timeLabel, !t.isEmpty, t != lastSectionTime {
@@ -922,16 +997,16 @@ public final class MarkdownExporter {
                 currentTime = String(trimmed.dropFirst(4)).trimmingCharacters(in: .whitespaces)
                 continue
             }
-            if trimmed.hasPrefix("- **"), let closeRange = trimmed.range(of: "**: ") {
+            if let parsed = Self.parseBulletLine(trimmed) {
                 flush()
-                let senderStart = trimmed.index(trimmed.startIndex, offsetBy: 4)
-                activeSender = String(trimmed[senderStart..<closeRange.lowerBound])
+                activeSender = parsed.sender
                 activeTime = currentTime
-                activeLines = [String(trimmed[closeRange.upperBound...])]
+                activeLines = [parsed.body]
                 continue
             }
             if trimmed.hasPrefix("> --- ") && trimmed.hasSuffix(" ---") {
                 flush()
+                currentTime = nil
                 let gapText = String(trimmed.dropFirst(6).dropLast(4))
                 result.append(ChatMessage(sender: "系统", side: .system, text: gapText, isGapMarker: true))
                 continue
@@ -973,22 +1048,26 @@ public final class MarkdownExporter {
         new: ChatMessage,
         into remap: inout [String: String]
     ) {
+        func recordMapping(from newToken: String, to oldToken: String) {
+            guard oldToken != newToken else { return }
+            guard oldToken.split(separator: "_").dropLast() == newToken.split(separator: "_").dropLast() else { return }
+            // Preserve strict 1-to-1 bijection so two distinct new entities never collapse onto one old placeholder.
+            if let existingTarget = remap[newToken], existingTarget != oldToken { return }
+            if remap.values.contains(oldToken), remap[newToken] != oldToken { return }
+            remap[newToken] = oldToken
+        }
         let oldTokens = extractPlaceholders(in: old.text)
         let newTokens = extractPlaceholders(in: new.text)
         if oldTokens.count == newTokens.count {
-            for (o, n) in zip(oldTokens, newTokens) where o != n {
-                if o.split(separator: "_").dropLast() == n.split(separator: "_").dropLast() {
-                    remap[n] = o
-                }
+            for (o, n) in zip(oldTokens, newTokens) {
+                recordMapping(from: n, to: o)
             }
         }
         let oldSenderTokens = extractPlaceholders(in: old.sender)
         let newSenderTokens = extractPlaceholders(in: new.sender)
         if oldSenderTokens.count == newSenderTokens.count {
-            for (o, n) in zip(oldSenderTokens, newSenderTokens) where o != n {
-                if o.split(separator: "_").dropLast() == n.split(separator: "_").dropLast() {
-                    remap[n] = o
-                }
+            for (o, n) in zip(oldSenderTokens, newSenderTokens) {
+                recordMapping(from: n, to: o)
             }
         }
     }
@@ -1072,9 +1151,19 @@ public final class MarkdownExporter {
                 if requireTimeCompat && ta != tb {
                     return false
                 }
+                if isComparableFullDate(ta) && isComparableFullDate(tb) && ta != tb {
+                    return false
+                }
                 if let ma = comparableEpochMinutes(ta), let mb = comparableEpochMinutes(tb), abs(ma - mb) > 120 {
                     return false
                 }
+            }
+            // Never merge two link cards whose known shared URLs explicitly disagree.
+            if let ua = a.sharedURL?.trimmingCharacters(in: .whitespacesAndNewlines), !ua.isEmpty,
+               let ub = b.sharedURL?.trimmingCharacters(in: .whitespacesAndNewlines), !ub.isEmpty,
+               ua != ub
+            {
+                return false
             }
             if normA == normB { return true }
             // Never fuzzy-match two distinct image attachment paths sharing the same directory prefix!
@@ -1183,16 +1272,36 @@ public final class MarkdownExporter {
                         }
                     }
                     let remappedIncoming = Self.applyPlaceholderRemap(remap, to: incomingReal)
-                    var result: [ChatMessage] = Array(remappedIncoming.prefix(start))
+                    let prefixSlice = Array(remappedIncoming.prefix(start))
+                    let tailSlice = Array(remappedIncoming.dropFirst(start + existingReal.count))
+                    let existingFirstDate = existingReal.compactMap { m -> String? in
+                        guard let t = m.timeLabel, isComparableFullDate(t) else { return nil }
+                        return t
+                    }.first
+                    let existingLastDate = existingReal.compactMap { m -> String? in
+                        guard let t = m.timeLabel, isComparableFullDate(t) else { return nil }
+                        return t
+                    }.last
+                    let prefixMaxDate = prefixSlice.compactMap { m -> String? in
+                        guard let t = m.timeLabel, isComparableFullDate(t) else { return nil }
+                        return t
+                    }.max()
+                    let tailMinDate = tailSlice.compactMap { m -> String? in
+                        guard let t = m.timeLabel, isComparableFullDate(t) else { return nil }
+                        return t
+                    }.min()
+                    let prefixOK = existingFirstDate == nil || prefixMaxDate == nil || prefixMaxDate! <= existingFirstDate!
+                    let tailOK = existingLastDate == nil || tailMinDate == nil || tailMinDate! >= existingLastDate!
+                    guard prefixOK && tailOK else { continue }
+                    var result: [ChatMessage] = prefixSlice
                     var upgrades = 0
                     for i in 0..<existingReal.count {
                         let (m, didUpgrade) = mergePair(existingReal[i], remappedIncoming[start + i])
                         result.append(m)
                         if didUpgrade { upgrades += 1 }
                     }
-                    let tail = Array(remappedIncoming.dropFirst(start + existingReal.count))
-                    result.append(contentsOf: tail)
-                    let added = Array(remappedIncoming.prefix(start)) + tail
+                    result.append(contentsOf: tailSlice)
+                    let added = prefixSlice + tailSlice
                     return MergeOutput(merged: result, addedMessages: added, upgradedCount: upgrades, alignedIncoming: remappedIncoming)
                 }
             }
@@ -1223,10 +1332,21 @@ public final class MarkdownExporter {
                         break
                     }
                 }
-                if ok {
-                    appendOverlap = k
-                    break
-                }
+                    if ok {
+                        let tailMinDate = incomingReal.dropFirst(k).compactMap { m -> String? in
+                            guard let t = m.timeLabel, isComparableFullDate(t) else { return nil }
+                            return t
+                        }.min()
+                        let existingMaxDate = existingReal.compactMap { m -> String? in
+                            guard let t = m.timeLabel, isComparableFullDate(t) else { return nil }
+                            return t
+                        }.last
+                        if let tMin = tailMinDate, let eMax = existingMaxDate, tMin < eMax {
+                            continue
+                        }
+                        appendOverlap = k
+                        break
+                    }
             }
         }
 
@@ -1250,10 +1370,21 @@ public final class MarkdownExporter {
                         break
                     }
                 }
-                if ok {
-                    prependOverlap = k
-                    break
-                }
+                    if ok {
+                        let headMaxDate = incomingReal.prefix(incomingReal.count - k).compactMap { m -> String? in
+                            guard let t = m.timeLabel, isComparableFullDate(t) else { return nil }
+                            return t
+                        }.max()
+                        let existingMinDate = existingReal.compactMap { m -> String? in
+                            guard let t = m.timeLabel, isComparableFullDate(t) else { return nil }
+                            return t
+                        }.first
+                        if let hMax = headMaxDate, let eMin = existingMinDate, hMax > eMin {
+                            continue
+                        }
+                        prependOverlap = k
+                        break
+                    }
             }
         }
 
@@ -1389,6 +1520,7 @@ public final class MarkdownExporter {
                 let scanFloor = max(0, eStart - max(200, remappedIncoming.count * 2))
                 var dropFrom = eStart
                 var matchedIncomingPrefix = Set<Int>()
+                var usedTailDupIndices = Set<Int>()
                 var pendingPrefixUpgrades: [(pIdx: Int, msg: ChatMessage, didUpgrade: Bool)] = []
 
                 for idx in stride(from: eStart - 1, through: scanFloor, by: -1) {
@@ -1423,12 +1555,14 @@ public final class MarkdownExporter {
                         continue
                     }
 
-                    // 2) Or check explicit-timestamp-confirmed repeated tail block duplicate (heals old duplicated tails)
-                    let isExplicitTailDup = (bestInStart..<remappedIncoming.count).contains { rIdx in
+                    // 2) Or check explicit-timestamp-confirmed repeated tail block duplicate (heals old duplicated tails),
+                    //    consuming each tail candidate at most 1-to-1 so consecutive identical replies in the same minute survive!
+                    if let tailDupIdx = (bestInStart..<remappedIncoming.count).first(where: { rIdx in
+                        guard !usedTailDupIndices.contains(rIdx) else { return false }
                         guard let et = eMsg.timeLabel, let rt = remappedIncoming[rIdx].timeLabel, et == rt else { return false }
                         return msgsMatch(eMsg, eNorm, remappedIncoming[rIdx], remappedNorms[rIdx], requireTimeCompat: true)
-                    }
-                    if isExplicitTailDup {
+                    }) {
+                        usedTailDupIndices.insert(tailDupIdx)
                         dropFrom = idx
                         continue
                     }
@@ -1627,11 +1761,22 @@ public final class MarkdownExporter {
             return MergeOutput(merged: merged, addedMessages: [], upgradedCount: upgrades, alignedIncoming: remappedIncoming)
         }
 
-        // Partition `genuinelyNew` into chronological runs:
+        // Map incoming indices to matched existing indices so unstamped new messages sandwiched between
+        // matched anchors (e.g. existing [A, B, C] + incoming [A, nil-X, B]) land right next to their
+        // matched neighbor instead of teleporting to the end of the archive.
+        var matchedEIdxByInIdx: [Int: Int] = [:]
+        matchedEIdxByInIdx.reserveCapacity(matchedPairs.count)
+        for (eIdx, inIdx) in matchedPairs {
+            matchedEIdxByInIdx[inIdx] = eIdx
+        }
+
+        // Partition `newIndices` into chronological / anchor-relative runs:
+        // - Unstamped new message directly flanked by matched anchors in `incoming` anchors at `.slot(eIdx)`.
         // - Leading unstamped messages immediately preceding a stamped message at `T` anchor `.beforeTime(T)`.
         // - Stamped messages at `T` (and any immediately following unstamped messages) anchor `.afterTime(T)`.
-        // - Purely unstamped batches anchor `.end`.
+        // - Purely unstamped batches with no neighbor anchor go to `.end`.
         enum RunAnchor {
+            case exactSlot(Int)
             case beforeTime(String)
             case afterTime(String)
             case end
@@ -1642,12 +1787,29 @@ public final class MarkdownExporter {
         }
 
         var runs: [TimeRun] = []
-        var leadingUnstamped: [ChatMessage] = []
-        for msg in genuinelyNew {
+        var leadingUnstamped: [(inIdx: Int, msg: ChatMessage)] = []
+
+        func flushAnchoredOrEnd(_ items: [(inIdx: Int, msg: ChatMessage)]) {
+            guard !items.isEmpty else { return }
+            if let firstInIdx = items.first?.inIdx,
+               let prevMatchedEIdx = (0..<firstInIdx).reversed().compactMap({ matchedEIdxByInIdx[$0] }).first
+            {
+                runs.append(TimeRun(anchor: .exactSlot(prevMatchedEIdx + 1), messages: items.map(\.msg)))
+            } else if let lastInIdx = items.last?.inIdx,
+                      let nextMatchedEIdx = ((lastInIdx + 1)..<incomingReal.count).compactMap({ matchedEIdxByInIdx[$0] }).first
+            {
+                runs.append(TimeRun(anchor: .exactSlot(nextMatchedEIdx), messages: items.map(\.msg)))
+            } else {
+                runs.append(TimeRun(anchor: .end, messages: items.map(\.msg)))
+            }
+        }
+
+        for inIdx in newIndices {
+            let msg = remappedIncoming[inIdx]
             let compTime = msg.timeLabel.flatMap { isComparableFullDate($0) ? $0 : nil }
             if let t = compTime {
                 if !leadingUnstamped.isEmpty {
-                    runs.append(TimeRun(anchor: .beforeTime(t), messages: leadingUnstamped))
+                    runs.append(TimeRun(anchor: .beforeTime(t), messages: leadingUnstamped.map(\.msg)))
                     leadingUnstamped.removeAll(keepingCapacity: true)
                 }
                 if case .afterTime(let lastT) = runs.last?.anchor, lastT == t {
@@ -1658,11 +1820,11 @@ public final class MarkdownExporter {
             } else if !runs.isEmpty {
                 runs[runs.count - 1].messages.append(msg)
             } else {
-                leadingUnstamped.append(msg)
+                leadingUnstamped.append((inIdx, msg))
             }
         }
         if !leadingUnstamped.isEmpty {
-            runs.append(TimeRun(anchor: .end, messages: leadingUnstamped))
+            flushAnchoredOrEnd(leadingUnstamped)
         }
 
         // Single-pass O(N + M) chronological insertion via precomputed comparable timestamps (zero regex).
@@ -1676,6 +1838,8 @@ public final class MarkdownExporter {
         for run in runs {
             let slot: Int
             switch run.anchor {
+            case .exactSlot(let idx):
+                slot = min(max(idx, 0), merged.count)
             case .end:
                 slot = merged.count
             case .beforeTime(let anchor):
@@ -1802,22 +1966,23 @@ public final class MarkdownExporter {
         for rawLine in lines.reversed() {
             if rawLine.hasPrefix("  ") { continue }
             let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("- **"), let closeRange = trimmed.range(of: "**: ") {
-                let senderStart = trimmed.index(trimmed.startIndex, offsetBy: 4)
-                let sender = String(trimmed[senderStart..<closeRange.lowerBound])
-                let body = String(trimmed[closeRange.upperBound...])
-                let side: BubbleSide = (sender == "我") ? .selfUser : .peer
-                latestPreview = Self.formatSafePreview(sender: sender, side: side, body: body)
+            if let parsed = Self.parseBulletLine(trimmed) {
+                let side: BubbleSide = (parsed.sender == "我") ? .selfUser : .peer
+                latestPreview = Self.formatSafePreview(sender: parsed.sender, side: side, body: parsed.body)
                 break
             }
         }
 
         let fallbackName = fileURL.deletingPathExtension().lastPathComponent
         let title = meta["title"].flatMap { $0.isEmpty ? nil : $0 } ?? fallbackName
-        let count = Int(meta["message_count"] ?? "") ?? lines.filter { $0.hasPrefix("- **") }.count
+        let count = Int(meta["message_count"] ?? "") ?? lines.filter { Self.parseBulletLine($0.trimmingCharacters(in: .whitespaces)) != nil }.count
         let source = ChatSource(rawValue: meta["source"] ?? "") ?? .fileImport
-        let isGroup = meta["chat_type"] == "group"
+        let isGroup = meta["chat_type"] == "group" || meta["is_group"] == "true"
         let redacted = meta["redacted"] == "true"
+        let redactedCategories: [String]? = meta["redaction_categories"].map { raw in
+            raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        }
+        let sessionKey = meta["session_key"].flatMap { $0.isEmpty ? nil : $0 }
         let modDate = (try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date()
         let exportedAt = meta["exported_at"].flatMap { Self.parseISO($0) } ?? modDate
         let dateRange = meta["date_range"].flatMap { $0.isEmpty ? nil : $0 }
@@ -1832,7 +1997,9 @@ public final class MarkdownExporter {
             redacted: redacted,
             exportedAt: exportedAt,
             dateRange: dateRange,
-            latestPreview: latestPreview
+            latestPreview: latestPreview,
+            redactedCategories: redactedCategories,
+            sessionKey: sessionKey
         )
     }
 
