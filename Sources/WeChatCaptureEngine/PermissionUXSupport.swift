@@ -352,8 +352,8 @@ public struct PermissionGuidePlacement: Equatable, Sendable {
 public enum PermissionGuideLayout: Sendable {
     public static let defaultGap: CGFloat = 12
     public static let screenEdgePadding: CGFloat = 16
-    public static let minPanelWidth: CGFloat = 280
-    public static let minPanelHeight: CGFloat = 220
+    public static let minPanelWidth: CGFloat = 240
+    public static let minPanelHeight: CGFloat = 170
 
     public static func frame(
         systemSettingsAppKitFrame settingsFrame: CGRect?,
@@ -362,8 +362,8 @@ public enum PermissionGuideLayout: Sendable {
         gap: CGFloat = defaultGap,
         edgePadding: CGFloat = screenEdgePadding
     ) -> PermissionGuidePlacement {
-        let width = ceil(max(panelSize.width.isFinite ? panelSize.width : 340, minPanelWidth))
-        let height = ceil(max(panelSize.height.isFinite ? panelSize.height : 460, minPanelHeight))
+        let width = ceil(max(panelSize.width.isFinite ? panelSize.width : 260, minPanelWidth))
+        let height = ceil(max(panelSize.height.isFinite ? panelSize.height : 240, minPanelHeight))
 
         let minX = visible.minX + edgePadding
         let maxX = max(minX, visible.maxX - width - edgePadding)
@@ -417,5 +417,54 @@ public enum PermissionGuideLayout: Sendable {
                 arrowDirection: .left
             )
         }
+    }
+}
+
+/// Pure, `Sendable` invocation plan for Apple's official `/usr/bin/tccutil reset` tool so users
+/// upgrading ad-hoc builds can clear stale `-67050` `cdhash` TCC rows in one click without shell
+/// interpolation or touching any other app's permissions.
+public struct TCCResetPlan: Equatable, Sendable {
+    public let executablePath: String
+    public let arguments: [String]
+    public let serviceName: String
+    public let bundleIdentifier: String
+
+    public static func make(
+        for pane: SystemSettingsPrivacyPane,
+        bundleIdentifier rawBundleID: String?
+    ) -> TCCResetPlan? {
+        guard let raw = rawBundleID,
+              !raw.isEmpty,
+              raw.count <= 128,
+              raw == raw.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            return nil
+        }
+        let alnum = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+        let labelAllowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")
+        let labels = raw.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 2 else { return nil }
+        for label in labels {
+            guard !label.isEmpty,
+                  let first = label.unicodeScalars.first,
+                  let last = label.unicodeScalars.last,
+                  alnum.contains(first),
+                  alnum.contains(last),
+                  label.unicodeScalars.allSatisfy({ labelAllowed.contains($0) }) else {
+                return nil
+            }
+        }
+        let serviceName: String
+        switch pane {
+        case .screenCapture:
+            serviceName = "ScreenCapture"
+        case .accessibility:
+            serviceName = "Accessibility"
+        }
+        return TCCResetPlan(
+            executablePath: "/usr/bin/tccutil",
+            arguments: ["reset", serviceName, raw],
+            serviceName: serviceName,
+            bundleIdentifier: raw
+        )
     }
 }

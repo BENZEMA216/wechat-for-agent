@@ -457,4 +457,51 @@ final class PermissionUXTests: XCTestCase {
         XCTAssertEqual(withScreen.style, .warning, "Must show an orange warning icon, NEVER a green checkmark")
         XCTAssertTrue(withScreen.subtitle.contains("微信聊天窗口"))
     }
+
+    // MARK: - 9. TCCResetPlan & Compact 264pt Panel Layout
+
+    func testTCCResetPlanValidatesBundleIDAndMapsServices() {
+        let screenPlan = TCCResetPlan.make(for: .screenCapture, bundleIdentifier: "app.rawcontext.wechat-for-agent")
+        XCTAssertEqual(screenPlan?.executablePath, "/usr/bin/tccutil")
+        XCTAssertEqual(screenPlan?.serviceName, "ScreenCapture")
+        XCTAssertEqual(screenPlan?.arguments, ["reset", "ScreenCapture", "app.rawcontext.wechat-for-agent"])
+
+        let axPlan = TCCResetPlan.make(for: .accessibility, bundleIdentifier: "app.rawcontext.wechat-for-agent")
+        XCTAssertEqual(axPlan?.executablePath, "/usr/bin/tccutil")
+        XCTAssertEqual(axPlan?.serviceName, "Accessibility")
+        XCTAssertEqual(axPlan?.arguments, ["reset", "Accessibility", "app.rawcontext.wechat-for-agent"])
+
+        // Reject nil, empty, raw whitespace, malformed dot/hyphen segments, flag-like, and shell metacharacter strings.
+        XCTAssertNil(TCCResetPlan.make(for: .screenCapture, bundleIdentifier: nil))
+        XCTAssertNil(TCCResetPlan.make(for: .screenCapture, bundleIdentifier: ""))
+        XCTAssertNil(TCCResetPlan.make(for: .screenCapture, bundleIdentifier: "   "))
+        XCTAssertNil(TCCResetPlan.make(for: .screenCapture, bundleIdentifier: " app.rawcontext.wechat-for-agent "))
+        XCTAssertNil(TCCResetPlan.make(for: .screenCapture, bundleIdentifier: "All"))
+        XCTAssertNil(TCCResetPlan.make(for: .screenCapture, bundleIdentifier: "."))
+        XCTAssertNil(TCCResetPlan.make(for: .screenCapture, bundleIdentifier: ".."))
+        XCTAssertNil(TCCResetPlan.make(for: .screenCapture, bundleIdentifier: ".foo"))
+        XCTAssertNil(TCCResetPlan.make(for: .screenCapture, bundleIdentifier: "foo."))
+        XCTAssertNil(TCCResetPlan.make(for: .screenCapture, bundleIdentifier: "foo..bar"))
+        XCTAssertNil(TCCResetPlan.make(for: .screenCapture, bundleIdentifier: "foo.-bar"))
+        XCTAssertNil(TCCResetPlan.make(for: .screenCapture, bundleIdentifier: "foo.bar-"))
+        XCTAssertNil(TCCResetPlan.make(for: .screenCapture, bundleIdentifier: "-app.test"))
+        XCTAssertNil(TCCResetPlan.make(for: .screenCapture, bundleIdentifier: "app.test; rm -rf /"))
+        XCTAssertNil(TCCResetPlan.make(for: .screenCapture, bundleIdentifier: "app.test$(id)"))
+    }
+
+    func testPermissionGuideLayoutSupportsCompact264ptPanel() {
+        let visible = CGRect(x: 0, y: 40, width: 1440, height: 840)
+        let settings = CGRect(x: 260, y: 180, width: 715, height: 640)
+        let compactSize = CGSize(width: 264, height: 250)
+
+        let placement = PermissionGuideLayout.frame(
+            systemSettingsAppKitFrame: settings,
+            panelSize: compactSize,
+            visibleScreenFrame: visible
+        )
+        XCTAssertEqual(placement.arrowDirection, .left)
+        XCTAssertEqual(placement.frame.size, compactSize)
+        XCTAssertEqual(placement.frame.minX, settings.maxX + PermissionGuideLayout.defaultGap)
+        XCTAssertTrue(visible.contains(placement.frame))
+    }
 }

@@ -531,6 +531,13 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
             created.onRelaunchApp = { [weak self] in
                 self?.appState.relaunchApp()
             }
+            created.onResetPermission = { [weak self] targetPane, done in
+                guard let self else {
+                    done(false, "应用状态未就绪")
+                    return
+                }
+                self.appState.resetPermissionRecord(for: targetPane, completion: done)
+            }
             created.onPollPermissions = { [weak self] in
                 self?.appState.refreshPermissions() ?? PermissionStatus(hasScreenRecording: false, hasAccessibility: false)
             }

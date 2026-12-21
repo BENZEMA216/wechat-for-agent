@@ -2,13 +2,13 @@
 
 > **用微信原生转发或贴窗胶囊，把微信聊天记录一键交给 Codex / Claude Code，之后在 Agent 里毫秒级查询这些记录。** 100% 本地原生 macOS 应用，只读，不破解微信，不联网，**无需依赖 Raw Memory 即可独立使用**。
 
-v0.5.9：彻底治理多条消息自动复制时的截图乱码、卡片串边与跨屏拼接断层（**177/177 自动化测试 + Swift 6 Strict Concurrency 零警告**）：收紧 `WeChatFrameRecognizer` 单色气泡容差并新增 5 层截图结构校验（嵌套异色子区域、内嵌绿色气泡、顶部横分割线、左侧头像列 + 相对字号校准、左右头像栏与对方气泡列锚点对齐），全面拦截手机/电脑微信套娃群聊截图、Slack/网页长截图以及滚屏上下裁切长截图；修复紧凑窗口下合并转发卡片/宽气泡单行触发串边变成交替 `我:` / 对方的问题；过滤视口边缘被腰斩半字行（同时保留容器裁切标记）与卡片底部微型 App 角标重复字；`TimelineStitcher` 新增超一屏长气泡滑窗行级无缝拼接，彻底消除长消息跨屏重复与误插省略提示。
+v0.5.10：极简重构悬浮权限引导窗并内置「一键清理旧授权记录」（**179/179 自动化测试 + Swift 6 Strict Concurrency 零警告**）：将 `PermissionGuidePanel` 体积缩减过半至 `264×250pt`，去掉假系统设置小窗与多层套框，仅保留顶部双 Tab、72×72 原生可拖拽 App 图标 + 指向系统设置的动态箭头、单行状态文案与顺应操作顺序高亮的「重启 App 生效」按钮；同时在底部「已勾选仍无效？」折叠区新增基于 `/usr/bin/tccutil reset` 的「一键清理旧授权记录」，彻底解决开源 Ad-hoc 版覆盖升级后系统设置开关已亮但 `tccd` 仍按旧 `cdhash` 报 `-67050` 拒绝的痛点。
 
 ---
 
 ## 快速安装（30 秒上手 · macOS 14+ Apple Silicon）
 
-1. **下载安装包**：打开 [**Latest Release (v0.5.9)**](https://github.com/BENZEMA216/wechat-for-agent/releases/latest)，下载 `WeChat-for-Agent-v0.5.9.dmg`。
+1. **下载安装包**：打开 [**Latest Release (v0.5.10)**](https://github.com/BENZEMA216/wechat-for-agent/releases/latest)，下载 `WeChat-for-Agent-v0.5.10.dmg`。
 2. **拖入应用程序**：双击 DMG，把 `WeChat for Agent.app` 拖进 `/Applications`（建议只保留这一份，避免系统共享菜单出现重复项）。
 3. **首次打开（开源免费版未购苹果公证证书）**：在终端执行一行解除下载隔离标记，然后双击打开即可：
    ```bash

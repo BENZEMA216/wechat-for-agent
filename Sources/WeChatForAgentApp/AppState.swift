@@ -1451,6 +1451,45 @@ final class AppState: ObservableObject {
         )
     }
 
+    /// Clears stale macOS TCC approval entries (e.g. old ad-hoc `cdhash` rows returning `-67050`)
+    /// exclusively for this app's bundle identifier via `/usr/bin/tccutil reset`, then refreshes System Settings.
+    func resetPermissionRecord(
+        for pane: SystemSettingsPrivacyPane,
+        completion: @escaping @MainActor (Bool, String) -> Void
+    ) {
+        guard let plan = TCCResetPlan.make(for: pane, bundleIdentifier: Bundle.main.bundleIdentifier) else {
+            completion(false, "无法识别当前 App 标识，请在系统设置手动点「-」删除旧条目")
+            return
+        }
+        Task { @MainActor [weak self] in
+            let ok = await Task.detached(priority: .userInitiated) {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: plan.executablePath)
+                process.arguments = plan.arguments
+                process.standardInput = FileHandle.nullDevice
+                process.standardOutput = FileHandle.nullDevice
+                process.standardError = FileHandle.nullDevice
+                do {
+                    try process.run()
+                    process.waitUntilExit()
+                    return process.terminationStatus == 0
+                } catch {
+                    return false
+                }
+            }.value
+            guard let self else {
+                completion(ok, ok ? "已清理旧记录" : "自动清理未成功")
+                return
+            }
+            self.refreshPermissions()
+            if ok {
+                completion(true, "已清理旧记录，现在直接把上方图标拖入列表即可")
+            } else {
+                completion(false, "自动清理未成功，请先在系统设置选中旧条目点「-」删除")
+            }
+        }
+    }
+
     func chooseExportDirectory() {
         let panel = NSOpenPanel()
         panel.title = "选择微信 Markdown 归档目录"

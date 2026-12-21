@@ -14,6 +14,10 @@ final class PermissionGuideModel: ObservableObject {
     @Published var arrowDirection: PermissionGuideArrowDirection = .left
     @Published var isDragging: Bool = false
     @Published var droppedPanes: Set<SystemSettingsPrivacyPane> = []
+    @Published var showUpgradeTip: Bool = false
+    @Published var isResettingPermission: Bool = false
+    @Published var resetFeedbackMessage: String? = nil
+    @Published var resetFeedbackIsError: Bool = false
     @Published var draggableAppURL: URL? = nil
     @Published var appDisplayName: String = "WeChat for Agent.app"
 
@@ -25,6 +29,7 @@ final class PermissionGuideModel: ObservableObject {
     var onOpenSystemSettings: ((SystemSettingsPrivacyPane) -> Void)?
     var onRevealInFinder: (() -> Void)?
     var onRelaunchApp: (() -> Void)?
+    var onResetPermission: ((SystemSettingsPrivacyPane) -> Void)?
     var onClose: (() -> Void)?
     var onDragStateChanged: ((Bool) -> Void)?
     var onDragCompleted: ((Bool) -> Void)?
@@ -72,6 +77,8 @@ final class PermissionGuideModel: ObservableObject {
 
     func markDragBegan() {
         isDragging = true
+        resetFeedbackMessage = nil
+        resetFeedbackIsError = false
         onDragStateChanged?(true)
     }
 
@@ -430,7 +437,7 @@ final class DraggableAppIconNSView: NSView, NSDraggingSource {
 /// so the user can drag `WeChat for Agent.app` directly into the Privacy table without ever
 /// deactivating System Settings.
 final class PermissionGuidePanel: NSPanel {
-    static let panelWidth: CGFloat = 340
+    static let panelWidth: CGFloat = 264
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
@@ -439,7 +446,7 @@ final class PermissionGuidePanel: NSPanel {
 
     init(contentView: NSView) {
         super.init(
-            contentRect: NSRect(x: 0, y: 0, width: Self.panelWidth, height: 470),
+            contentRect: NSRect(x: 0, y: 0, width: Self.panelWidth, height: 240),
             styleMask: [.nonactivatingPanel, .borderless, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -482,6 +489,7 @@ final class PermissionGuideController {
     var onOpenSystemSettings: ((SystemSettingsPrivacyPane) -> Void)?
     var onRevealInFinder: (() -> Void)?
     var onRelaunchApp: (() -> Void)?
+    var onResetPermission: ((SystemSettingsPrivacyPane, @escaping @MainActor (Bool, String) -> Void) -> Void)?
     var onPollPermissions: (() -> PermissionStatus)?
 
     private static let pollInterval: TimeInterval = 0.5
@@ -534,10 +542,11 @@ final class PermissionGuideController {
     private var lastDockedSettingsCGFrame: CGRect?
     private var pendingResize = false
     private var needsResizeAfterDrag = false
+    private var resetGeneration: UInt64 = 0
 
     init() {
         let hosting = PermissionGuideHostingView(rootView: PermissionGuideView(model: model))
-        hosting.frame = NSRect(x: 0, y: 0, width: PermissionGuidePanel.panelWidth, height: 470)
+        hosting.frame = NSRect(x: 0, y: 0, width: PermissionGuidePanel.panelWidth, height: 240)
         self.hostingView = hosting
         self.panel = PermissionGuidePanel(contentView: hosting)
 
@@ -555,7 +564,12 @@ final class PermissionGuideController {
     // MARK: Public API
 
     func present(pane: SystemSettingsPrivacyPane, status: PermissionStatus) {
+        resetGeneration &+= 1
         model.selectedPane = pane
+        model.showUpgradeTip = false
+        model.isResettingPermission = false
+        model.resetFeedbackMessage = nil
+        model.resetFeedbackIsError = false
         model.syncPermissions(status)
 
         let validatedURL = DraggableAppBundleValidator.validatedBundleURL(Bundle.main.bundleURL)
@@ -577,6 +591,8 @@ final class PermissionGuideController {
     }
 
     func close() {
+        resetGeneration &+= 1
+        model.isResettingPermission = false
         stopLiveMonitors()
         if panel.isVisible {
             panel.orderOut(nil)
@@ -588,7 +604,12 @@ final class PermissionGuideController {
     private func wireModelCallbacks() {
         model.onSelectPane = { [weak self] pane in
             guard let self else { return }
+            self.resetGeneration &+= 1
             self.model.selectedPane = pane
+            self.model.showUpgradeTip = false
+            self.model.isResettingPermission = false
+            self.model.resetFeedbackMessage = nil
+            self.model.resetFeedbackIsError = false
             self.onSelectPane?(pane)
             self.scheduleResize()
         }
@@ -600,6 +621,37 @@ final class PermissionGuideController {
         }
         model.onRelaunchApp = { [weak self] in
             self?.onRelaunchApp?()
+        }
+        model.onResetPermission = { [weak self] pane in
+            guard let self,
+                  !self.model.isResettingPermission,
+                  let resetHandler = self.onResetPermission else {
+                return
+            }
+            self.resetGeneration &+= 1
+            let generation = self.resetGeneration
+            self.model.isResettingPermission = true
+            self.model.resetFeedbackMessage = nil
+            self.model.resetFeedbackIsError = false
+            resetHandler(pane) { [weak self] ok, message in
+                guard let self else { return }
+                if ok {
+                    self.model.droppedPanes.remove(pane)
+                }
+                guard self.resetGeneration == generation,
+                      self.panel.isVisible,
+                      self.model.selectedPane == pane else {
+                    return
+                }
+                self.model.isResettingPermission = false
+                if ok {
+                    self.model.showUpgradeTip = false
+                    self.onOpenSystemSettings?(pane)
+                }
+                self.model.resetFeedbackIsError = !ok
+                self.model.resetFeedbackMessage = message
+                self.scheduleResize()
+            }
         }
         model.onClose = { [weak self] in
             self?.close()
@@ -706,7 +758,7 @@ final class PermissionGuideController {
         hostingView.frame = NSRect(x: 0, y: 0, width: width, height: hostingView.frame.height)
         hostingView.layoutSubtreeIfNeeded()
         let fitting = hostingView.fittingSize
-        let height = ceil(max(fitting.height.isFinite ? fitting.height : 460, 260))
+        let height = ceil(max(fitting.height.isFinite ? fitting.height : 240, 176))
         return CGSize(width: width, height: height)
     }
 
@@ -777,7 +829,7 @@ private extension NSRect {
     var guideArea: CGFloat { isNull ? 0 : width * height }
 }
 
-// MARK: - SwiftUI Guide View (340pt Native macOS Card)
+// MARK: - SwiftUI Guide View (264pt Minimal Native macOS Drag Companion)
 
 struct PermissionGuideView: View {
     @ObservedObject var model: PermissionGuideModel
@@ -785,46 +837,33 @@ struct PermissionGuideView: View {
 
     private static let emerald = Color(red: 0.08, green: 0.67, blue: 0.39)
     private static let emeraldDeep = Color(red: 0.05, green: 0.54, blue: 0.33)
-    private static let warmOrange = Color(red: 0.96, green: 0.56, blue: 0.10)
+    private static let warmOrange = Color(red: 0.94, green: 0.54, blue: 0.10)
 
     private var cardBorderColor: Color {
-        colorScheme == .dark ? Color.white.opacity(0.16) : Color.black.opacity(0.10)
+        if model.isDragging {
+            return Self.emerald.opacity(0.65)
+        }
+        return colorScheme == .dark ? Color.white.opacity(0.15) : Color.black.opacity(0.09)
     }
 
-    private var wellBackgroundColor: Color {
-        if model.isDragging {
-            return Self.emerald.opacity(colorScheme == .dark ? 0.16 : 0.11)
-        }
-        if model.hasDroppedInCurrentPane {
-            return Self.emerald.opacity(colorScheme == .dark ? 0.12 : 0.08)
-        }
-        return colorScheme == .dark ? Color.white.opacity(0.045) : Color.black.opacity(0.028)
-    }
-
-    private var wellBorderColor: Color {
-        if model.isDragging {
-            return Self.emerald.opacity(0.75)
-        }
-        if model.hasDroppedInCurrentPane {
-            return Self.emerald.opacity(0.48)
-        }
-        return colorScheme == .dark ? Color.white.opacity(0.16) : Color.black.opacity(0.14)
+    private var directionWord: String {
+        model.arrowDirection == .left ? "左侧" : "右侧"
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            headerBar
-            paneSwitcher
+        VStack(spacing: 0) {
+            topBar
+                .padding(.bottom, 14)
+
             if model.isCurrentPermissionGranted {
-                grantedStage
+                grantedBody
             } else {
-                dragHeroStage
+                dragBody
             }
-            footerActions
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 14)
-        .padding(.bottom, 15)
+        .padding(.horizontal, 14)
+        .padding(.top, 12)
+        .padding(.bottom, 13)
         .frame(width: PermissionGuidePanel.panelWidth)
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -832,31 +871,30 @@ struct PermissionGuideView: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(cardBorderColor, lineWidth: 0.85)
+                .strokeBorder(cardBorderColor, lineWidth: model.isDragging ? 1.2 : 0.8)
         )
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .animation(.easeOut(duration: 0.18), value: model.selectedPane)
         .animation(.easeOut(duration: 0.18), value: model.isDragging)
-        .animation(.easeOut(duration: 0.22), value: model.isCurrentPermissionGranted)
+        .animation(.easeOut(duration: 0.20), value: model.isCurrentPermissionGranted)
         .animation(.easeOut(duration: 0.18), value: model.hasDroppedInCurrentPane)
+        .animation(.easeOut(duration: 0.16), value: model.showUpgradeTip)
+        .animation(.easeOut(duration: 0.16), value: model.resetFeedbackMessage)
     }
 
-    // MARK: Header
+    // MARK: Top Bar (Compact 2-Tab Switcher + Close)
 
-    private var headerBar: some View {
-        HStack(spacing: 9) {
-            miniAppBadge
-
-            VStack(alignment: .leading, spacing: 1) {
-                Text("权限配置引导")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(.primary)
-                Text("拖入系统设置列表即可完成授权")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
+    private var topBar: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 2) {
+                paneTab(.screenCapture, title: "屏幕录制", isGranted: model.hasScreenRecording)
+                paneTab(.accessibility, title: "辅助功能", isGranted: model.hasAccessibility)
             }
-
-            Spacer(minLength: 4)
+            .padding(2.5)
+            .background(
+                RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                    .fill(colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.055))
+            )
 
             GuideCloseButton {
                 model.onClose?()
@@ -864,613 +902,332 @@ struct PermissionGuideView: View {
         }
     }
 
-    private var miniAppBadge: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [Color(red: 0.08, green: 0.70, blue: 0.43), Color(red: 0.04, green: 0.50, blue: 0.34)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
-                .frame(width: 26, height: 26)
-            Image(systemName: "bubble.left.and.text.bubble.right.fill")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.white)
-        }
-        .shadow(color: Self.emerald.opacity(0.28), radius: 3, x: 0, y: 1)
-    }
-
-    // MARK: 2-Tab Permission Switcher
-
-    private var paneSwitcher: some View {
-        HStack(spacing: 4) {
-            paneTab(
-                pane: .screenCapture,
-                title: "屏幕录制",
-                isGranted: model.hasScreenRecording,
-                ungrantedTag: "必选",
-                ungrantedTint: Self.warmOrange
-            )
-            paneTab(
-                pane: .accessibility,
-                title: "辅助功能",
-                isGranted: model.hasAccessibility,
-                ungrantedTag: "可选",
-                ungrantedTint: .secondary
-            )
-        }
-        .padding(3)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(colorScheme == .dark ? Color.white.opacity(0.075) : Color.black.opacity(0.055))
-        )
-    }
-
     private func paneTab(
-        pane: SystemSettingsPrivacyPane,
+        _ pane: SystemSettingsPrivacyPane,
         title: String,
-        isGranted: Bool,
-        ungrantedTag: String,
-        ungrantedTint: Color
+        isGranted: Bool
     ) -> some View {
         let isSelected = model.selectedPane == pane
         return Button {
             model.onSelectPane?(pane)
         } label: {
-            HStack(spacing: 5) {
+            HStack(spacing: 4) {
                 if isGranted {
                     Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(Self.emerald)
-                } else {
-                    Circle()
-                        .fill(ungrantedTint)
-                        .frame(width: 6.5, height: 6.5)
                 }
-
                 Text(title)
                     .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
                     .foregroundStyle(isSelected ? .primary : .secondary)
                     .lineLimit(1)
-
-                Text(isGranted ? "已开启" : ungrantedTag)
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .lineLimit(1)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1.5)
-                    .background(
-                        Capsule()
-                            .fill((isGranted ? Self.emerald : ungrantedTint).opacity(isGranted ? 0.16 : 0.14))
-                    )
-                    .foregroundStyle(isGranted ? Self.emerald : ungrantedTint)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 6)
+            .padding(.vertical, 5)
             .padding(.horizontal, 6)
             .background(
-                RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                RoundedRectangle(cornerRadius: 6.5, style: .continuous)
                     .fill(
                         isSelected
-                            ? (colorScheme == .dark ? Color.white.opacity(0.14) : Color.white)
+                            ? (colorScheme == .dark ? Color.white.opacity(0.15) : Color.white)
                             : Color.clear
                     )
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                    .strokeBorder(
-                        isSelected
-                            ? (colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.07))
-                            : Color.clear,
-                        lineWidth: 0.6
-                    )
+            .shadow(
+                color: isSelected ? Color.black.opacity(colorScheme == .dark ? 0.20 : 0.06) : .clear,
+                radius: 1.5,
+                x: 0,
+                y: 0.5
             )
-            .shadow(color: isSelected ? Color.black.opacity(colorScheme == .dark ? 0.22 : 0.07) : .clear, radius: 2, x: 0, y: 1)
-            .contentShape(RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
         }
         .buttonStyle(.plain)
-        .help("切换并打开系统设置「\(title)」页面")
+        .help("切换至系统设置「\(title)」")
     }
 
-    // MARK: Hero Interactive Drag Stage
+    // MARK: Hero Drag Body (Open Canvas, Single Gesture)
 
-    private var dragHeroStage: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            VStack(spacing: 12) {
-                // Spatial drag diagram mirrors real side-by-side placement relative to System Settings.
-                HStack(alignment: .center, spacing: 6) {
-                    if model.arrowDirection == .left {
-                        miniSettingsTargetCard
-                        AnimatedDragChevrons(
-                            direction: .left,
-                            isHighlighted: model.isDragging || model.hasDroppedInCurrentPane,
-                            accent: Self.emerald
-                        )
-                        draggableIconPedestal
-                    } else {
-                        draggableIconPedestal
-                        AnimatedDragChevrons(
-                            direction: .right,
-                            isHighlighted: model.isDragging || model.hasDroppedInCurrentPane,
-                            accent: Self.emerald
-                        )
-                        miniSettingsTargetCard
-                    }
-                }
-                .frame(maxWidth: .infinity)
-
-                stageGuidanceBanner
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 13)
-            .frame(maxWidth: .infinity)
-            .background(
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .fill(wellBackgroundColor)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .strokeBorder(
-                        wellBorderColor,
-                        style: StrokeStyle(
-                            lineWidth: model.isDragging ? 1.5 : 1.15,
-                            dash: model.hasDroppedInCurrentPane && !model.isDragging ? [] : [5, 4]
-                        )
+    private var dragBody: some View {
+        VStack(spacing: 12) {
+            // Single hero icon with directional chevrons pointing straight toward the real System Settings window.
+            HStack(spacing: 10) {
+                if model.arrowDirection == .left {
+                    AnimatedDragChevrons(
+                        direction: .left,
+                        isHighlighted: model.isDragging || model.hasDroppedInCurrentPane,
+                        accent: Self.emerald
                     )
-            )
-
-            // Concise upgrade recovery tip
-            HStack(alignment: .top, spacing: 5) {
-                Image(systemName: "info.circle")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.tertiary)
-                    .padding(.top, 1.5)
-                Text("覆盖升级后若开关已亮仍无效：先选中旧条目点「-」删除，再拖入上方图标")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(.horizontal, 2)
-        }
-    }
-
-    private var draggableIconPedestal: some View {
-        VStack(spacing: 5) {
-            ZStack(alignment: .bottom) {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(
-                        colorScheme == .dark
-                            ? Color.white.opacity(model.isDragging ? 0.11 : 0.07)
-                            : Color.white.opacity(model.isDragging ? 0.96 : 0.88)
-                    )
-                    .frame(width: 82, height: 82)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(
-                                model.isDragging
-                                    ? Self.emerald.opacity(0.75)
-                                    : (colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.08)),
-                                lineWidth: model.isDragging ? 1.4 : 0.8
-                            )
-                    )
-                    .shadow(
-                        color: model.isDragging
-                            ? Self.emerald.opacity(0.28)
-                            : Color.black.opacity(colorScheme == .dark ? 0.30 : 0.10),
-                        radius: model.isDragging ? 10 : 6,
-                        x: 0,
-                        y: 3
-                    )
-
-                DraggableAppIconView(
-                    appURL: model.draggableAppURL,
-                    iconSize: 64,
-                    isEnabled: model.isAppBundle,
-                    previewIconOverride: model.previewIconOverride,
-                    onDragBegan: { model.markDragBegan() },
-                    onDragEnded: { dropped in model.markDragEnded(dropped: dropped) }
-                )
-                .frame(width: 76, height: 76)
-                .offset(y: -6)
-
-                dragPillBadge
-                    .offset(y: 12)
-            }
-            .padding(.bottom, 10)
-
-            Text(model.appDisplayName)
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .frame(maxWidth: 118)
-        }
-        .frame(width: 118)
-    }
-
-    private var dragPillBadge: some View {
-        let (text, symbol, bg, fg): (String, String, Color, Color) = {
-            if !model.isAppBundle {
-                return ("需 .app 启动", "exclamationmark.triangle.fill", Self.warmOrange, .white)
-            }
-            if model.isDragging {
-                return ("拖动中…", "hand.raised.fill", Self.emerald, .white)
-            }
-            if model.hasDroppedInCurrentPane {
-                return ("已拖出", "checkmark", Self.emerald, .white)
-            }
-            return ("按住拖出", "hand.draw.fill", colorScheme == .dark ? Color(white: 0.24) : Color(white: 0.16), .white)
-        }()
-        return HStack(spacing: 3) {
-            Image(systemName: symbol)
-                .font(.system(size: 8.5, weight: .bold))
-            Text(text)
-                .font(.system(size: 9.5, weight: .semibold))
-                .lineLimit(1)
-        }
-        .foregroundStyle(fg)
-        .padding(.horizontal, 7)
-        .padding(.vertical, 2.5)
-        .background(Capsule().fill(bg))
-        .overlay(Capsule().strokeBorder(Color.white.opacity(0.20), lineWidth: 0.5))
-        .shadow(color: Color.black.opacity(0.18), radius: 3, x: 0, y: 1.5)
-    }
-
-    private var miniSettingsTargetCard: some View {
-        let paneTitle = model.selectedPane == .screenCapture ? "录屏与系统录音" : "辅助功能"
-        return VStack(alignment: .leading, spacing: 0) {
-            // Mini macOS window titlebar
-            HStack(spacing: 3.5) {
-                Circle().fill(Color(red: 1.0, green: 0.37, blue: 0.34)).frame(width: 5.5, height: 5.5)
-                Circle().fill(Color(red: 1.0, green: 0.74, blue: 0.18)).frame(width: 5.5, height: 5.5)
-                Circle().fill(Color(red: 0.15, green: 0.79, blue: 0.25)).frame(width: 5.5, height: 5.5)
-                Spacer(minLength: 2)
-                Text("系统设置")
-                    .font(.system(size: 8, weight: .medium))
-                    .foregroundStyle(.tertiary)
-            }
-            .padding(.horizontal, 7)
-            .padding(.vertical, 5)
-            .background(colorScheme == .dark ? Color.white.opacity(0.05) : Color.black.opacity(0.035))
-
-            VStack(alignment: .leading, spacing: 5) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("隐私与安全性")
-                        .font(.system(size: 8, weight: .medium))
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                    Text(paneTitle)
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                }
-
-                // Miniature faux privacy toggle row
-                HStack(spacing: 4) {
-                    RoundedRectangle(cornerRadius: 2.5)
-                        .fill(Color.secondary.opacity(0.22))
-                        .frame(width: 11, height: 11)
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(Color.secondary.opacity(0.22))
-                        .frame(width: 44, height: 5)
-                    Spacer(minLength: 2)
-                    Capsule()
-                        .fill(Color.secondary.opacity(0.25))
-                        .frame(width: 16, height: 9)
-                }
-
-                // Highlighted drop target slot with green `+` ring
-                HStack(spacing: 4) {
-                    ZStack {
-                        Circle()
-                            .fill(Self.emerald.opacity(model.isDragging ? 0.28 : 0.16))
-                            .frame(width: 18, height: 18)
-                        Image(systemName: "plus.circle.fill")
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundStyle(Self.emerald)
-                    }
-                    Text(model.isDragging ? "松手放入这里" : "拖放到列表")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(Self.emerald)
-                        .lineLimit(1)
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 5)
-                .padding(.vertical, 4)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Self.emerald.opacity(model.isDragging ? 0.18 : 0.09))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(
-                            Self.emerald.opacity(model.isDragging ? 0.85 : 0.45),
-                            style: StrokeStyle(lineWidth: 1, dash: [3, 2.5])
-                        )
-                )
-            }
-            .padding(7)
-        }
-        .frame(width: 120)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(colorScheme == .dark ? Color(white: 0.15) : Color.white)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(
-                    model.isDragging
-                        ? Self.emerald.opacity(0.55)
-                        : (colorScheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.10)),
-                    lineWidth: 0.85
-                )
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.25 : 0.08), radius: 5, x: 0, y: 2)
-    }
-
-    private var stageGuidanceBanner: some View {
-        Group {
-            if !model.isAppBundle {
-                HStack(alignment: .top, spacing: 7) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Self.warmOrange)
-                        .padding(.top, 1)
-                    Text("当前非 .app 安装包运行，已禁用直接拖动。请从 /Applications 启动 WeChat for Agent.app，或点击下方「访达中显示」手动拖入。")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.primary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 7)
-                .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
-                .background(Self.warmOrange.opacity(0.13), in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
-            } else if model.isDragging {
-                let liveTextColor = colorScheme == .dark
-                    ? Color(red: 0.40, green: 0.92, blue: 0.65)
-                    : Self.emeraldDeep
-                HStack(spacing: 7) {
-                    Image(systemName: "hand.point.up.left.fill")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(liveTextColor)
-                    Text("正在拖动 — 松手放入系统设置列表")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(liveTextColor)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .frame(maxWidth: .infinity, minHeight: 40, alignment: .center)
-                .background(Self.emerald.opacity(0.16), in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
-            } else if model.hasDroppedInCurrentPane {
-                HStack(alignment: .center, spacing: 7) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(Self.emerald)
-                    Text(
-                        model.selectedPane == .screenCapture
-                            ? "已拖入！勾选开关后点下方「重启 App 生效」"
-                            : "已拖入！打开开关后自动生效，无需重启"
-                    )
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(colorScheme == .dark ? Color(red: 0.42, green: 0.90, blue: 0.65) : Self.emeraldDeep)
-                    .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
-                .background(Self.emerald.opacity(0.15), in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
-            } else {
-                VStack(alignment: .leading, spacing: 5) {
-                    stepRow(
-                        number: "1",
-                        text: "按住上方 App 图标，直接拖入系统设置列表"
-                    )
-                    stepRow(
-                        number: "2",
-                        text: model.selectedPane == .screenCapture
-                            ? "勾选开关后，点击下方「重启 App 生效」"
-                            : "打开开关后自动生效，无需重启"
+                    heroDraggableIcon
+                    Color.clear.frame(width: 28, height: 1)
+                } else {
+                    Color.clear.frame(width: 28, height: 1)
+                    heroDraggableIcon
+                    AnimatedDragChevrons(
+                        direction: .right,
+                        isHighlighted: model.isDragging || model.hasDroppedInCurrentPane,
+                        accent: Self.emerald
                     )
                 }
-                .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
-                .padding(.horizontal, 2)
             }
-        }
-        .frame(maxWidth: .infinity, minHeight: 40)
-    }
+            .padding(.top, 4)
 
-    private func stepRow(number: String, text: String) -> some View {
-        HStack(alignment: .top, spacing: 7) {
-            Text(number)
-                .font(.system(size: 9.5, weight: .bold, design: .rounded))
-                .foregroundStyle(.secondary)
-                .frame(width: 15, height: 15)
-                .background(
-                    Circle().fill(colorScheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.07))
-                )
-                .padding(.top, 1)
-            Text(text)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.primary.opacity(0.90))
+            // One calm line that adapts to drag state — zero nested banners or numbered steps.
+            Text(instructionText)
+                .font(.system(size: 12, weight: model.isDragging || model.hasDroppedInCurrentPane ? .semibold : .medium))
+                .foregroundStyle(instructionColor)
+                .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
-        }
-    }
+                .padding(.horizontal, 4)
 
-    // MARK: Celebratory Granted Stage
-
-    private var grantedStage: some View {
-        let paneName = model.selectedPane == .screenCapture ? "屏幕录制" : "辅助功能"
-        let subtitle = model.selectedPane == .screenCapture
-            ? "可直接点微信贴窗条或按 ⌥⇧C 抓取当前会话"
-            : "已实时生效（无需重启），条数不足时将自动向上补滚"
-
-        return VStack(spacing: 10) {
-            ZStack {
-                Circle()
-                    .fill(Self.emerald.opacity(colorScheme == .dark ? 0.22 : 0.14))
-                    .frame(width: 54, height: 54)
-                Circle()
-                    .fill(Self.emerald.opacity(colorScheme == .dark ? 0.28 : 0.18))
-                    .frame(width: 40, height: 40)
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 30, weight: .semibold))
-                    .symbolRenderingMode(.palette)
-                    .foregroundStyle(.white, Self.emerald)
+            // Screen Recording requires relaunch: quiet before drop, vivid emerald after drop.
+            if model.selectedPane == .screenCapture {
+                relaunchButton
+                    .padding(.top, 2)
             }
 
-            VStack(spacing: 4) {
-                Text("✓「\(paneName)」已开启")
-                    .font(.system(size: 14.5, weight: .semibold))
-                    .foregroundStyle(.primary)
-                Text(subtitle)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+            quietFooterLinks
+                .padding(.top, 2)
+
+            if model.showUpgradeTip {
+                VStack(spacing: 7) {
+                    Text("覆盖升级后系统可能残留旧签名记录，清理后重拖即可生效。")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Button {
+                        model.onResetPermission?(model.selectedPane)
+                    } label: {
+                        HStack(spacing: 4) {
+                            if model.isResettingPermission {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .scaleEffect(0.75)
+                            } else {
+                                Image(systemName: "arrow.counterclockwise")
+                                    .font(.system(size: 10, weight: .semibold))
+                            }
+                            Text(model.isResettingPermission ? "清理中…" : "一键清理旧授权记录")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .foregroundStyle(.primary.opacity(0.88))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4.5)
+                        .background(
+                            Capsule()
+                                .fill(colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.06))
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(
+                                    colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.09),
+                                    lineWidth: 0.6
+                                )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(model.isResettingPermission)
+                }
+                .padding(.top, 2)
+                .padding(.horizontal, 4)
+            }
+
+            if let feedback = model.resetFeedbackMessage {
+                let feedbackColor: Color = model.resetFeedbackIsError
+                    ? Self.warmOrange
+                    : (colorScheme == .dark ? Color(red: 0.40, green: 0.90, blue: 0.64) : Self.emeraldDeep)
+                Text(feedback)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(feedbackColor)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
-            }
-
-            if !model.isOtherPermissionGranted {
-                let nextLabel = model.otherPane == .screenCapture ? "继续配置「屏幕录制」· 必选" : "继续配置「辅助功能」· 可选"
-                Button {
-                    model.onSelectPane?(model.otherPane)
-                } label: {
-                    HStack(spacing: 5) {
-                        Text(nextLabel)
-                            .font(.system(size: 11.5, weight: .semibold))
-                        Image(systemName: "arrow.right")
-                            .font(.system(size: 10, weight: .bold))
-                    }
-                    .foregroundStyle(colorScheme == .dark ? .white : Self.emeraldDeep)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(
-                        Capsule().fill(Self.emerald.opacity(colorScheme == .dark ? 0.30 : 0.14))
-                    )
-                    .overlay(
-                        Capsule().strokeBorder(Self.emerald.opacity(0.45), lineWidth: 0.75)
-                    )
-                }
-                .buttonStyle(.plain)
-            } else {
-                Button {
-                    model.onClose?()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 10, weight: .bold))
-                        Text("全部权限已就绪 · 完成")
-                            .font(.system(size: 11.5, weight: .semibold))
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6.5)
-                    .background(Capsule().fill(Self.emerald))
-                }
-                .buttonStyle(.plain)
+                    .padding(.top, 2)
+                    .padding(.horizontal, 4)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 20)
-        .frame(maxWidth: .infinity)
-        .background(
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .fill(Self.emerald.opacity(colorScheme == .dark ? 0.11 : 0.07))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .strokeBorder(Self.emerald.opacity(0.32), lineWidth: 0.9)
-        )
     }
 
-    // MARK: Footer Actions
+    private var heroDraggableIcon: some View {
+        ZStack(alignment: .bottomTrailing) {
+            DraggableAppIconView(
+                appURL: model.draggableAppURL,
+                iconSize: 72,
+                isEnabled: model.isAppBundle,
+                previewIconOverride: model.previewIconOverride,
+                onDragBegan: { model.markDragBegan() },
+                onDragEnded: { dropped in model.markDragEnded(dropped: dropped) }
+            )
+            .frame(width: 80, height: 80)
+            .scaleEffect(model.isDragging ? 0.96 : 1.0)
+            .shadow(
+                color: model.isDragging
+                    ? Self.emerald.opacity(0.32)
+                    : Color.black.opacity(colorScheme == .dark ? 0.42 : 0.16),
+                radius: model.isDragging ? 12 : 8,
+                x: 0,
+                y: 4
+            )
 
-    private var footerActions: some View {
-        VStack(spacing: 7) {
-            if model.selectedPane == .screenCapture && !model.hasScreenRecording {
-                Button {
-                    model.onRelaunchApp?()
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 11.5, weight: .bold))
-                        Text("重启 App 生效")
-                            .font(.system(size: 12, weight: .semibold))
-                    }
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-                    .background(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(
+            if model.hasDroppedInCurrentPane && !model.isDragging {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 18, weight: .semibold))
+                    .symbolRenderingMode(.palette)
+                    .foregroundStyle(.white, Self.emerald)
+                    .shadow(color: Color.black.opacity(0.18), radius: 2, x: 0, y: 1)
+                    .offset(x: -2, y: -2)
+            }
+        }
+        .help("按住直接拖入系统设置列表")
+    }
+
+    private var instructionText: String {
+        if !model.isAppBundle {
+            return "请从「应用程序」打开 App 后拖入"
+        }
+        if model.isDragging {
+            return "松手放入\(directionWord)列表"
+        }
+        if model.hasDroppedInCurrentPane {
+            return model.selectedPane == .screenCapture
+                ? "勾选开关后，点下方重启生效"
+                : "打开开关后自动生效"
+        }
+        return model.selectedPane == .screenCapture
+            ? "按住图标，拖入\(directionWord)列表"
+            : "拖入\(directionWord)列表，勾选即生效"
+    }
+
+    private var instructionColor: Color {
+        if !model.isAppBundle {
+            return Self.warmOrange
+        }
+        if model.isDragging || model.hasDroppedInCurrentPane {
+            return colorScheme == .dark
+                ? Color(red: 0.40, green: 0.90, blue: 0.64)
+                : Self.emeraldDeep
+        }
+        return .primary.opacity(0.88)
+    }
+
+    private var relaunchButton: some View {
+        let emphasized = model.hasDroppedInCurrentPane
+        return Button {
+            model.onRelaunchApp?()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 11, weight: .semibold))
+                Text("重启 App 生效")
+                    .font(.system(size: 12, weight: .semibold))
+            }
+            .foregroundStyle(emphasized ? Color.white : Color.primary.opacity(0.86))
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 7.5)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(
+                        emphasized
+                            ? AnyShapeStyle(
                                 LinearGradient(
                                     colors: [Self.emerald, Self.emeraldDeep],
                                     startPoint: .top,
                                     endPoint: .bottom
                                 )
                             )
+                            : AnyShapeStyle(colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.06))
                     )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .strokeBorder(
-                                Color.white.opacity(model.hasDroppedInCurrentPane ? 0.45 : 0.18),
-                                lineWidth: model.hasDroppedInCurrentPane ? 1.2 : 0.6
-                            )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(
+                        emphasized
+                            ? Color.white.opacity(0.22)
+                            : (colorScheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.08)),
+                        lineWidth: 0.65
                     )
-                    .shadow(
-                        color: Self.emerald.opacity(model.hasDroppedInCurrentPane ? 0.40 : 0.20),
-                        radius: model.hasDroppedInCurrentPane ? 8 : 4,
-                        x: 0,
-                        y: 2
-                    )
-                }
-                .buttonStyle(.plain)
-                .help("在系统设置勾选「屏幕录制」开关后点击重启，使权限立即生效")
-            }
+            )
+            .shadow(
+                color: emphasized ? Self.emerald.opacity(0.32) : .clear,
+                radius: 6,
+                x: 0,
+                y: 2
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .help("在系统设置勾选开关后重启，使屏幕录制权限生效")
+    }
 
-            HStack(spacing: 7) {
-                secondaryButton(title: "打开系统设置", symbol: "gearshape") {
-                    model.onOpenSystemSettings?(model.selectedPane)
-                }
-                secondaryButton(title: "访达中显示", symbol: "folder") {
-                    model.onRevealInFinder?()
-                }
+    private var quietFooterLinks: some View {
+        HStack(spacing: 6) {
+            quietLink("打开设置") {
+                model.onOpenSystemSettings?(model.selectedPane)
+            }
+            Text("·")
+                .font(.system(size: 10.5))
+                .foregroundStyle(Color.secondary.opacity(0.45))
+            quietLink("访达") {
+                model.onRevealInFinder?()
+            }
+            Text("·")
+                .font(.system(size: 10.5))
+                .foregroundStyle(Color.secondary.opacity(0.45))
+            quietLink(model.showUpgradeTip ? "收起提示" : "已勾选仍无效？") {
+                model.showUpgradeTip.toggle()
             }
         }
     }
 
-    private func secondaryButton(
-        title: String,
-        symbol: String,
-        action: @escaping () -> Void
-    ) -> some View {
+    private func quietLink(_ title: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 5) {
-                Image(systemName: symbol)
-                    .font(.system(size: 11, weight: .medium))
-                Text(title)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(.primary.opacity(0.88))
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 6.5)
-            .background(
-                RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                    .fill(colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.05))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                    .strokeBorder(
-                        colorScheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.08),
-                        lineWidth: 0.65
-                    )
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+            Text(title)
+                .font(.system(size: 10.5, weight: .regular))
+                .foregroundStyle(.secondary)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+
+    // MARK: Granted State
+
+    private var grantedBody: some View {
+        let paneName = model.selectedPane == .screenCapture ? "屏幕录制" : "辅助功能"
+        return VStack(spacing: 12) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 36, weight: .medium))
+                .symbolRenderingMode(.palette)
+                .foregroundStyle(.white, Self.emerald)
+                .padding(.top, 8)
+
+            Text("\(paneName)已开启")
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(.primary)
+
+            Button {
+                if !model.isOtherPermissionGranted {
+                    model.onSelectPane?(model.otherPane)
+                } else {
+                    model.onClose?()
+                }
+            } label: {
+                Text(
+                    !model.isOtherPermissionGranted
+                        ? "继续配置\(model.otherPane == .screenCapture ? "屏幕录制" : "辅助功能")"
+                        : "完成"
+                )
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 7.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(Self.emerald)
+                )
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 4)
+        }
     }
 }
 
@@ -1488,32 +1245,27 @@ private struct AnimatedDragChevrons: View {
     }
 
     var body: some View {
-        HStack(spacing: 1) {
+        HStack(spacing: 0) {
             ForEach(0..<3, id: \.self) { index in
-                // Stagger wave along the travel direction so motion flows cleanly toward System Settings.
                 let travelOrder = direction == .left ? (2 - index) : index
                 let baseOpacity = isHighlighted
                     ? (0.45 + 0.25 * Double(travelOrder))
-                    : (0.28 + 0.22 * Double(travelOrder))
+                    : (0.24 + 0.22 * Double(travelOrder))
                 Image(systemName: symbolName)
-                    .font(.system(size: 11, weight: .bold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(isHighlighted ? accent : Color.secondary)
-                    .opacity(pulsePhase ? min(1.0, baseOpacity + 0.28) : max(0.18, baseOpacity - 0.14))
+                    .opacity(pulsePhase ? min(1.0, baseOpacity + 0.28) : max(0.16, baseOpacity - 0.14))
                     .animation(
-                        .easeInOut(duration: 0.85)
+                        .easeInOut(duration: 0.9)
                             .repeatForever(autoreverses: true)
                             .delay(Double(travelOrder) * 0.16),
                         value: pulsePhase
                     )
             }
         }
-        .frame(width: 32)
-        .onAppear {
-            pulsePhase = true
-        }
-        .onDisappear {
-            pulsePhase = false
-        }
+        .frame(width: 28)
+        .onAppear { pulsePhase = true }
+        .onDisappear { pulsePhase = false }
     }
 }
 
@@ -1524,17 +1276,17 @@ private struct GuideCloseButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: "xmark")
-                .font(.system(size: 10.5, weight: .semibold))
+                .font(.system(size: 9.5, weight: .semibold))
                 .foregroundStyle(hovering ? .primary : .secondary)
-                .frame(width: 24, height: 24)
+                .frame(width: 22, height: 22)
                 .background(
-                    Circle().fill(Color.primary.opacity(hovering ? 0.11 : 0.05))
+                    Circle().fill(Color.primary.opacity(hovering ? 0.10 : 0.05))
                 )
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .help("关闭权限引导（Esc）")
+        .help("关闭（Esc）")
         .accessibilityLabel("关闭权限引导")
     }
 }
