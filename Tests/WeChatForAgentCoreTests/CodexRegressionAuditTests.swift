@@ -1234,5 +1234,45 @@ final class CodexRegressionAuditTests: XCTestCase {
         )
         let reloadedY = try XCTUnwrap(reloadedSplit.messages.first(where: { $0.text == "Y紧跟B" }))
         XCTAssertEqual(reloadedY.timeLabel, "2026-12-22 11:00", "Reloaded Y must inherit B's 11:00 section, NOT X's 10:00")
+
+        //    3) `[B@11, C@12]` + `[Y(nil), GAP, X@10]` MUST keep `[Y(nil), GAP, X@10, B@11, C@12]` on disk reload (Y.timeLabel == nil)!
+        let preGapLeadDir = dir.appendingPathComponent("pre-gap-leading", isDirectory: true)
+        _ = try healExporter.export(
+            draft: ChatSessionDraft(
+                title: "前导断层锚定测试",
+                isGroup: false,
+                source: .ambientOCR,
+                messages: [
+                    ChatMessage(sender: "Alice", side: .peer, text: "B十一点", timeLabel: "2026-12-22 11:00"),
+                    ChatMessage(sender: "Bob", side: .peer, text: "C十二点", timeLabel: "2026-12-22 12:00"),
+                ]
+            ),
+            to: preGapLeadDir,
+            redaction: .disabled,
+            mergeExisting: true
+        )
+        let preGapLeadRes = try healExporter.export(
+            draft: ChatSessionDraft(
+                title: "前导断层锚定测试",
+                isGroup: false,
+                source: .ambientOCR,
+                messages: [
+                    ChatMessage(sender: "Alice", side: .peer, text: "Y前导无时间", timeLabel: nil),
+                    ChatMessage(sender: "系统", side: .system, text: "跳过消息", isGapMarker: true),
+                    ChatMessage(sender: "Bob", side: .peer, text: "X十点", timeLabel: "2026-12-22 10:00"),
+                ]
+            ),
+            to: preGapLeadDir,
+            redaction: .disabled,
+            mergeExisting: true
+        )
+        let reloadedLead = try XCTUnwrap(healExporter.loadDraft(fromArchivedFile: preGapLeadRes.summary.fileURL))
+        XCTAssertEqual(
+            reloadedLead.messages.filter { !$0.isGapMarker }.map(\.text),
+            ["Y前导无时间", "X十点", "B十一点", "C十二点"],
+            "Leading Y(nil) before GAP+X@10 must anchor before X@10 (NEVER move to end after C@12!)"
+        )
+        XCTAssertEqual(reloadedLead.messages.firstIndex(where: \.isGapMarker), 1, "GAP must remain strictly between Y and X@10")
+        XCTAssertNil(reloadedLead.messages.first?.timeLabel, "Leading Y(nil) before GAP+X@10 must stay nil on reload")
     }
 }

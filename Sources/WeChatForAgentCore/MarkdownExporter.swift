@@ -2122,9 +2122,9 @@ public final class MarkdownExporter {
         for inIdx in newIndices {
             let msg = remappedIncoming[inIdx]
             let isContiguousWithLastRun = (runs.last?.items.last?.inIdx == inIdx - 1) && incomingGapBefore[inIdx] == nil
-            let isContiguousWithLeading = (leadingUnstamped.last?.inIdx == inIdx - 1) && incomingGapBefore[inIdx] == nil
+            let crossedMatchedSinceLeading = leadingUnstamped.last.map { $0.inIdx != inIdx - 1 } ?? false
 
-            if !leadingUnstamped.isEmpty && !isContiguousWithLeading {
+            if !leadingUnstamped.isEmpty && crossedMatchedSinceLeading {
                 flushAnchoredOrEnd(leadingUnstamped)
                 leadingUnstamped.removeAll(keepingCapacity: true)
             }
