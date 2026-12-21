@@ -1943,11 +1943,11 @@ public final class MarkdownExporter {
             let inNorm = incomingNorms[inIdx]
             let inEff = incomingEffectiveTimes[inIdx]
 
-            // Prefer the earliest unused candidate strictly AFTER `lastMatchedEIdx` so repeated same-minute
-            // replies (e.g. `[B@11, A@11, B@11, C@12]` + `[A@11, X@11, GAP, B@11, Z(nil)]`) preserve monotonic
-            // match ordering instead of inverting `[lowerSlot, upperSlot]` bounds!
-            func pickCandidate<S: Sequence>(from candidates: S) -> Int? where S.Element == Int {
-                var fallbackEarlier: Int? = nil
+            // Prefer ANY forward candidate (`eIdx > lastMatchedEIdx`) across ALL three paths (A, B, C)
+            // before falling back to an earlier unused index (`fallbackEarlier`), so an unstamped post-gap
+            // duplicate in Path C is never skipped in favor of a pre-anchor duplicate in Path A!
+            var fallbackEarlier: Int? = nil
+            func pickForwardCandidate<S: Sequence>(from candidates: S) -> Int? where S.Element == Int {
                 for eIdx in candidates where !usedExisting.contains(eIdx) {
                     if isValidStep5Match(eIdx: eIdx, inIdx: inIdx, msg: msg, inNorm: inNorm, inEff: inEff) {
                         if eIdx > lastMatchedEIdx {
@@ -1958,7 +1958,7 @@ public final class MarkdownExporter {
                         }
                     }
                 }
-                return fallbackEarlier
+                return nil
             }
 
             var matchedEIdx: Int? = nil
@@ -1967,18 +1967,22 @@ public final class MarkdownExporter {
             if let inEff {
                 let exactKey = "\(msg.side.rawValue)|\(inEff)|\(inNorm)"
                 if let exactCandidates = exactStampedByKey[exactKey] {
-                    matchedEIdx = pickCandidate(from: exactCandidates)
+                    matchedEIdx = pickForwardCandidate(from: exactCandidates)
                 }
             }
 
             // Fast path B: fuzzy/OCR-jitter match within the EXACT same comparable timestamp section anywhere in archive.
             if matchedEIdx == nil, let inEff, let sectionCandidates = indicesByEffectiveTime[inEff] {
-                matchedEIdx = pickCandidate(from: sectionCandidates)
+                matchedEIdx = pickForwardCandidate(from: sectionCandidates)
             }
 
             // Fallback C: bounded trailing-window match (handles nil-timestamped or cross-format entries safely).
             if matchedEIdx == nil {
-                matchedEIdx = pickCandidate(from: windowStart..<existingReal.count)
+                matchedEIdx = pickForwardCandidate(from: windowStart..<existingReal.count)
+            }
+
+            if matchedEIdx == nil {
+                matchedEIdx = fallbackEarlier
             }
 
             if let eIdx = matchedEIdx {

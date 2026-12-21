@@ -1455,5 +1455,53 @@ final class CodexRegressionAuditTests: XCTestCase {
         XCTAssertEqual(reloadedMonoDup.messages.map(\.isGapMarker), [false, false, false, true, false, false, false])
         let reloadedZMono = try XCTUnwrap(reloadedMonoDup.messages.first(where: { $0.text == "Z紧跟第二B" }))
         XCTAssertEqual(reloadedZMono.timeLabel, "2026-12-22 11:00", "Z after second B@11 must inherit 11:00 on reload")
+
+        //    8) `[B@11, A@11, GAP, B(nil), C@12]` + `[A@11, X@11, B@11, Z(nil)]` (B >= 8 chars):
+        //       Must defer earlier Path-A fallback so Path C matches forward B(nil) at index 2 ->
+        //       `[B@11, A@11, X@11, B@11, Z@11, C@12]` with gap healed and second B upgraded to 11:00!
+        let crossPathDir = dir.appendingPathComponent("cross-path-forward-match", isDirectory: true)
+        let longB = "这是一条超过八个字的重复回复消息"
+        _ = try healExporter.export(
+            draft: ChatSessionDraft(
+                title: "跨路径前向匹配测试",
+                isGroup: false,
+                source: .ambientOCR,
+                messages: [
+                    ChatMessage(sender: "Alice", side: .peer, text: longB, timeLabel: "2026-12-22 11:00"),
+                    ChatMessage(sender: "Bob", side: .peer, text: "A锚点消息", timeLabel: "2026-12-22 11:00"),
+                    ChatMessage(sender: "系统", side: .system, text: "旧断层", isGapMarker: true),
+                    ChatMessage(sender: "Alice", side: .peer, text: longB, timeLabel: nil),
+                    ChatMessage(sender: "Bob", side: .peer, text: "C十二点消息", timeLabel: "2026-12-22 12:00"),
+                ]
+            ),
+            to: crossPathDir,
+            redaction: .disabled,
+            mergeExisting: true
+        )
+        let crossPathRes = try healExporter.export(
+            draft: ChatSessionDraft(
+                title: "跨路径前向匹配测试",
+                isGroup: false,
+                source: .ambientOCR,
+                messages: [
+                    ChatMessage(sender: "Bob", side: .peer, text: "A锚点消息", timeLabel: "2026-12-22 11:00"),
+                    ChatMessage(sender: "Alice", side: .peer, text: "X中间插播", timeLabel: "2026-12-22 11:00"),
+                    ChatMessage(sender: "Alice", side: .peer, text: longB, timeLabel: "2026-12-22 11:00"),
+                    ChatMessage(sender: "Bob", side: .peer, text: "Z紧跟补齐B", timeLabel: nil),
+                ]
+            ),
+            to: crossPathDir,
+            redaction: .disabled,
+            mergeExisting: true
+        )
+        let reloadedCrossPath = try XCTUnwrap(healExporter.loadDraft(fromArchivedFile: crossPathRes.summary.fileURL))
+        XCTAssertFalse(reloadedCrossPath.messages.contains(where: \.isGapMarker), "Bridging [A, X, B] must heal the old gap on disk")
+        XCTAssertEqual(
+            reloadedCrossPath.messages.map(\.text),
+            [longB, "A锚点消息", "X中间插播", longB, "Z紧跟补齐B", "C十二点消息"],
+            "Forward candidate in Path C must beat earlier Path-A fallback"
+        )
+        XCTAssertEqual(reloadedCrossPath.messages[3].timeLabel, "2026-12-22 11:00", "Second B must be upgraded to 11:00 on disk")
+        XCTAssertEqual(reloadedCrossPath.messages[4].timeLabel, "2026-12-22 11:00", "Z after upgraded B must inherit 11:00 on disk")
     }
 }
