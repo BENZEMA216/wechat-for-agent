@@ -1318,5 +1318,49 @@ final class CodexRegressionAuditTests: XCTestCase {
         XCTAssertEqual(reloadedMatchedPrev.messages.map(\.isGapMarker), [false, false, true, false, true, false])
         let reloadedYAfterA = try XCTUnwrap(reloadedMatchedPrev.messages.first(where: { $0.text == "Y紧跟A" }))
         XCTAssertEqual(reloadedYAfterA.timeLabel, "2026-12-22 09:00", "Y contiguous after matched A@09 must inherit 09:00 on reload")
+
+        //    5) `[B@11, C@12]` + `[Y(nil), GAP, B@11, Z(nil)]` MUST use matched B@11 as upper bound for Y:
+        //       `[Y(nil), GAP, B@11, Z@11, C@12]` on disk reload!
+        let rightBoundDir = dir.appendingPathComponent("right-matched-upper-bound", isDirectory: true)
+        _ = try healExporter.export(
+            draft: ChatSessionDraft(
+                title: "右侧上界锚定测试",
+                isGroup: false,
+                source: .ambientOCR,
+                messages: [
+                    ChatMessage(sender: "Alice", side: .peer, text: "B十一点", timeLabel: "2026-12-22 11:00"),
+                    ChatMessage(sender: "Bob", side: .peer, text: "C十二点", timeLabel: "2026-12-22 12:00"),
+                ]
+            ),
+            to: rightBoundDir,
+            redaction: .disabled,
+            mergeExisting: true
+        )
+        let rightBoundRes = try healExporter.export(
+            draft: ChatSessionDraft(
+                title: "右侧上界锚定测试",
+                isGroup: false,
+                source: .ambientOCR,
+                messages: [
+                    ChatMessage(sender: "Alice", side: .peer, text: "Y断层前无时间", timeLabel: nil),
+                    ChatMessage(sender: "系统", side: .system, text: "跳过消息", isGapMarker: true),
+                    ChatMessage(sender: "Alice", side: .peer, text: "B十一点", timeLabel: "2026-12-22 11:00"),
+                    ChatMessage(sender: "Bob", side: .peer, text: "Z紧跟B", timeLabel: nil),
+                ]
+            ),
+            to: rightBoundDir,
+            redaction: .disabled,
+            mergeExisting: true
+        )
+        let reloadedRightBound = try XCTUnwrap(healExporter.loadDraft(fromArchivedFile: rightBoundRes.summary.fileURL))
+        XCTAssertEqual(
+            reloadedRightBound.messages.filter { !$0.isGapMarker }.map(\.text),
+            ["Y断层前无时间", "B十一点", "Z紧跟B", "C十二点"],
+            "Y(nil) before GAP+matched B@11 must stay before B@11 (NEVER move after C@12!)"
+        )
+        XCTAssertEqual(reloadedRightBound.messages.map(\.isGapMarker), [false, true, false, false, false])
+        XCTAssertNil(reloadedRightBound.messages.first?.timeLabel, "Y before GAP+B@11 must remain nil on reload")
+        let reloadedZAfterB = try XCTUnwrap(reloadedRightBound.messages.first(where: { $0.text == "Z紧跟B" }))
+        XCTAssertEqual(reloadedZAfterB.timeLabel, "2026-12-22 11:00", "Z contiguous after B@11 must inherit 11:00 on reload")
     }
 }

@@ -2112,9 +2112,10 @@ public final class MarkdownExporter {
             {
                 runs.append(TimeRun(anchor: .exactSlot(prevMatchedEIdx + 1), items: items))
             } else if let lastInIdx = items.last?.inIdx,
-                      incomingGapBefore[lastInIdx + 1] == nil,
                       let nextMatchedEIdx = ((lastInIdx + 1)..<incomingReal.count).compactMap({ matchedEIdxByInIdx[$0] }).first
             {
+                // Any matched item to the right is a strict chronological upper bound (even across a gap;
+                // the gap marker itself prevents timestamp inheritance).
                 runs.append(TimeRun(anchor: .exactSlot(nextMatchedEIdx), items: items))
             } else {
                 runs.append(TimeRun(anchor: .end, items: items))
