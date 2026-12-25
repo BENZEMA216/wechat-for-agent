@@ -136,6 +136,144 @@ final class RedactorExporterAndSkillTests: XCTestCase {
         XCTAssertNil(RawMemoryBridge.validatedLoopbackEndpoint("http://127.0.0.1:8765/other"))
     }
 
+    func testRawMemoryBridgeSchemaAlignment() throws {
+        // 1. defaultDeviceID aligns with Hub runtime.py (CONTEXT_HUB_DEVICE_ID -> short hostname -> mac-local)
+        XCTAssertEqual(
+            RawMemoryBridge.defaultDeviceID(environment: ["CONTEXT_HUB_DEVICE_ID": "  mac-studio  "], hostName: "other.local"),
+            "mac-studio"
+        )
+        XCTAssertEqual(
+            RawMemoryBridge.defaultDeviceID(environment: [:], hostName: "dev-mbp.local"),
+            "dev-mbp"
+        )
+        XCTAssertEqual(
+            RawMemoryBridge.defaultDeviceID(environment: [:], hostName: ""),
+            "mac-local"
+        )
+
+        // 2. sanitizedReplyToID enforces Hub chat.py rule and rejects placeholders/path chars
+        XCTAssertEqual(RawMemoryBridge.sanitizedReplyToID("srv_1001"), "srv_1001")
+        XCTAssertEqual(RawMemoryBridge.sanitizedReplyToID("  12345  "), "12345")
+        XCTAssertNil(RawMemoryBridge.sanitizedReplyToID(nil))
+        XCTAssertNil(RawMemoryBridge.sanitizedReplyToID(""))
+        XCTAssertNil(RawMemoryBridge.sanitizedReplyToID("0"))
+        XCTAssertNil(RawMemoryBridge.sanitizedReplyToID("True"))
+        XCTAssertNil(RawMemoryBridge.sanitizedReplyToID("false"))
+        XCTAssertNil(RawMemoryBridge.sanitizedReplyToID("bad/path"))
+
+        // 3. buildEvents emits device_id, provenance.content_hash, context.recalled, and optional reply_to_id
+        let draft = ChatSessionDraft(
+            title: "项目同步群",
+            isGroup: true,
+            source: .fileImport,
+            messages: [
+                ChatMessage(
+                    id: "srv_1001",
+                    sender: "Alice",
+                    side: .peer,
+                    text: "请确认今天发布窗口",
+                    timestampMs: 1_791_111_111_000,
+                    quoteText: "旧引用但无原生ID"
+                ),
+                ChatMessage(
+                    id: "srv_1002",
+                    sender: "我",
+                    side: .selfUser,
+                    text: "确认，走 21:00 窗口",
+                    timestampMs: 1_791_111_112_000,
+                    sharedURL: "https://example.com/release",
+                    replyToId: "srv_1001"
+                ),
+                ChatMessage(
+                    id: "srv_1003",
+                    sender: "Alice",
+                    side: .peer,
+                    text: "Alice 撤回了一条消息",
+                    timestampMs: 1_791_111_113_000,
+                    sharedURL: "https://example.com/should-not-emit",
+                    replyToId: "srv_1001",
+                    recalled: true
+                ),
+                ChatMessage(sender: "系统", side: .system, text: "--- gap ---", isGapMarker: true),
+            ],
+            exportedAt: Date(timeIntervalSince1970: 1_791_111_100)
+        )
+
+        let events = RawMemoryBridge.buildEvents(draft: draft, deviceID: "bench-mac")
+        XCTAssertEqual(events.count, 3)
+        XCTAssertTrue(JSONSerialization.isValidJSONObject(["events": events]))
+
+        // First message: normal active message, NO fabricated reply_to_id despite quoteText
+        let ev0 = events[0]
+        XCTAssertEqual(ev0["device_id"] as? String, "bench-mac")
+        XCTAssertEqual(ev0["source"] as? String, "wechat")
+        XCTAssertEqual(ev0["kind"] as? String, "message")
+        let ctx0 = try XCTUnwrap(ev0["context"] as? [String: Any])
+        XCTAssertEqual(ctx0["recalled"] as? Bool, false)
+        XCTAssertEqual(ctx0["message_state"] as? String, "active")
+        XCTAssertNil(ctx0["reply_to_id"])
+        let prov0 = try XCTUnwrap(ev0["provenance"] as? [String: Any])
+        let hash0 = try XCTUnwrap(prov0["content_hash"] as? String)
+        XCTAssertEqual(hash0.count, 16)
+        let priv0 = try XCTUnwrap(ev0["privacy"] as? [String: Any])
+        XCTAssertEqual(priv0["tier"] as? String, "local_only")
+        XCTAssertEqual(priv0["locked"] as? Bool, true)
+
+        // Second message: explicit reply_to_id preserved & reflected in deterministic content_hash
+        let ev1 = events[1]
+        XCTAssertEqual(ev1["actor"] as? String, "self")
+        XCTAssertEqual(ev1["device_id"] as? String, "bench-mac")
+        let ctx1 = try XCTUnwrap(ev1["context"] as? [String: Any])
+        XCTAssertEqual(ctx1["recalled"] as? Bool, false)
+        XCTAssertEqual(ctx1["reply_to_id"] as? String, "srv_1001")
+        let prov1 = try XCTUnwrap(ev1["provenance"] as? [String: Any])
+        let hash1 = try XCTUnwrap(prov1["content_hash"] as? String)
+        XCTAssertEqual(hash1.count, 16)
+        XCTAssertNotEqual(hash0, hash1)
+        let content1 = try XCTUnwrap(ev1["content"] as? [String: Any])
+        XCTAssertEqual(content1["url"] as? String, "https://example.com/release")
+
+        // Third message: recalled=true, message_state="recalled", suppresses url & reply_to_id, stays local_only locked
+        let ev2 = events[2]
+        let ctx2 = try XCTUnwrap(ev2["context"] as? [String: Any])
+        XCTAssertEqual(ctx2["recalled"] as? Bool, true)
+        XCTAssertEqual(ctx2["message_state"] as? String, "recalled")
+        XCTAssertNil(ctx2["reply_to_id"])
+        let content2 = try XCTUnwrap(ev2["content"] as? [String: Any])
+        XCTAssertNil(content2["url"])
+        let priv2 = try XCTUnwrap(ev2["privacy"] as? [String: Any])
+        XCTAssertEqual(priv2["tier"] as? String, "local_only")
+        XCTAssertEqual(priv2["locked"] as? Bool, true)
+
+        // 4. Legacy ChatMessage JSON without replyToId/recalled decodes backwards-compatibly
+        let legacyJSON = #"{"id":"msg_legacy","sender":"Alice","side":"peer","text":"hello","isGapMarker":false}"#
+        let decoded = try JSONDecoder().decode(ChatMessage.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.id, "msg_legacy")
+        XCTAssertNil(decoded.replyToId)
+        XCTAssertFalse(decoded.recalled)
+
+        // 5. ClipboardAndFileParser extracts unambiguous replyToId from JSON exports and drops conflicting IDs
+        let parser = ClipboardAndFileParser()
+        let weflowJSON = """
+        {
+          "session": {"name": "研发群", "type": "group"},
+          "messages": [
+            {"serverId": "1001", "senderName": "Alice", "content": "原消息内容", "timestamp": 1791111111},
+            {"serverId": "1002", "senderName": "Bob", "content": "同意方案", "timestamp": 1791111112, "referMsg": {"serverId": "1001", "senderName": "Alice", "content": "原消息内容"}},
+            {"serverId": "1003", "senderName": "Bob", "content": "冲突引用", "timestamp": 1791111113, "replyToMessageId": "1001", "quoteId": "9999"}
+          ]
+        }
+        """
+        let tmpJSON = FileManager.default.temporaryDirectory.appendingPathComponent("wfa-bridge-schema-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmpJSON) }
+        try Data(weflowJSON.utf8).write(to: tmpJSON)
+        let parsedDraft = try XCTUnwrap(try parser.parseFile(at: tmpJSON).first)
+        XCTAssertEqual(parsedDraft.messages.count, 3)
+        XCTAssertNil(parsedDraft.messages[0].replyToId)
+        XCTAssertEqual(parsedDraft.messages[1].replyToId, "1001")
+        XCTAssertNil(parsedDraft.messages[2].replyToId)
+    }
+
     func testRecognizerBubblesAndPendingSenderOrder() {
         let recognizer = WeChatFrameRecognizer()
         let obs: [WeChatFrameRecognizer.ObsItem] = [
