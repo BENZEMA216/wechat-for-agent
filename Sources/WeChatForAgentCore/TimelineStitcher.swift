@@ -789,10 +789,15 @@ public final class TimelineStitcher {
 
         // Link card whose URL was enriched in one frame matches the unenriched card in an adjacent scroll frame.
         if a.bubble.sharedURL != nil || b.bubble.sharedURL != nil {
+            let sa = a.bubble.sharedURL.map { a.bubble.text.replacingOccurrences(of: $0, with: "") } ?? a.bubble.text
+            let sb = b.bubble.sharedURL.map { b.bubble.text.replacingOccurrences(of: $0, with: "") } ?? b.bubble.text
             let na = baseNormWithoutSharedURL(a)
             let nb = baseNormWithoutSharedURL(b)
             if na == nb { return true }
-            if min(na.count, nb.count) >= 10 && diceBigramSimilarity(na, nb) >= 0.84 {
+            if min(na.count, nb.count) >= 10
+                && !TextSanitizer.hasConflictingNumericTokens(sa, sb)
+                && diceBigramSimilarity(na, nb) >= 0.84
+            {
                 return true
             }
         }
@@ -801,19 +806,38 @@ public final class TimelineStitcher {
         let shorter = a.norm.count <= b.norm.count ? a : b
         let longer = a.norm.count <= b.norm.count ? b : a
         if shorter.norm.count >= 4 {
-            if shorter.bubble.isTopClipped && longer.norm.hasSuffix(shorter.norm) {
+            if shorter.bubble.isTopClipped
+                && longer.norm.hasSuffix(shorter.norm)
+                && !TextSanitizer.splitsNumericBoundary(shorter: shorter.norm, in: longer.norm, isPrefix: false)
+            {
                 return true
             }
-            if shorter.bubble.isBottomClipped && longer.norm.hasPrefix(shorter.norm) {
+            if shorter.bubble.isBottomClipped
+                && longer.norm.hasPrefix(shorter.norm)
+                && !TextSanitizer.splitsNumericBoundary(shorter: shorter.norm, in: longer.norm, isPrefix: true)
+            {
                 return true
             }
-            if (shorter.bubble.isTopClipped || shorter.bubble.isBottomClipped) && longer.norm.contains(shorter.norm) {
-                return true
+            if (shorter.bubble.isTopClipped || shorter.bubble.isBottomClipped),
+               let range = longer.norm.range(of: shorter.norm)
+            {
+                let prefixPart = String(longer.norm[..<range.upperBound])
+                let suffixPart = String(longer.norm[range.lowerBound...])
+                let badLeft = range.lowerBound > longer.norm.startIndex
+                    && TextSanitizer.splitsNumericBoundary(shorter: suffixPart, in: longer.norm, isPrefix: false)
+                let badRight = range.upperBound < longer.norm.endIndex
+                    && TextSanitizer.splitsNumericBoundary(shorter: prefixPart, in: longer.norm, isPrefix: true)
+                if !badLeft && !badRight {
+                    return true
+                }
             }
         }
 
-        // Tolerate tiny Vision OCR 1-2 character jitter on longer bubbles (>= 10 normalized chars)
-        if min(a.norm.count, b.norm.count) >= 10 {
+        // Tolerate tiny Vision OCR 1-2 character jitter on longer bubbles (>= 10 normalized chars),
+        // but NEVER collapse two distinct messages whose numeric/price tokens disagree!
+        if min(a.norm.count, b.norm.count) >= 10
+            && !TextSanitizer.hasConflictingNumericTokens(a.bubble.text, b.bubble.text)
+        {
             let sim = diceBigramSimilarity(a.norm, b.norm)
             if sim >= 0.86 {
                 return true
@@ -843,16 +867,15 @@ public final class TimelineStitcher {
         let uNorms = uLines.map(TextSanitizer.normalizeForDedup)
         let lNorms = lLines.map(TextSanitizer.normalizeForDedup)
 
-        func digitsOnly(_ s: String) -> String {
-            String(s.unicodeScalars.filter { CharacterSet.decimalDigits.contains($0) })
-        }
-
-        func linesMatch(_ a: String, _ b: String) -> Bool {
-            guard !a.isEmpty && !b.isEmpty else { return false }
-            if a == b { return true }
-            // Never fuzzy-match two lines whose digits differ (e.g. numbered items "第4行" vs "第7行" or timestamps).
-            if min(a.count, b.count) >= 10 && digitsOnly(a) == digitsOnly(b) {
-                return diceBigramSimilarity(a, b) >= 0.86
+        func linesMatch(rawA: String, normA: String, rawB: String, normB: String) -> Bool {
+            guard !normA.isEmpty && !normB.isEmpty else { return false }
+            if normA == normB { return true }
+            // Never fuzzy-match two lines whose semantic numeric/price tokens disagree (e.g. "1.5万" vs "15万",
+            // "1500元" vs "1500万", "两万" vs "三万", or numbered items "第4行" vs "第7行").
+            if min(normA.count, normB.count) >= 10
+                && !TextSanitizer.hasConflictingNumericTokens(rawA, rawB)
+            {
+                return diceBigramSimilarity(normA, normB) >= 0.86
             }
             return false
         }
@@ -862,9 +885,10 @@ public final class TimelineStitcher {
             var ok = true
             var matchedChars = 0
             for i in 0..<k {
-                let ua = uNorms[uLines.count - k + i]
+                let uIdx = uLines.count - k + i
+                let ua = uNorms[uIdx]
                 let lb = lNorms[i]
-                if !linesMatch(ua, lb) {
+                if !linesMatch(rawA: uLines[uIdx], normA: ua, rawB: lLines[i], normB: lb) {
                     ok = false
                     break
                 }

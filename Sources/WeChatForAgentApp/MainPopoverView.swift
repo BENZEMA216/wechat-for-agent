@@ -117,13 +117,18 @@ struct MainPopoverView: View {
             Spacer(minLength: 2)
 
             Button {
-                state.grabCurrentChatAndCopy()
+                switch HotKeyCopyRoutingPolicy.targetForInstantGrabShortcut(hasBasketItems: state.hasBasketItems) {
+                case .grabCurrentChat:
+                    state.grabCurrentChatAndCopy(ignoreBasket: true)
+                case .copyBasket:
+                    state.copyBasketToClipboard()
+                }
             } label: {
                 headerChip(symbol: state.isGrabbingCurrentChat ? "hourglass" : "doc.on.doc", text: "⌥⇧C")
             }
             .buttonStyle(.plain)
             .disabled(state.isGrabbingCurrentChat)
-            .help(state.hasBasketItems ? "复制发送篮到剪贴板（⌥⇧C）" : "复制当前会话到剪贴板，不切窗口（⌥⇧C）")
+            .help("复制当前会话到剪贴板，不切窗口（⌥⇧C）")
 
             Button(action: onOpenQuickPicker) {
                 headerChip(symbol: "magnifyingglass", text: "⌥⇧W")

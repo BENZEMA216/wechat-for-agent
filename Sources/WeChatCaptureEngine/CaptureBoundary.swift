@@ -2,6 +2,7 @@ import AppKit
 @preconcurrency import ApplicationServices
 import CoreGraphics
 import Foundation
+import Security
 
 public struct WeChatWindowInfo: Equatable, Sendable {
     public let windowID: CGWindowID
@@ -14,6 +15,25 @@ public struct WeChatWindowInfo: Equatable, Sendable {
 /// Inspects active console session, permissions, and visible WeChat chat windows strictly via official macOS APIs.
 public enum CaptureBoundary {
     public static let chatBundleID = "com.tencent.xinWeChat"
+
+    private final class LiveScreenCaptureState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var verified = false
+
+        func set(_ value: Bool) {
+            lock.lock()
+            verified = value
+            lock.unlock()
+        }
+
+        func get() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return verified
+        }
+    }
+
+    private static let liveScreenCaptureState = LiveScreenCaptureState()
 
     private static let ignoredExactTitles: Set<String> = [
         "朋友圈", "视频号", "小程序", "图片查看", "图片与视频", "文件预览",
@@ -32,13 +52,75 @@ public enum CaptureBoundary {
         return ignoredTitlePrefixes.contains(where: { lower.hasPrefix($0) })
     }
 
+    /// Records whether a live user-initiated ScreenCaptureKit call succeeded in this process.
+    /// Needed because `CGPreflightScreenCaptureAccess()` caches `false` for the lifetime of the
+    /// process on macOS 14–26 even after ScreenCaptureKit authorization succeeds.
+    public static func markLiveScreenCaptureVerified(_ verified: Bool) {
+        liveScreenCaptureState.set(verified)
+    }
+
+    public static func isLiveScreenCaptureVerified() -> Bool {
+        liveScreenCaptureState.get()
+    }
+
     public static func hasScreenCapturePermission() -> Bool {
-        CGPreflightScreenCaptureAccess()
+        CGPreflightScreenCaptureAccess() || isLiveScreenCaptureVerified()
+    }
+
+    /// Inspects the running bundle path, sibling duplicate `.app` installations, and signing mode
+    /// so permission-denial toasts and the permission guide can explain stale TCC entries accurately.
+    public static func inspectScreenCaptureDiagnostic(
+        bundleURL: URL = Bundle.main.bundleURL,
+        fileManager: FileManager = .default
+    ) -> ScreenCaptureDiagnostic {
+        let appName = bundleURL.pathExtension.lowercased() == "app"
+            ? bundleURL.lastPathComponent
+            : "WeChat for Agent.app"
+        let home = fileManager.homeDirectoryForCurrentUser
+        let searchCandidates = [
+            URL(fileURLWithPath: "/Applications").appendingPathComponent(appName),
+            home.appendingPathComponent("Applications").appendingPathComponent(appName),
+            home.appendingPathComponent("Downloads").appendingPathComponent(appName),
+        ]
+        var existingPaths: [String] = []
+        for candidate in searchCandidates {
+            var isDir: ObjCBool = false
+            if fileManager.fileExists(atPath: candidate.path, isDirectory: &isDir), isDir.boolValue {
+                existingPaths.append(candidate.resolvingSymlinksInPath().path)
+            }
+        }
+        return ScreenCaptureDiagnostic.evaluate(
+            runningBundlePath: bundleURL.resolvingSymlinksInPath().path,
+            candidateAppPaths: existingPaths,
+            isAdHocSigned: isBundleAdHocSigned(bundleURL: bundleURL),
+            preflightGranted: CGPreflightScreenCaptureAccess()
+        )
+    }
+
+    public static func isBundleAdHocSigned(bundleURL: URL = Bundle.main.bundleURL) -> Bool {
+        var staticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(bundleURL as CFURL, [], &staticCode) == errSecSuccess,
+              let code = staticCode else {
+            return true
+        }
+        var infoCF: CFDictionary?
+        let status = SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF)
+        guard status == errSecSuccess, let info = infoCF as? [String: Any] else {
+            return true
+        }
+        if let flags = info[kSecCodeInfoFlags as String] as? UInt32,
+           (flags & 0x0002) != 0 // kSecCodeSignatureAdhoc
+        {
+            return true
+        }
+        let teamID = (info[kSecCodeInfoTeamIdentifier as String] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return teamID.isEmpty
     }
 
     @discardableResult
     public static func requestScreenCapturePermission() -> Bool {
-        if CGPreflightScreenCaptureAccess() { return true }
+        if hasScreenCapturePermission() { return true }
         return CGRequestScreenCaptureAccess()
     }
 

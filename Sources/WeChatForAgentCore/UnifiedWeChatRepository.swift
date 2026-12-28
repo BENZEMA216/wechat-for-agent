@@ -337,20 +337,22 @@ public final class UnifiedWeChatRepository: Sendable {
             }
         }
 
-        // Apply explicit limit or scope cap
-        if let limit, limit > 0 {
-            return Array(merged.suffix(limit))
-        }
+        // Apply scope cap first so bounded scopes (.last30 / .last50 / .last100) are NEVER widened
+        // by a larger upper-bound `limit`, then apply optional `limit` (e.g. `wechat-ctx read --last N`).
         switch scope {
         case .last30:
-            return Array(merged.suffix(30))
+            merged = Array(merged.suffix(30))
         case .last50:
-            return Array(merged.suffix(50))
+            merged = Array(merged.suffix(50))
         case .last100:
-            return Array(merged.suffix(100))
+            merged = Array(merged.suffix(100))
         case .today, .last7Days, .all:
-            return merged
+            break
         }
+        if let limit, limit > 0, merged.count > limit {
+            return Array(merged.suffix(limit))
+        }
+        return merged
     }
 
     // MARK: - Search

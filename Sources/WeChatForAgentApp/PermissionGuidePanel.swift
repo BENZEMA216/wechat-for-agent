@@ -19,6 +19,7 @@ final class PermissionGuideModel: ObservableObject {
     @Published var isResettingPermission: Bool = false
     @Published var resetFeedbackMessage: String? = nil
     @Published var resetFeedbackIsError: Bool = false
+    @Published var diagnosticWarningMessage: String? = nil
     @Published var draggableAppURL: URL? = nil
     @Published var appDisplayName: String = "WeChat for Agent.app"
 
@@ -583,6 +584,15 @@ final class PermissionGuideController {
         model.draggableAppURL = validatedURL
         model.appDisplayName = validatedURL?.lastPathComponent ?? "WeChat for Agent.app"
 
+        let diag = CaptureBoundary.inspectScreenCaptureDiagnostic()
+        if diag.needsMoveToApplications {
+            model.diagnosticWarningMessage = "当前正从安装包或临时隔离目录运行，请先拖入「应用程序」文件夹后重开。"
+        } else if !diag.duplicateAppBundlePaths.isEmpty {
+            model.diagnosticWarningMessage = "检测到多份 WeChat for Agent.app，请先删掉旧副本，再点下方「清理旧授权」。"
+        } else {
+            model.diagnosticWarningMessage = nil
+        }
+
         if !panel.isVisible {
             userManuallyMoved = false
             lastDockedSettingsCGFrame = nil
@@ -1014,58 +1024,69 @@ struct PermissionGuideView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 4)
 
+            if let warning = model.diagnosticWarningMessage {
+                Text(warning)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(Self.warmOrange)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 4)
+            }
+
             // Screen Recording requires relaunch: quiet before drop, vivid emerald after drop.
             if model.selectedPane == .screenCapture {
                 relaunchButton
                     .padding(.top, 2)
             }
 
+            // Directly surface 1-click stale-TCC cleanup so users who already toggled switches ON
+            // after an upgrade don't have to hunt inside a collapsed footer link.
+            Button {
+                model.onResetPermission?(model.selectedPane)
+            } label: {
+                HStack(spacing: 4) {
+                    if model.isResettingPermission {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.75)
+                    } else {
+                        Image(systemName: "arrow.counterclockwise")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    Text(model.isResettingPermission ? "清理中…" : "已开启仍无效？一键清理旧授权")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .foregroundStyle(.primary.opacity(0.88))
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.05))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(
+                            colorScheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.08),
+                            lineWidth: 0.6
+                        )
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(model.isResettingPermission)
+            .help("覆盖升级后即使系统设置开关显示已开，旧签名记录也会失效；点此清理旧记录后重拖并重启即可生效")
+
             quietFooterLinks
                 .padding(.top, 2)
 
             if model.showUpgradeTip {
-                VStack(spacing: 7) {
-                    Text("覆盖升级后系统可能残留旧签名记录，清理后重拖即可生效。")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    Button {
-                        model.onResetPermission?(model.selectedPane)
-                    } label: {
-                        HStack(spacing: 4) {
-                            if model.isResettingPermission {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                    .scaleEffect(0.75)
-                            } else {
-                                Image(systemName: "arrow.counterclockwise")
-                                    .font(.system(size: 10, weight: .semibold))
-                            }
-                            Text(model.isResettingPermission ? "清理中…" : "一键清理旧授权记录")
-                                .font(.system(size: 11, weight: .medium))
-                        }
-                        .foregroundStyle(.primary.opacity(0.88))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4.5)
-                        .background(
-                            Capsule()
-                                .fill(colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.06))
-                        )
-                        .overlay(
-                            Capsule()
-                                .strokeBorder(
-                                    colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.09),
-                                    lineWidth: 0.6
-                                )
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(model.isResettingPermission)
-                }
-                .padding(.top, 2)
-                .padding(.horizontal, 4)
+                Text("覆盖升级后 macOS 会把旧开关绑定在旧签名上，即使看到开关已打开也会拒绝采集；点上方「一键清理旧授权」后重新拖入并重启即可。")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 2)
+                    .padding(.horizontal, 4)
             }
 
             if let feedback = model.resetFeedbackMessage {
@@ -1211,7 +1232,7 @@ struct PermissionGuideView: View {
             Text("·")
                 .font(.system(size: 10.5))
                 .foregroundStyle(Color.secondary.opacity(0.45))
-            quietLink(model.showUpgradeTip ? "收起提示" : "已勾选仍无效？") {
+            quietLink(model.showUpgradeTip ? "收起说明" : "为什么会失效？") {
                 model.showUpgradeTip.toggle()
             }
         }

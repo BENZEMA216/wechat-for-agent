@@ -1560,6 +1560,24 @@ public final class WeChatFrameRecognizer: Sendable {
 
     public init() {}
 
+    /// Identifies ScreenCaptureKit / macOS TCC Screen Recording denial errors (e.g. `SCStreamError.userDeclined` / `-3801`).
+    public static func isScreenCapturePermissionDeniedError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == SCStreamErrorDomain || nsError.domain == "com.apple.ScreenCaptureKit.SCStreamErrorDomain" {
+            if nsError.code == SCStreamError.userDeclined.rawValue || nsError.code == -3801 {
+                return true
+            }
+        }
+        let desc = "\(nsError.localizedDescription) \(String(describing: error))".lowercased()
+        if desc.contains("declined") && desc.contains("tcc") {
+            return true
+        }
+        if desc.contains("screen recording") && (desc.contains("denied") || desc.contains("not permitted") || desc.contains("declined")) {
+            return true
+        }
+        return false
+    }
+
     /// Captures a single in-memory frame of the target WeChat window using ScreenCaptureKit.
     public func captureWindowImage(windowID: CGWindowID) async throws -> (image: CGImage, windowFrame: CGRect, windowTitle: String)? {
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)

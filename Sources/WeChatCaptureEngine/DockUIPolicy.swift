@@ -15,6 +15,20 @@ public enum DockCopyStrings: Sendable {
     public static let expandDockTooltip = "展开贴窗条"
 }
 
+/// Destination resolved for the global `⌥⇧C` instant-copy shortcut.
+public enum HotKeyCopyTarget: Equatable, Sendable {
+    case grabCurrentChat
+    case copyBasket
+}
+
+/// Pure routing policy ensuring passive `⌘C` basket leftovers NEVER hijack the global `⌥⇧C` shortcut.
+public enum HotKeyCopyRoutingPolicy: Sendable {
+    public static func targetForInstantGrabShortcut(hasBasketItems: Bool) -> HotKeyCopyTarget {
+        _ = hasBasketItems
+        return .grabCurrentChat
+    }
+}
+
 // MARK: - Basket Copy Formatting
 
 /// Pure, view-independent formatter for companion dock & popover basket counts.

@@ -714,7 +714,7 @@ struct SettingsView: View {
             }
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("全局快捷键：⌥⇧C 复制当前会话 / 发送篮 · ⌥⇧W 速选会话")
+                    Text("全局快捷键：⌥⇧C 复制当前会话 · ⌥⇧W 速选会话")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                     if !state.hotKeyConflicts.isEmpty {

@@ -43,7 +43,15 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
 
         hotKeyManager = GlobalHotKeyManager(
             onQuickPicker: { [weak self] in self?.toggleQuickPicker() },
-            onInstantGrab: { [weak self] in self?.appState.grabCurrentChatAndCopy() }
+            onInstantGrab: { [weak self] in
+                guard let self else { return }
+                switch HotKeyCopyRoutingPolicy.targetForInstantGrabShortcut(hasBasketItems: self.appState.hasBasketItems) {
+                case .grabCurrentChat:
+                    self.appState.grabCurrentChatAndCopy(ignoreBasket: true)
+                case .copyBasket:
+                    self.appState.copyBasketToClipboard()
+                }
+            }
         )
         hotKeyManager?.registerDefaults()
         appState.hotKeyConflicts = hotKeyManager?.failedShortcuts ?? []

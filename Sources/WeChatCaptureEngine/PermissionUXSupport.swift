@@ -129,6 +129,55 @@ public enum DockPermissionPolicy {
         )
     }
 
+    /// Actionable overlay toast for typed live-capture failures, clearly surfacing stale TCC
+    /// upgrade mismatches, duplicate `.app` bundles, and disk-image launches instead of a vague fallback.
+    public static func captureFailureToast(
+        for failure: CaptureFailureToastKind,
+        status: PermissionStatus
+    ) -> ToastMessageSpec {
+        switch failure {
+        case let .screenRecordingDenied(diagnostic):
+            if diagnostic.needsMoveToApplications {
+                return ToastMessageSpec(
+                    title: "请先将 App 拖入「应用程序」",
+                    subtitle: "直接从安装包或临时隔离目录运行会导致系统权限失效，请拖入 /Applications 后重新打开",
+                    style: .warning,
+                    durationSeconds: 4.2
+                )
+            }
+            if !diagnostic.duplicateAppBundlePaths.isEmpty {
+                return ToastMessageSpec(
+                    title: "检测到多份 WeChat for Agent.app",
+                    subtitle: "系统可能把权限授给了旧副本，请删掉多余副本后点左侧橙色图标「清理旧授权」并重启",
+                    style: .warning,
+                    durationSeconds: 4.5
+                )
+            }
+            return ToastMessageSpec(
+                title: "系统仍拒绝「屏幕录制」权限",
+                subtitle: "即使开关显示已开，覆盖升级后旧签名记录也会失效；请点左侧橙色图标「一键清理旧授权」并重启",
+                style: .warning,
+                durationSeconds: 4.5
+            )
+        case .noWeChatWindow:
+            return ToastMessageSpec(
+                title: "未检测到打开的微信窗口",
+                subtitle: "请先打开微信主窗口并点进一个会话后再试",
+                style: .warning,
+                durationSeconds: 2.8
+            )
+        case .sessionUnavailable:
+            return ToastMessageSpec(
+                title: "当前桌面会话不可抓取",
+                subtitle: "请解锁屏幕并保持微信主窗口可见后重试",
+                style: .warning,
+                durationSeconds: 2.8
+            )
+        case .noReadableMessages:
+            return noCurrentChatToast(for: status)
+        }
+    }
+
     public static func warningTooltip(for status: PermissionStatus) -> String {
         switch (status.hasScreenRecording, status.hasAccessibility) {
         case (false, false):
@@ -467,4 +516,70 @@ public struct TCCResetPlan: Equatable, Sendable {
             bundleIdentifier: raw
         )
     }
+}
+
+/// Pure, testable diagnostic snapshot explaining WHY macOS denied Screen Recording even when the
+/// user sees all switches toggled ON in System Settings.
+public struct ScreenCaptureDiagnostic: Equatable, Sendable {
+    public let runningBundlePath: String
+    public let isRunningFromDiskImage: Bool
+    public let isAppTranslocated: Bool
+    public let duplicateAppBundlePaths: [String]
+    public let isAdHocSigned: Bool
+    public let preflightGranted: Bool
+
+    public var needsMoveToApplications: Bool {
+        isRunningFromDiskImage || isAppTranslocated
+    }
+
+    public init(
+        runningBundlePath: String,
+        isRunningFromDiskImage: Bool,
+        isAppTranslocated: Bool = false,
+        duplicateAppBundlePaths: [String],
+        isAdHocSigned: Bool,
+        preflightGranted: Bool
+    ) {
+        self.runningBundlePath = runningBundlePath
+        self.isRunningFromDiskImage = isRunningFromDiskImage
+        self.isAppTranslocated = isAppTranslocated
+        self.duplicateAppBundlePaths = duplicateAppBundlePaths
+        self.isAdHocSigned = isAdHocSigned
+        self.preflightGranted = preflightGranted
+    }
+
+    public static func evaluate(
+        runningBundlePath: String,
+        candidateAppPaths: [String],
+        isAdHocSigned: Bool,
+        preflightGranted: Bool
+    ) -> ScreenCaptureDiagnostic {
+        let stdRunning = URL(fileURLWithPath: runningBundlePath).standardizedFileURL.path
+        let isFromDMG = stdRunning.hasPrefix("/Volumes/")
+        let isTranslocated = stdRunning.contains("/AppTranslocation/")
+        var seen = Set<String>([stdRunning])
+        var duplicates: [String] = []
+        for raw in candidateAppPaths {
+            let std = URL(fileURLWithPath: raw).standardizedFileURL.path
+            guard !std.isEmpty, std.hasSuffix(".app"), !seen.contains(std) else { continue }
+            seen.insert(std)
+            duplicates.append(std)
+        }
+        return ScreenCaptureDiagnostic(
+            runningBundlePath: stdRunning,
+            isRunningFromDiskImage: isFromDMG,
+            isAppTranslocated: isTranslocated,
+            duplicateAppBundlePaths: duplicates,
+            isAdHocSigned: isAdHocSigned,
+            preflightGranted: preflightGranted
+        )
+    }
+}
+
+/// Typed capture-failure category used to choose an accurate, actionable overlay toast.
+public enum CaptureFailureToastKind: Equatable, Sendable {
+    case screenRecordingDenied(ScreenCaptureDiagnostic)
+    case noWeChatWindow
+    case sessionUnavailable
+    case noReadableMessages
 }

@@ -159,15 +159,251 @@ public enum TextSanitizer {
         return systemNoiseRegex.firstMatch(in: trimmed, options: [], range: range) != nil
     }
 
+    // Matches ASCII numbers with optional currency prefix ($/¥/€/£ or USD/RMB/CNY/HKD/EUR),
+    // optional decimal fraction, and optional compound magnitude + currency suffix
+    // (e.g. "1.5万元", "1.5万美元", "1500 USD", "RMB12000", "$1500", "1500w", "10%").
+    private static let asciiNumericUnitTokenRegex = try! NSRegularExpression(
+        pattern: #"(?:(?<![A-Za-z0-9.])(usd|rmb|cny|hkd|eur)\s*|([$¥€£])\s*|(?<![A-Za-z0-9.]))(-?\d+(?:,\d{3})*(?:\.\d+)?)(?:(%|‰)|\s*(?:(亿|万|千|百)\s*(元|块|毛|角|分|刀|美金|美元|港币|欧元|人民币|折)?|(元|块|毛|角|分|刀|美金|美元|港币|欧元|人民币|折|usd|rmb|cny|hkd|eur)|([kmbw])(?![A-Za-z0-9])))?"#,
+        options: [.caseInsensitive]
+    )
+    private static let chineseNumeralTokenRegex = try! NSRegularExpression(
+        pattern: #"([零〇一二两三四五六七八九十百千万亿]+(?:点[零〇一二两三四五六七八九十]+)?)(元|块|毛|角|分|刀|美金|美元|港币|欧元|人民币|折|倍|成)?"#
+    )
+    private static let chineseNumeralCharSet = Set<Character>("零〇一二两三四五六七八九十百千万亿")
+    private static let leadingCurrencyScalars = Set<UnicodeScalar>("$¥€£".unicodeScalars)
+    private static let numericUnitLeadingScalars = Set<UnicodeScalar>("%‰亿万千百元块毛角分刀折倍成美港欧人kmbwKMBW".unicodeScalars)
+    private static let asciiCurrencyUnitPrefixes = ["usd", "rmb", "cny", "hkd", "eur"]
+
+    private static func normalizeNumericWidth(_ text: String) -> String {
+        var out = String.UnicodeScalarView()
+        out.reserveCapacity(text.unicodeScalars.count)
+        for scalar in text.unicodeScalars {
+            switch scalar.value {
+            case 0xFF10...0xFF19: // Fullwidth '０'...'９' -> '0'...'9'
+                if let mapped = UnicodeScalar(scalar.value - 0xFF10 + 0x30) {
+                    out.append(mapped)
+                    continue
+                }
+            case 0xFF0E: // Fullwidth '．' -> '.'
+                out.append(".")
+                continue
+            case 0xFF05: // Fullwidth '％' -> '%'
+                out.append("%")
+                continue
+            case 0xFF0D: // Fullwidth '－' -> '-'
+                out.append("-")
+                continue
+            case 0xFF0F: // Fullwidth '／' -> '/'
+                out.append("/")
+                continue
+            case 0xFF1A: // Fullwidth '：' -> ':'
+                out.append(":")
+                continue
+            case 0xFFE5: // Fullwidth '￥' -> '¥'
+                out.append("¥")
+                continue
+            case 0xFF04: // Fullwidth '＄' -> '$'
+                out.append("$")
+                continue
+            case 0xFFE1: // Fullwidth '￡' -> '£'
+                out.append("£")
+                continue
+            default:
+                break
+            }
+            out.append(scalar)
+        }
+        return String(out)
+    }
+
+    private static func isASCIIDigit(_ scalar: UnicodeScalar) -> Bool {
+        scalar.value >= 0x30 && scalar.value <= 0x39
+    }
+
+    private static func isASCIILetter(_ scalar: UnicodeScalar) -> Bool {
+        (scalar.value >= 0x41 && scalar.value <= 0x5A) || (scalar.value >= 0x61 && scalar.value <= 0x7A)
+    }
+
     public static func normalizeForDedup(_ text: String) -> String {
-        let cleaned = sanitize(text, as: .body).lowercased()
-        let filtered = cleaned.unicodeScalars.filter { scalar in
-            CharacterSet.alphanumerics.contains(scalar)
+        let cleaned = normalizeNumericWidth(sanitize(text, as: .body).lowercased())
+        let scalars = Array(cleaned.unicodeScalars)
+        var filtered = String.UnicodeScalarView()
+        filtered.reserveCapacity(scalars.count)
+
+        for i in scalars.indices {
+            let scalar = scalars[i]
+            if CharacterSet.alphanumerics.contains(scalar)
                 || (scalar.value >= 0x4E00 && scalar.value <= 0x9FFF)
                 || (scalar.value >= 0x3040 && scalar.value <= 0x30FF)
+            {
+                filtered.append(scalar)
+                continue
+            }
+
+            let prev: UnicodeScalar? = i > 0 ? scalars[i - 1] : nil
+            let next: UnicodeScalar? = i + 1 < scalars.count ? scalars[i + 1] : nil
+
+            // Preserve leading currency symbols immediately before a digit or "-digit" ("$1500" != "¥1500").
+            if leadingCurrencyScalars.contains(scalar) {
+                var j = i + 1
+                while j < scalars.count && scalars[j].properties.isWhitespace { j += 1 }
+                if j < scalars.count, isASCIIDigit(scalars[j])
+                    || (scalars[j] == "-" && j + 1 < scalars.count && isASCIIDigit(scalars[j + 1]))
+                {
+                    filtered.append(scalar)
+                    continue
+                }
+            }
+
+            // Preserve decimal points, fractions, and ratios flanked by ASCII digits ("1.5万" != "15万", "1/2" != "12").
+            if (scalar == "." || scalar == "/" || scalar == ":"),
+               let p = prev, let n = next, isASCIIDigit(p), isASCIIDigit(n)
+            {
+                filtered.append(scalar)
+                continue
+            }
+
+            // Preserve percent / permille signs immediately after an ASCII digit ("10%" != "10").
+            if (scalar == "%" || scalar == "‰"), let p = prev, isASCIIDigit(p) {
+                filtered.append(scalar)
+                continue
+            }
+
+            // Preserve unary negative signs and numeric ranges ("-50" != "50", "10-20万" != "1020万")
+            // without keeping hyphens inside prose identifiers like "chat-for-agent".
+            if scalar == "-", let n = next, isASCIIDigit(n) {
+                if let p = prev {
+                    if !isASCIILetter(p) {
+                        filtered.append(scalar)
+                        continue
+                    }
+                } else {
+                    filtered.append(scalar)
+                    continue
+                }
+            }
         }
+
         let compact = String(filtered)
         return compact.isEmpty ? singleLine(cleaned) : compact
+    }
+
+    /// Extracts ordered semantic numeric / price / quantity tokens (ASCII decimals + currency/scale units
+    /// and Chinese numeral quantities) so fuzzy / prefix merge paths never collapse distinct values
+    /// such as "1.5万" vs "15万", "RMB12000" vs "RMB15000", "$1500" vs "¥1500", "1.5万元" vs "1.5万美元",
+    /// "1500 USD" vs "1500 RMB", "十万" vs "百万", or "两万" vs "三万".
+    public static func numericSemanticTokens(_ text: String) -> [String] {
+        let normalized = normalizeNumericWidth(sanitize(text, as: .body).lowercased())
+        guard !normalized.isEmpty else { return [] }
+        let ns = normalized as NSString
+        let fullRange = NSRange(location: 0, length: ns.length)
+
+        var positioned: [(location: Int, token: String)] = []
+        var asciiSpans: [NSRange] = []
+
+        for match in asciiNumericUnitTokenRegex.matches(in: normalized, options: [], range: fullRange) {
+            let numRange = match.range(at: 3)
+            guard numRange.location != NSNotFound else { continue }
+            var prefix = ""
+            if match.range(at: 1).location != NSNotFound {
+                prefix = ns.substring(with: match.range(at: 1))
+            } else if match.range(at: 2).location != NSNotFound {
+                prefix = ns.substring(with: match.range(at: 2))
+            }
+            let numStr = ns.substring(with: numRange).replacingOccurrences(of: ",", with: "")
+            var unit = ""
+            if match.range(at: 4).location != NSNotFound {
+                unit = ns.substring(with: match.range(at: 4))
+            } else if match.range(at: 5).location != NSNotFound {
+                unit = ns.substring(with: match.range(at: 5))
+                if match.range(at: 6).location != NSNotFound {
+                    unit += ns.substring(with: match.range(at: 6))
+                }
+            } else if match.range(at: 7).location != NSNotFound {
+                unit = ns.substring(with: match.range(at: 7))
+            } else if match.range(at: 8).location != NSNotFound {
+                unit = ns.substring(with: match.range(at: 8))
+            }
+            positioned.append((match.range.location, "num:\(prefix)\(numStr)\(unit)"))
+            asciiSpans.append(match.range)
+        }
+
+        for match in chineseNumeralTokenRegex.matches(in: normalized, options: [], range: fullRange) {
+            let fullMatch = match.range
+            let overlapsASCII = asciiSpans.contains { NSIntersectionRange($0, fullMatch).length > 0 }
+            if overlapsASCII { continue }
+            let numPart = ns.substring(with: match.range(at: 1))
+            let unitPart = match.range(at: 2).location != NSNotFound ? ns.substring(with: match.range(at: 2)) : ""
+            // Ignore single conversational Chinese digits without an explicit unit/multiplier
+            // (e.g. "看一下", "一起") while capturing multi-char numerals including round magnitudes
+            // ("十万", "百万", "千万", "十亿", "两万", "十五", "一点五") and unit-bearing quantities ("八折", "五块").
+            let isMultiCharNumeral = numPart.count >= 2
+            let hasExplicitUnit = !unitPart.isEmpty
+            guard isMultiCharNumeral || hasExplicitUnit else { continue }
+            positioned.append((fullMatch.location, "zh:\(numPart)\(unitPart)"))
+        }
+
+        positioned.sort { $0.location < $1.location }
+        return positioned.map(\.token)
+    }
+
+    public static func hasConflictingNumericTokens(_ a: String, _ b: String) -> Bool {
+        numericSemanticTokens(a) != numericSemanticTokens(b)
+    }
+
+    /// Returns true when matching `shorter` as a prefix or suffix of `longer` slices right across
+    /// a numeric token or splits a number from its unit (e.g. "报价1500" in "报价15000",
+    /// "报价1500" in "报价1500w" / "报价1500usd", "5万确认" in "1.5万确认", or "报价1.5" in "报价1.5万").
+    public static func splitsNumericBoundary(shorter: String, in longer: String, isPrefix: Bool) -> Bool {
+        guard !shorter.isEmpty, longer.count > shorter.count else { return false }
+        let sScalars = Array(shorter.unicodeScalars)
+        let lScalars = Array(longer.unicodeScalars)
+        guard lScalars.count > sScalars.count else { return false }
+
+        func isNumPart(_ s: UnicodeScalar) -> Bool {
+            isASCIIDigit(s) || s == "." || s == "-"
+        }
+        func isZhNum(_ s: UnicodeScalar) -> Bool {
+            chineseNumeralCharSet.contains(Character(s))
+        }
+        func startsWithCurrencyCode(at idx: Int) -> Bool {
+            let tail = String(String.UnicodeScalarView(lScalars[idx..<min(lScalars.count, idx + 4)])).lowercased()
+            return asciiCurrencyUnitPrefixes.contains { tail.hasPrefix($0) }
+        }
+        func endsWithCurrencyCode(before idx: Int) -> Bool {
+            let start = max(0, idx - 3)
+            let head = String(String.UnicodeScalarView(lScalars[start..<idx])).lowercased()
+            return asciiCurrencyUnitPrefixes.contains { head.hasSuffix($0) }
+        }
+
+        if isPrefix {
+            guard let left = sScalars.last else { return false }
+            let right = lScalars[sScalars.count]
+            if isNumPart(left) && (isNumPart(right) || numericUnitLeadingScalars.contains(right) || startsWithCurrencyCode(at: sScalars.count)) {
+                return true
+            }
+            if isZhNum(left) && (isZhNum(right) || numericUnitLeadingScalars.contains(right)) {
+                return true
+            }
+            if (leadingCurrencyScalars.contains(left) || endsWithCurrencyCode(before: sScalars.count)) && isNumPart(right) {
+                return true
+            }
+            return false
+        } else {
+            let cutIndex = lScalars.count - sScalars.count
+            guard cutIndex > 0, let right = sScalars.first else { return false }
+            let left = lScalars[cutIndex - 1]
+            if isNumPart(left) && (isNumPart(right) || numericUnitLeadingScalars.contains(right) || startsWithCurrencyCode(at: cutIndex)) {
+                return true
+            }
+            if isZhNum(left) && (isZhNum(right) || numericUnitLeadingScalars.contains(right)) {
+                return true
+            }
+            if (leadingCurrencyScalars.contains(left) || endsWithCurrencyCode(before: cutIndex)) && isNumPart(right) {
+                return true
+            }
+            return false
+        }
     }
 
     public static func sha256Prefix(_ text: String, length: Int = 16) -> String {

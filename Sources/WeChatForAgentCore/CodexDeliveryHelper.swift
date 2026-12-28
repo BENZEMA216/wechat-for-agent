@@ -1,5 +1,41 @@
 import Foundation
 
+/// Pure policy determining whether a delivered clipboard bundle / `@path` reference may link
+/// the cumulative full-history archive (`chats/<slug>.md`) or must materialize a scoped snapshot
+/// (`exports/<slug>_<id>.md`) containing strictly the delivered messages.
+public enum DeliveryFileLinkPolicy: Sendable {
+    public enum TargetFileAction: Equatable, Sendable {
+        /// Safe to link the cumulative on-disk archive (`chats/<slug>.md`).
+        case linkFullArchive
+        /// Must materialize a dedicated scoped snapshot containing strictly the delivered messages.
+        case materializeScopedSnapshot
+        /// Omit any file link.
+        case omitFileLink
+    }
+
+    public static func resolveAction(
+        scope: CopyMessageScope,
+        hasSafeLocalArchive: Bool,
+        isUntitledOrExcluded: Bool,
+        requireFileRef: Bool
+    ) -> TargetFileAction {
+        if isUntitledOrExcluded {
+            return requireFileRef ? .materializeScopedSnapshot : .omitFileLink
+        }
+        // Only `.all` may ever point directly at the cumulative full-history archive (`chats/*.md`).
+        // Every bounded scope (`.last30`, `.last50`, `.last100`, `.today`, `.last7Days`) MUST point
+        // strictly to a scoped snapshot containing only the requested messages so Agents never
+        // accidentally ingest unrelated historical messages from the full archive!
+        if scope == .all {
+            if hasSafeLocalArchive {
+                return .linkFullArchive
+            }
+            return requireFileRef ? .materializeScopedSnapshot : .omitFileLink
+        }
+        return .materializeScopedSnapshot
+    }
+}
+
 /// Token-efficient clipboard bundle formatter and safe Codex deep-link builder.
 public struct CodexDeliveryHelper: Sendable {
     public static let maxDeepLinkPromptChars = 2000

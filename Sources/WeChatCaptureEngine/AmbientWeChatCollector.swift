@@ -29,6 +29,27 @@ public enum GrabBackfillStopReason: Equatable, Sendable {
     case cancelled
 }
 
+public enum GrabCaptureFailure: Error, Equatable, Sendable {
+    case alreadyBackfilling
+    case sessionUnavailable
+    case noWeChatWindow
+    case screenRecordingDenied(ScreenCaptureDiagnostic)
+    case noReadableMessages
+
+    public var toastKind: CaptureFailureToastKind {
+        switch self {
+        case .alreadyBackfilling, .noReadableMessages:
+            return .noReadableMessages
+        case .sessionUnavailable:
+            return .sessionUnavailable
+        case .noWeChatWindow:
+            return .noWeChatWindow
+        case let .screenRecordingDenied(diagnostic):
+            return .screenRecordingDenied(diagnostic)
+        }
+    }
+}
+
 public struct GrabBackfillResult: Sendable {
     public let title: String
     public let isGroup: Bool
@@ -543,11 +564,46 @@ public final class AmbientWeChatCollector: ObservableObject {
         onWeChatActivated: (() -> Void)? = nil,
         onProgress: ((GrabBackfillProgress) -> Void)? = nil
     ) async -> GrabBackfillResult? {
-        guard !isBackfilling else { return nil }
-        guard CaptureBoundary.hasScreenCapturePermission(), CaptureBoundary.sessionAvailable() else { return nil }
+        switch await captureCurrentSessionResultToScope(
+            scope: scope,
+            existingStoredMessages: existingStoredMessages,
+            storedMessagesProvider: storedMessagesProvider,
+            allowLivePermissionProbe: false,
+            setClipboardSuppressed: setClipboardSuppressed,
+            markSelfClipboardWrite: markSelfClipboardWrite,
+            onWeChatActivated: onWeChatActivated,
+            onProgress: onProgress
+        ) {
+        case let .success(result):
+            return result
+        case .failure:
+            return nil
+        }
+    }
+
+    /// Typed live-capture variant used by explicit user copy actions (`复制当前会话` / `⌥⇧C`).
+    /// When `allowLivePermissionProbe == true`, bypasses stale process-cached `CGPreflightScreenCaptureAccess()`
+    /// false-negatives by attempting `SCShareableContent` directly, recording live verification on success
+    /// and returning an actionable `.screenRecordingDenied(diagnostic)` on TCC denial.
+    @MainActor
+    public func captureCurrentSessionResultToScope(
+        scope: CopyMessageScope,
+        existingStoredMessages: [ChatMessage] = [],
+        storedMessagesProvider: (@Sendable (String) async -> [ChatMessage])? = nil,
+        allowLivePermissionProbe: Bool = true,
+        setClipboardSuppressed: ((Bool) -> Void)? = nil,
+        markSelfClipboardWrite: ((Int) -> Void)? = nil,
+        onWeChatActivated: (() -> Void)? = nil,
+        onProgress: ((GrabBackfillProgress) -> Void)? = nil
+    ) async -> Result<GrabBackfillResult, GrabCaptureFailure> {
+        guard !isBackfilling else { return .failure(.alreadyBackfilling) }
+        guard CaptureBoundary.sessionAvailable() else { return .failure(.sessionUnavailable) }
+        if !allowLivePermissionProbe && !CaptureBoundary.hasScreenCapturePermission() {
+            return .failure(.screenRecordingDenied(CaptureBoundary.inspectScreenCaptureDiagnostic()))
+        }
         guard let initialWin = CaptureBoundary.findWeChatChatWindow(requireFrontmost: true)
             ?? CaptureBoundary.findWeChatChatWindow(requireFrontmost: false) else {
-            return nil
+            return .failure(.noWeChatWindow)
         }
 
         isBackfilling = true
@@ -573,33 +629,21 @@ public final class AmbientWeChatCollector: ObservableObject {
         let ownerPID = initialWin.ownerPID
         let recognizerRef = recognizer
 
-        // When the user explicitly clicks「复制当前会话」on WeChat's floating non-activating dock pill
-        // while another app (e.g. an IDE on a second display) is frontmost, activate WeChat once before
-        // bottom-seek & upward backfill so synthetic scroll events actually reach the WeChat chat canvas
-        // instead of aborting on Step 1 with `.windowLost`!
-        let canSeekBottom = CaptureBoundary.hasAccessibilityPermission()
-        var activatedWeChat = false
-        if !initialWin.isFrontmost && canSeekBottom {
-            CaptureBoundary.activateWeChat()
-            activatedWeChat = true
-            onWeChatActivated?()
-            // Wait up to 220ms polling until WeChat actually becomes frontmost on dual-display setups.
-            for _ in 0..<8 {
-                if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == CaptureBoundary.chatBundleID {
-                    break
-                }
-                try? await Task.sleep(nanoseconds: 30_000_000)
-            }
-            try? await Task.sleep(nanoseconds: 50_000_000)
-        }
-
         // Fixed header crop rect anchored from `probeStart` so 1-2px per-frame `detectPaneLeft`/`detectHeaderBottom`
         // jitter during scrolling can NEVER flip a pure-emoji chat's header fingerprint and abort on Step 1!
         var fixedHeaderRect: (paneLeft: Double, paneRight: Double, headerBottom: Double)? = nil
 
+        enum FrameCaptureAttempt {
+            case captured(frame: RecognizedChatFrame, geo: BackfillFrameGeo, winFrame: CGRect)
+            case permissionDenied
+            case unavailable
+        }
+
+        @MainActor
         func captureFastGeometry() async -> (geo: BackfillFrameGeo, winFrame: CGRect)? {
             guard CaptureBoundary.sessionAvailable() else { return nil }
             guard let captured = try? await recognizerRef.captureWindowImage(windowID: windowID) else { return nil }
+            CaptureBoundary.markLiveScreenCaptureVerified(true)
             let headerAnchor = fixedHeaderRect
             let geo = await Task.detached(priority: .userInitiated) { () -> BackfillFrameGeo in
                 let g = recognizerRef.inspectGeometryAndHash(
@@ -627,9 +671,26 @@ public final class AmbientWeChatCollector: ObservableObject {
             return (geo, captured.windowFrame)
         }
 
-        func captureOneFrame(fallbackTitle: String?, captureMediaRoot: URL?) async -> (frame: RecognizedChatFrame, geo: BackfillFrameGeo, winFrame: CGRect)? {
-            guard CaptureBoundary.sessionAvailable() else { return nil }
-            guard let captured = try? await recognizerRef.captureWindowImage(windowID: windowID) else { return nil }
+        @MainActor
+        func captureOneFrameAttempt(fallbackTitle: String?, captureMediaRoot: URL?) async -> FrameCaptureAttempt {
+            guard CaptureBoundary.sessionAvailable() else { return .unavailable }
+            let captured: (image: CGImage, windowFrame: CGRect, windowTitle: String)
+            do {
+                guard let cap = try await recognizerRef.captureWindowImage(windowID: windowID) else {
+                    return .unavailable
+                }
+                CaptureBoundary.markLiveScreenCaptureVerified(true)
+                captured = cap
+            } catch {
+                // Only clear live verification on an actual TCC denial error; transient window/display
+                // errors must NOT wipe an already-verified live ScreenCaptureKit session when
+                // `CGPreflightScreenCaptureAccess()` is stale false.
+                if WeChatFrameRecognizer.isScreenCapturePermissionDeniedError(error) || !CaptureBoundary.hasScreenCapturePermission() {
+                    CaptureBoundary.markLiveScreenCaptureVerified(false)
+                    return .permissionDenied
+                }
+                return .unavailable
+            }
             let headerAnchor = fixedHeaderRect
             let result = try? await Task.detached(priority: .userInitiated) { () throws -> (RecognizedChatFrame, BackfillFrameGeo)? in
                 let geo = recognizerRef.inspectGeometryAndHash(
@@ -672,22 +733,93 @@ public final class AmbientWeChatCollector: ObservableObject {
                     )
                 )
             }.value
-            guard let result else { return nil }
-            return (result.0, result.1, captured.windowFrame)
+            guard let result else { return .unavailable }
+            return .captured(frame: result.0, geo: result.1, winFrame: captured.windowFrame)
         }
 
+        @MainActor
+        func captureOneFrame(fallbackTitle: String?, captureMediaRoot: URL?) async -> (frame: RecognizedChatFrame, geo: BackfillFrameGeo, winFrame: CGRect)? {
+            switch await captureOneFrameAttempt(fallbackTitle: fallbackTitle, captureMediaRoot: captureMediaRoot) {
+            case let .captured(frame, geo, winFrame):
+                return (frame, geo, winFrame)
+            case .permissionDenied, .unavailable:
+                return nil
+            }
+        }
+
+        let canSeekBottom = CaptureBoundary.hasAccessibilityPermission()
+        var activatedWeChat = false
         var probeStartWithMedia = !canSeekBottom && planAMediaRoot != nil
-        var initialCaptured = await captureOneFrame(
-            fallbackTitle: "当前微信会话",
-            captureMediaRoot: canSeekBottom ? nil : planAMediaRoot
-        )
+        var initialAttempt: FrameCaptureAttempt? = nil
+
+        // When Screen Recording preflight is not yet verified and WeChat is in the background, probe
+        // ScreenCaptureKit BEFORE activating WeChat so a denied `⌥⇧C` never causes a visible window flash!
+        if !initialWin.isFrontmost && canSeekBottom {
+            if !CaptureBoundary.hasScreenCapturePermission() {
+                let preProbe = await captureOneFrameAttempt(
+                    fallbackTitle: "当前微信会话",
+                    captureMediaRoot: nil
+                )
+                switch preProbe {
+                case .permissionDenied:
+                    return .failure(.screenRecordingDenied(CaptureBoundary.inspectScreenCaptureDiagnostic()))
+                case .captured, .unavailable:
+                    initialAttempt = preProbe
+                }
+            }
+            CaptureBoundary.activateWeChat()
+            activatedWeChat = true
+            onWeChatActivated?()
+            // Wait up to 220ms polling until WeChat actually becomes frontmost on dual-display setups.
+            for _ in 0..<8 {
+                if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == CaptureBoundary.chatBundleID {
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 30_000_000)
+            }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+
+        let firstAttempt: FrameCaptureAttempt
+        if let cached = initialAttempt {
+            firstAttempt = cached
+        } else {
+            firstAttempt = await captureOneFrameAttempt(
+                fallbackTitle: "当前微信会话",
+                captureMediaRoot: canSeekBottom ? nil : planAMediaRoot
+            )
+        }
+
+        var initialCaptured: (frame: RecognizedChatFrame, geo: BackfillFrameGeo, winFrame: CGRect)?
+        switch firstAttempt {
+        case .permissionDenied:
+            return .failure(.screenRecordingDenied(CaptureBoundary.inspectScreenCaptureDiagnostic()))
+        case let .captured(frame, geo, winFrame):
+            initialCaptured = (frame, geo, winFrame)
+        case .unavailable:
+            initialCaptured = nil
+        }
+
         // Image-only screens have 0 text bubbles; retry with Plan A media detection before giving up!
-        if (initialCaptured == nil || initialCaptured!.frame.bubbles.isEmpty), canSeekBottom, planAMediaRoot != nil {
-            initialCaptured = await captureOneFrame(fallbackTitle: "当前微信会话", captureMediaRoot: planAMediaRoot)
-            probeStartWithMedia = true
+        if (initialCaptured == nil || initialCaptured!.frame.bubbles.isEmpty),
+           canSeekBottom,
+           planAMediaRoot != nil
+        {
+            switch await captureOneFrameAttempt(fallbackTitle: "当前微信会话", captureMediaRoot: planAMediaRoot) {
+            case .permissionDenied:
+                return .failure(.screenRecordingDenied(CaptureBoundary.inspectScreenCaptureDiagnostic()))
+            case let .captured(frame, geo, winFrame):
+                initialCaptured = (frame, geo, winFrame)
+                probeStartWithMedia = true
+            case .unavailable:
+                break
+            }
         }
         guard let probeStart = initialCaptured, !probeStart.frame.bubbles.isEmpty else {
-            return nil
+            if !CaptureBoundary.hasScreenCapturePermission() {
+                return .failure(.screenRecordingDenied(CaptureBoundary.inspectScreenCaptureDiagnostic()))
+            }
+            return .failure(.noReadableMessages)
         }
 
         fixedHeaderRect = (probeStart.geo.paneLeft, probeStart.geo.paneRight, probeStart.geo.headerBottom)
@@ -812,7 +944,7 @@ public final class AmbientWeChatCollector: ObservableObject {
                 let headerStable = headerMatchesInitial(afterProbeFast.geo.headerFingerprint)
                 guard headerStable else {
                     Self.cleanupDiscardedSessionCrops(createdPaths: probeStart.frame.newlyCreatedMediaPaths, retainedMessages: [])
-                    return nil
+                    return .failure(.noReadableMessages)
                 }
                 if !afterProbeFast.geo.frameHash.isEmpty && afterProbeFast.geo.frameHash != probeStart.geo.frameHash {
                     var probeRecognized = await captureOneFrame(fallbackTitle: targetTitle, captureMediaRoot: nil)
@@ -824,7 +956,7 @@ public final class AmbientWeChatCollector: ObservableObject {
                         if let extra = probeRecognized?.frame.newlyCreatedMediaPaths {
                             Self.cleanupDiscardedSessionCrops(createdPaths: extra, retainedMessages: [])
                         }
-                        return nil
+                        return .failure(.noReadableMessages)
                     }
                     let probeNow = Date()
                     let startCanonical = probeStart.frame.bubbles.map { b -> CapturedBubble in
@@ -856,7 +988,7 @@ public final class AmbientWeChatCollector: ObservableObject {
                         let jumpResult = await fastJumpToBottom(startGeo: probeRecognized.geo, startWinFrame: probeRecognized.winFrame)
                         guard !jumpResult.switchedChat else {
                             Self.cleanupDiscardedSessionCrops(createdPaths: probeStart.frame.newlyCreatedMediaPaths, retainedMessages: [])
-                            return nil
+                            return .failure(.noReadableMessages)
                         }
                         if autoScroller.isCancelled || autoScroller.didUserIntervene {
                             bottomSeekAbortedByUser = true
@@ -869,7 +1001,7 @@ public final class AmbientWeChatCollector: ObservableObject {
                                 if let extra = bottomFrame?.frame.newlyCreatedMediaPaths {
                                     Self.cleanupDiscardedSessionCrops(createdPaths: extra, retainedMessages: [])
                                 }
-                                return nil
+                                return .failure(.noReadableMessages)
                             }
                             let bottomRetained: [ChatMessage] = bottomFrame.frame.bubbles.compactMap { b in
                                 guard let p = b.mediaPath, !p.isEmpty else { return nil }
@@ -891,7 +1023,7 @@ public final class AmbientWeChatCollector: ObservableObject {
             if let mediaFirst = await captureOneFrame(fallbackTitle: targetTitle, captureMediaRoot: planAMediaRoot) {
                 guard isSameChatFrame(mediaFirst) else {
                     Self.cleanupDiscardedSessionCrops(createdPaths: mediaFirst.frame.newlyCreatedMediaPaths, retainedMessages: [])
-                    return nil
+                    return .failure(.noReadableMessages)
                 }
                 if !mediaFirst.frame.bubbles.isEmpty {
                     first = mediaFirst
@@ -1240,7 +1372,7 @@ public final class AmbientWeChatCollector: ObservableObject {
         }
 
         let capturedImageCount = currentDraft.messages.filter { !$0.isGapMarker && $0.text.hasPrefix("[图片] @") }.count
-        return GrabBackfillResult(
+        return .success(GrabBackfillResult(
             title: targetTitle,
             isGroup: isGroup,
             messages: currentDraft.messages,
@@ -1254,7 +1386,7 @@ public final class AmbientWeChatCollector: ObservableObject {
             initialEpoch: initialEpoch,
             didActivateWeChat: activatedWeChat,
             wasForgottenDuringCapture: !notForgotten
-        )
+        ))
     }
 
     // MARK: - Explicit Single-Frame Grab (User Click / ⌥⇧C)
@@ -1289,6 +1421,7 @@ public final class AmbientWeChatCollector: ObservableObject {
         let frame: RecognizedChatFrame?
         do {
             guard let captured = try await recognizerRef.captureWindowImage(windowID: windowID) else { return nil }
+            CaptureBoundary.markLiveScreenCaptureVerified(true)
             frame = try await Task.detached(priority: .userInitiated) { () throws -> RecognizedChatFrame? in
                 let geo = recognizerRef.inspectGeometryAndHash(
                     cgImage: captured.image,

@@ -1313,27 +1313,94 @@ public final class MarkdownExporter {
             }
             // Match a newly URL-enriched link card against its unenriched archived copy even with 1-char OCR jitter.
             if a.sharedURL != nil || b.sharedURL != nil {
-                func baseWithoutURL(_ msg: ChatMessage, fallback: String) -> String {
-                    guard let u = msg.sharedURL, !u.isEmpty else { return fallback }
-                    let stripped = msg.text.replacingOccurrences(of: u, with: "")
+                func strippedWithoutURL(_ msg: ChatMessage) -> String {
+                    guard let u = msg.sharedURL, !u.isEmpty else { return msg.text }
+                    return msg.text.replacingOccurrences(of: u, with: "")
                         .trimmingCharacters(in: .whitespacesAndNewlines)
-                    let norm = TextSanitizer.normalizeForDedup(alignRedactedPlaceholders ? Self.normalizePlaceholdersForMatch(stripped) : stripped)
-                    return norm.isEmpty ? fallback : norm
                 }
-                let ba = baseWithoutURL(a, fallback: normA)
-                let bb = baseWithoutURL(b, fallback: normB)
+                func preparedForMatch(_ raw: String) -> String {
+                    alignRedactedPlaceholders ? Self.normalizePlaceholdersForMatch(raw) : raw
+                }
+                let sa = preparedForMatch(strippedWithoutURL(a))
+                let sb = preparedForMatch(strippedWithoutURL(b))
+                let baNorm = TextSanitizer.normalizeForDedup(sa)
+                let bbNorm = TextSanitizer.normalizeForDedup(sb)
+                let ba = baNorm.isEmpty ? normA : baNorm
+                let bb = bbNorm.isEmpty ? normB : bbNorm
                 if ba == bb { return true }
                 let minB = min(ba.count, bb.count), maxB = max(ba.count, bb.count)
-                if minB >= 10 && minB * 100 >= maxB * 70 && diceBigramSimilarity(ba, bb) >= 0.84 {
+                if minB >= 10 && minB * 100 >= maxB * 70
+                    && !TextSanitizer.hasConflictingNumericTokens(sa, sb)
+                    && diceBigramSimilarity(ba, bb) >= 0.84
+                {
                     return true
                 }
             }
-            let shorter = normA.count <= normB.count ? normA : normB
-            let longer = normA.count <= normB.count ? normB : normA
-            if shorter.count >= 5 && (longer.hasPrefix(shorter) || longer.hasSuffix(shorter)) {
-                return true
+            let aPrepared = alignRedactedPlaceholders ? Self.normalizePlaceholdersForMatch(a.text) : a.text
+            let bPrepared = alignRedactedPlaceholders ? Self.normalizePlaceholdersForMatch(b.text) : b.text
+            let aIsShorter = normA.count <= normB.count
+            let shorter = aIsShorter ? normA : normB
+            let longer = aIsShorter ? normB : normA
+            let longerRaw = aIsShorter ? bPrepared : aPrepared
+            let numericConflict = TextSanitizer.hasConflictingNumericTokens(aPrepared, bPrepared)
+
+            if shorter.count >= 5 {
+                let isPrefix = longer.hasPrefix(shorter)
+                let isSuffix = !isPrefix && longer.hasSuffix(shorter)
+                if isPrefix || isSuffix {
+                    let splitsNumber = TextSanitizer.splitsNumericBoundary(
+                        shorter: shorter,
+                        in: longer,
+                        isPrefix: isPrefix
+                    )
+                    if !splitsNumber {
+                        if !numericConflict {
+                            return true
+                        }
+                        // Only allow a prefix/suffix upgrade with differing numbers when the longer
+                        // message is genuinely multi-line and the shorter slice aligns on a full line
+                        // boundary (true vertical viewport clipping, never single-line price edits!).
+                        if longerRaw.contains("\n") {
+                            let longLines = longerRaw
+                                .split(whereSeparator: \.isNewline)
+                                .map { TextSanitizer.normalizeForDedup(String($0)) }
+                                .filter { !$0.isEmpty }
+                            if longLines.count >= 2 {
+                                var prefixJoin = ""
+                                var lineAligned = false
+                                if isPrefix {
+                                    for line in longLines.dropLast() {
+                                        prefixJoin += line
+                                        if prefixJoin == shorter {
+                                            lineAligned = true
+                                            break
+                                        }
+                                        if prefixJoin.count >= shorter.count { break }
+                                    }
+                                } else {
+                                    var suffixJoin = ""
+                                    for line in longLines.dropFirst().reversed() {
+                                        suffixJoin = line + suffixJoin
+                                        if suffixJoin == shorter {
+                                            lineAligned = true
+                                            break
+                                        }
+                                        if suffixJoin.count >= shorter.count { break }
+                                    }
+                                }
+                                if lineAligned {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            if shorter.count >= 10 && shorter.count * 100 >= longer.count * 72 && diceBigramSimilarity(normA, normB) >= 0.86 {
+            if !numericConflict
+                && shorter.count >= 10
+                && shorter.count * 100 >= longer.count * 72
+                && diceBigramSimilarity(normA, normB) >= 0.86
+            {
                 return true
             }
             return false
