@@ -2,17 +2,16 @@
 
 > **用微信原生转发或贴窗胶囊，把微信聊天记录一键交给 Codex / Claude Code，之后在 Agent 里毫秒级查询这些记录。** 100% 本地原生 macOS 应用，只读，不破解微信，不联网，**无需依赖 Raw Memory 即可独立使用**。
 
-v0.6.3：修复屏幕录制权限实测与诊断、同分钟改价误合并、有界范围直链全历史与 `⌥⇧C` 暂存抢占，并同步对齐 Raw Memory Hub 桥接 Schema：
-- **屏幕录制权限实时探测 + 一键清理旧授权诊断**：显式触发复制当前会话时绕过进程内过期的 `CGPreflightScreenCaptureAccess()` 缓存做 live `SCShareableContent` 探测，真实抓帧成功后立即清除橙色告警三角；区分 DMG/AppTranslocation 运行、多副本 `.app` 与覆盖升级旧签名失效，并在权限引导主面板直接提供「一键清理旧授权（`tccutil reset`）」。
-- **同分钟数字/金额语义防误合并**：去重归一化与模糊匹配保留小数点、分数、比值、百分号、负号与币种（如 `1.5万` vs `15万`、`12000元` vs `15000元`、`$1500` vs `¥1500`、`两万` vs `三万`），避免同分钟改价被折叠吞并。
-- **有界范围严格落盘快照 + `⌥⇧C` 不再被暂存篮抢占**：`最近 30/50/100 条`、`今日`、`近 7 天` 的 `@文件地址` 一律指向对应范围的裁剪快照 `exports/*.md`（仅「全部」直链全历史 `chats/*.md`）；全局快捷键与主面板 `⌥⇧C` 始终抓取当前微信会话，不被历史 `⌘C` 发送篮劫持。
-- **Raw Memory Bridge Schema 对齐 + 正式 Developer ID 签名发布包**：对齐 Hub `origin/main` 与微信连接器表结构；官方 Release DMG 采用固定 Team ID 的 Developer ID 证书签发（后续版本升级不再因签名变化重置 TCC 权限）。
+v0.6.4：贴窗悬浮卡片严格锁定仅出现在微信主窗口（绝不浮在视频号 / 公众号 / 小程序上），并补齐 `wechat-ctx` 归档新鲜度元信息：
+- **悬浮卡片严格限定微信主窗口 + Z-order 遮挡防护**：将 `WeChatAppEx`（视频号 / 公众号文章 / 小程序 / 搜一搜 / 看一看）、`XPlayer` 及微信同框配对容器窗全部纳入 Z-order 门禁，禁止穿透到底层主窗口；仅认主窗口（`>= 560x420`、`"微信"` / `"WeChat"`），当更高层窗口遮挡卡片区域时自动隐藏，且拖拽途中不残留遮挡偏移。
+- **后台抓取选窗与前后台一致性加固**：后台按 `⌥⇧C` 自动跳过 `WeChatAppEx` 空标题容器窗优先定位真实微信主窗口；前台抓取与贴窗共享有界超时（0.15s）与同框验证的 AX 标题兜底，未授屏幕录制或授权未重启前也能准确识别。
+- **`wechat-ctx` 归档新鲜度与空范围水印提示**：`status` 输出本地归档最新更新时间（`latestLocalArchiveUpdatedAt`），`read` 输出 `lastArchivedAt` 与空时间范围 `archiveNote` 提示，避免 Agent 因本地归档滞后误判「未聊天」。
 
 ---
 
 ## 快速安装（30 秒上手 · macOS 14+ Apple Silicon）
 
-1. **下载安装包**：打开 [**Latest Release (v0.6.3)**](https://github.com/BENZEMA216/wechat-for-agent/releases/latest)，下载 `WeChat-for-Agent-v0.6.3.dmg`。
+1. **下载安装包**：打开 [**Latest Release (v0.6.4)**](https://github.com/BENZEMA216/wechat-for-agent/releases/latest)，下载 `WeChat-for-Agent-v0.6.4.dmg`。
 2. **拖入应用程序**：双击 DMG，把 `WeChat for Agent.app` 拖进 `/Applications`（建议只保留这一份，避免系统共享菜单与权限记录出现重复项）。
 3. **首次打开（若系统提示无法验证开发者 / 未附加 Apple 公证票据）**：在终端执行一行解除下载隔离标记，然后双击打开即可（之后版本覆盖升级将保留已授权限）：
    ```bash
