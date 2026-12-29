@@ -19,8 +19,8 @@ EXECUTABLE_NAME="WeChatForAgent"
 CLI_NAME="wechat-ctx"
 SHARE_EXECUTABLE="WeChatForAgentShare"
 BUNDLE_ID="${WECHAT_FOR_AGENT_BUNDLE_ID:-app.rawcontext.wechat-for-agent}"
-VERSION="${WECHAT_FOR_AGENT_VERSION:-0.6.2}"
-BUILD_NUM="${WECHAT_FOR_AGENT_BUILD:-602}"
+VERSION="${WECHAT_FOR_AGENT_VERSION:-0.6.3}"
+BUILD_NUM="${WECHAT_FOR_AGENT_BUILD:-603}"
 ENABLE_OPEN_WITH_LINK_RECEIVER="${WECHAT_FOR_AGENT_OPEN_WITH_RECEIVER:-1}"
 OUT_DIR="${WECHAT_FOR_AGENT_OUT_DIR:-${REPO_ROOT}/dist}"
 RES_SRC="${REPO_ROOT}/Resources"
@@ -221,6 +221,10 @@ if [[ "${MAKE_DMG}" -eq 1 ]]; then
   rm -f "${DMG_PATH}"
   hdiutil create -volname "${APP_NAME}" -srcfolder "${STAGING}" -ov -format UDZO "${DMG_PATH}" >/dev/null
   rm -rf "${STAGING}"
+  if [[ "${IDENTITY}" != "-" ]]; then
+    codesign --force --sign "${IDENTITY}" --timestamp "${DMG_PATH}"
+    codesign --verify --strict "${DMG_PATH}"
+  fi
   log "Created DMG: ${DMG_PATH}"
 fi
 

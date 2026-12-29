@@ -2,21 +2,19 @@
 
 > **用微信原生转发或贴窗胶囊，把微信聊天记录一键交给 Codex / Claude Code，之后在 Agent 里毫秒级查询这些记录。** 100% 本地原生 macOS 应用，只读，不破解微信，不联网，**无需依赖 Raw Memory 即可独立使用**。
 
-v0.6.2：新增微信 4.x 卡片链接「打开方式 >」无感接收器，并完成全量 Core / Capture / CLI / UI 深度回归加固：
-- **微信 4.x 卡片链接「打开方式 >」接收器 + 自动滚底与动态群昵称识别**：注册 `Alternate` 级 URL 接收器（**绝不接管系统默认浏览器**），微信右键链接卡片选 `打开方式 > WeChat for Agent` 即可直接捕获真实 URL；一键复制前自动定位到底部抓取最新消息，群聊动态缩放识别成员昵称并支持多屏/纯 Emoji 联系人连续补抓。
-- **全量并发安全、隐私边界与时间线合并加固（214 项严格并发测试 + Codex 双路复验通过）**：
-  - `settings.json` 损坏恢复采用 `O_EXLOCK` 串行化与内容哈希去重备份，彻底消除并发宽松回退与覆盖用户有效配置风险；
-  - 统一按不透明 `sessionKey` 隔离脱敏归档、屏蔽名单、全局检索（含原始 `--chat` 匹配）与在途 OCR 缓存清理，防止已删除/已屏蔽脱敏会话复活，并在设置页提供按会话键解除屏蔽入口；
-  - 归档枚举、合并、删除与废纸篓统一校验真实 `chats/` 父目录与普通文件属性（拒绝符号链接穿越与同名文件覆写）；
-  - 时间线合并改为 `O(N + M)` 位置感知断层保留、单调候选匹配与锚点区间约束，完整保留断层边界、防止跨断层误继承旧时间，并在「今日 / 近 7 天」范围内严格交付对应日期范围（不退化为全历史文件）。
+v0.6.3：修复屏幕录制权限实测与诊断、同分钟改价误合并、有界范围直链全历史与 `⌥⇧C` 暂存抢占，并同步对齐 Raw Memory Hub 桥接 Schema：
+- **屏幕录制权限实时探测 + 一键清理旧授权诊断**：显式触发复制当前会话时绕过进程内过期的 `CGPreflightScreenCaptureAccess()` 缓存做 live `SCShareableContent` 探测，真实抓帧成功后立即清除橙色告警三角；区分 DMG/AppTranslocation 运行、多副本 `.app` 与覆盖升级旧签名失效，并在权限引导主面板直接提供「一键清理旧授权（`tccutil reset`）」。
+- **同分钟数字/金额语义防误合并**：去重归一化与模糊匹配保留小数点、分数、比值、百分号、负号与币种（如 `1.5万` vs `15万`、`12000元` vs `15000元`、`$1500` vs `¥1500`、`两万` vs `三万`），避免同分钟改价被折叠吞并。
+- **有界范围严格落盘快照 + `⌥⇧C` 不再被暂存篮抢占**：`最近 30/50/100 条`、`今日`、`近 7 天` 的 `@文件地址` 一律指向对应范围的裁剪快照 `exports/*.md`（仅「全部」直链全历史 `chats/*.md`）；全局快捷键与主面板 `⌥⇧C` 始终抓取当前微信会话，不被历史 `⌘C` 发送篮劫持。
+- **Raw Memory Bridge Schema 对齐 + 正式 Developer ID 签名发布包**：对齐 Hub `origin/main` 与微信连接器表结构；官方 Release DMG 采用固定 Team ID 的 Developer ID 证书签发（后续版本升级不再因签名变化重置 TCC 权限）。
 
 ---
 
 ## 快速安装（30 秒上手 · macOS 14+ Apple Silicon）
 
-1. **下载安装包**：打开 [**Latest Release (v0.6.2)**](https://github.com/BENZEMA216/wechat-for-agent/releases/latest)，下载 `WeChat-for-Agent-v0.6.2.dmg`。
-2. **拖入应用程序**：双击 DMG，把 `WeChat for Agent.app` 拖进 `/Applications`（建议只保留这一份，避免系统共享菜单出现重复项）。
-3. **首次打开（开源免费版未购苹果公证证书）**：在终端执行一行解除下载隔离标记，然后双击打开即可：
+1. **下载安装包**：打开 [**Latest Release (v0.6.3)**](https://github.com/BENZEMA216/wechat-for-agent/releases/latest)，下载 `WeChat-for-Agent-v0.6.3.dmg`。
+2. **拖入应用程序**：双击 DMG，把 `WeChat for Agent.app` 拖进 `/Applications`（建议只保留这一份，避免系统共享菜单与权限记录出现重复项）。
+3. **首次打开（若系统提示无法验证开发者 / 未附加 Apple 公证票据）**：在终端执行一行解除下载隔离标记，然后双击打开即可（之后版本覆盖升级将保留已授权限）：
    ```bash
    xattr -cr "/Applications/WeChat for Agent.app" && open "/Applications/WeChat for Agent.app"
    ```
