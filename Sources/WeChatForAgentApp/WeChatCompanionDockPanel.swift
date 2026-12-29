@@ -55,6 +55,8 @@ final class WeChatCompanionDockViewModel: ObservableObject {
     var onRevealAppInFinder: (() -> Void)?
     var onOpenQuickPicker: (() -> Void)?
     var onOpenMainPopover: (() -> Void)?
+    var onOpenFeedbackIssue: (() -> Void)?
+    var onCopyDiagnostics: (() -> Void)?
     /// Called after the user picks "关闭贴窗条"; the dock has already set `isEnabled = false` and hidden itself.
     var onDisableDock: (() -> Void)?
 
@@ -903,14 +905,24 @@ struct WeChatCompanionDockView: View {
             scopeShortLabel: model.selectedScope.shortLabel,
             permissionStatus: permissionStatus
         )
-        let entries: [DockMenu.Entry] = items.map { item in
+        var entries: [DockMenu.Entry] = []
+        var insertedFeedback = false
+        for item in items {
+            if case let .action(_, _, action) = item, action == .collapseDock, !insertedFeedback {
+                entries.append(contentsOf: [
+                    .action("反馈问题（打开 GitHub）…", "exclamationmark.bubble", { model.onOpenFeedbackIssue?() }),
+                    .action("复制脱敏诊断信息", "doc.on.clipboard", { model.onCopyDiagnostics?() }),
+                    .separator,
+                ])
+                insertedFeedback = true
+            }
             switch item {
             case .separator:
-                return .separator
+                entries.append(.separator)
             case let .info(title, symbol):
-                return .info(title, symbol)
+                entries.append(.info(title, symbol))
             case let .action(title, symbol, action):
-                return .action(title, symbol) {
+                entries.append(.action(title, symbol) {
                     switch action {
                     case .grabCurrentChat:
                         model.onGrabCurrentChat?()
@@ -929,8 +941,15 @@ struct WeChatCompanionDockView: View {
                     case .disableDock:
                         disableDock()
                     }
-                }
+                })
             }
+        }
+        if !insertedFeedback {
+            entries.append(contentsOf: [
+                .separator,
+                .action("反馈问题（打开 GitHub）…", "exclamationmark.bubble", { model.onOpenFeedbackIssue?() }),
+                .action("复制脱敏诊断信息", "doc.on.clipboard", { model.onCopyDiagnostics?() }),
+            ])
         }
         DockMenu.popUp(entries)
     }
@@ -1097,6 +1116,9 @@ struct WeChatCompanionDockView: View {
         }
         if !model.isGrabbing {
             items.append(contentsOf: [
+                .separator,
+                .action("反馈问题（打开 GitHub）…", "exclamationmark.bubble", { model.onOpenFeedbackIssue?() }),
+                .action("复制脱敏诊断信息", "doc.on.clipboard", { model.onCopyDiagnostics?() }),
                 .separator,
                 .action("折叠胶囊", "chevron.right.circle", { model.isCollapsed = true }),
                 .action("关闭贴窗条", "xmark.circle", { disableDock() }),

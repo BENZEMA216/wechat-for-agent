@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 下载最新版本 / Latest Release (DMG)
+    url: https://github.com/BENZEMA216/wechat-for-agent/releases/latest
+    about: 建议先升级到最新 Release，很多已修复问题（如签名权限失效、视频号遮挡）新版已解决。
+  - name: 在 X (Twitter) 直接甩截图反馈 @BENZEMA_zzzzzz
+    url: https://x.com/BENZEMA_zzzzzz
+    about: 不想填表也可以直接在 X 评论区或私信发截图反馈。

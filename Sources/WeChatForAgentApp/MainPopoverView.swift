@@ -156,6 +156,13 @@ struct MainPopoverView: View {
                 Divider()
                 Button("刷新数据源") { state.refreshAllState() }
                 Divider()
+                Button("反馈问题（带诊断打开 GitHub）…") {
+                    state.openGitHubFeedbackIssue()
+                }
+                Button("复制脱敏诊断信息") {
+                    state.copyDiagnosticsForFeedback()
+                }
+                Divider()
                 Button("退出 WeChat for Agent", action: onQuit)
             } label: {
                 Image(systemName: "ellipsis")
@@ -877,6 +884,20 @@ struct MainPopoverView: View {
                 .font(.system(size: 11, weight: .medium))
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
+            if isError {
+                Button("复制诊断") {
+                    state.copyDiagnosticsForFeedback()
+                }
+                .font(.system(size: 10, weight: .semibold))
+                .lineLimit(1)
+                .fixedSize()
+                .foregroundStyle(Color.red)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2.5)
+                .background(Color.red.opacity(0.12), in: Capsule())
+                .buttonStyle(.plain)
+                .help("复制脱敏环境诊断（不含任何聊天内容），方便发给作者定位")
+            }
             Button {
                 state.toastMessage = nil
             } label: {

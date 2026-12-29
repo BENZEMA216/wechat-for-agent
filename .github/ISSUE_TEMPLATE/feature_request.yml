@@ -1,0 +1,19 @@
+name: 功能建议 / Feature Request
+description: 希望新增支持某个 Agent、复制格式或贴窗交互？欢迎直接提建议
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 你现在卡在什么场景？
+      description: 说说你平时怎么把微信内容喂给 Agent，现在哪一步最麻烦。
+      placeholder: 例如：我希望复制到剪贴板时支持自定义模板，或者支持某个新 Agent 客户端。
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 你希望做成什么样？（可选）
+      placeholder: 有参考交互或截图也可以直接贴进来。

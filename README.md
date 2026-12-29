@@ -2,16 +2,16 @@
 
 > **用微信原生转发或贴窗胶囊，把微信聊天记录一键交给 Codex / Claude Code，之后在 Agent 里毫秒级查询这些记录。** 100% 本地原生 macOS 应用，只读，不破解微信，不联网，**无需依赖 Raw Memory 即可独立使用**。
 
-v0.6.4：贴窗悬浮卡片严格锁定仅出现在微信主窗口（绝不浮在视频号 / 公众号 / 小程序上），并补齐 `wechat-ctx` 归档新鲜度元信息：
-- **悬浮卡片严格限定微信主窗口 + Z-order 遮挡防护**：将 `WeChatAppEx`（视频号 / 公众号文章 / 小程序 / 搜一搜 / 看一看）、`XPlayer` 及微信同框配对容器窗全部纳入 Z-order 门禁，禁止穿透到底层主窗口；仅认主窗口（`>= 560x420`、`"微信"` / `"WeChat"`），当更高层窗口遮挡卡片区域时自动隐藏，且拖拽途中不残留遮挡偏移。
-- **后台抓取选窗与前后台一致性加固**：后台按 `⌥⇧C` 自动跳过 `WeChatAppEx` 空标题容器窗优先定位真实微信主窗口；前台抓取与贴窗共享有界超时（0.15s）与同框验证的 AX 标题兜底，未授屏幕录制或授权未重启前也能准确识别。
-- **`wechat-ctx` 归档新鲜度与空范围水印提示**：`status` 输出本地归档最新更新时间（`latestLocalArchiveUpdatedAt`），`read` 输出 `lastArchivedAt` 与空时间范围 `archiveNote` 提示，避免 Agent 因本地归档滞后误判「未聊天」。
+v0.6.5：新增 **App 内一键脱敏诊断反馈**、**`wechat-ctx doctor` 本地自检** 与 **GitHub 结构化 Issue 表单**，全程纯本地不联网：
+- **零门槛问题反馈与脱敏诊断**：在菜单栏 `···`、贴窗 `···`、设置页、权限引导面板与错误提示条中新增「带诊断去 GitHub 提 Issue」和「复制脱敏诊断信息」入口；仅输出版本号、macOS / 微信版本、安装位置（用户名统一替换成 `~`）、签名类型、权限及 `pluginkit` 状态，**绝不包含任何聊天正文、群名或联系人**。
+- **`wechat-ctx doctor` 一键自检**：支持 `wechat-ctx doctor` / `--json` / `--markdown`，便于 Codex / Claude Code 或终端快速定位多副本、转发扩展或 CLI 路径问题。
+- **v0.6.4 能力保留**：贴窗悬浮卡片严格限定微信主窗口（绝不遮挡视频号 / 公众号 / 小程序），支持 `wechat-ctx` 归档新鲜度水印。
 
 ---
 
 ## 快速安装（30 秒上手 · macOS 14+ Apple Silicon）
 
-1. **下载安装包**：打开 [**Latest Release (v0.6.4)**](https://github.com/BENZEMA216/wechat-for-agent/releases/latest)，下载 `WeChat-for-Agent-v0.6.4.dmg`。
+1. **下载安装包**：打开 [**Latest Release (v0.6.5)**](https://github.com/BENZEMA216/wechat-for-agent/releases/latest)，下载 `WeChat-for-Agent-v0.6.5.dmg`。
 2. **拖入应用程序**：双击 DMG，把 `WeChat for Agent.app` 拖进 `/Applications`（建议只保留这一份，避免系统共享菜单与权限记录出现重复项）。
 3. **首次打开（若系统提示无法验证开发者 / 未附加 Apple 公证票据）**：在终端执行一行解除下载隔离标记，然后双击打开即可（之后版本覆盖升级将保留已授权限）：
    ```bash
@@ -58,6 +58,7 @@ v0.6.4：贴窗悬浮卡片严格锁定仅出现在微信主窗口（绝不浮�
 
 ```bash
 wechat-ctx status
+wechat-ctx doctor [--json | --markdown]
 wechat-ctx chats [--query <关键词>]
 wechat-ctx search "<关键词>" [--chat "<群名>"] [--since 30d] [--context 3]
 wechat-ctx read "<群名>" [--last 50 | --today]
@@ -85,6 +86,18 @@ wechat-ctx read "<群名>" [--last 50 | --today]
 - 转发原件处理完后会移到 `ShareInbox/Processed/`（目录 0700），**24 小时后自动删除**。聊天正文和附件只保留在 `~/RawContext/WeChat/` 归档里。
 - 可选「自动脱敏」：在本地替换手机号、邮箱、证件号、银行卡号和 API Key。存档和复制都遵循这个设置。
 - 本项目是独立的开源工具，与腾讯 / 微信没有任何官方关联。
+
+---
+
+## 遇到问题如何快速反馈？
+
+因为本工具坚持 **100% 本地不联网**，没有任何后台遥测或自动上报。如果遇到贴窗异常、权限卡住、OCR 错字或 Skill 搜不到：
+
+1. **App 内一键反馈（推荐）**：打开菜单栏 `···`、贴窗条 `···` 或 **设置 → 问题反馈与脱敏诊断**：
+   - 点 **「带诊断去 GitHub 提 Issue」**：自动预填脱敏环境信息打开 [GitHub Bug 表单](https://github.com/BENZEMA216/wechat-for-agent/issues/new?template=bug_report.yml)，只需补一句描述或拖入截图即可提交；
+   - 点 **「复制脱敏诊断信息」**：不想登录 GitHub 也可以直接复制到剪贴板，去 X（[@BENZEMA_zzzzzz](https://x.com/BENZEMA_zzzzzz)）评论区或私信发截图反馈。
+2. **命令行 / Agent 自检**：在终端或 Codex / Claude Code 里运行 `wechat-ctx doctor`（加 `--markdown` 可直接贴进 Issue）。
+3. **隐私保证**：诊断文本仅包含 App/macOS/微信版本、脱敏安装路径（用户名统一替换为 `~`）、签名类型、权限与插件状态，**绝不包含任何聊天正文、群名或联系人**。
 
 ---
 

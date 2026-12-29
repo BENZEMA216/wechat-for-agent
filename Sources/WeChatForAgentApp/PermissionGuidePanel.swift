@@ -32,6 +32,7 @@ final class PermissionGuideModel: ObservableObject {
     var onRevealInFinder: (() -> Void)?
     var onRelaunchApp: (() -> Void)?
     var onResetPermission: ((SystemSettingsPrivacyPane) -> Void)?
+    var onOpenFeedbackIssue: (() -> Void)?
     var onClose: (() -> Void)?
     var onDragStateChanged: ((Bool) -> Void)?
     var onDragCompleted: ((Bool) -> Void)?
@@ -498,6 +499,7 @@ final class PermissionGuideController {
     var onRevealInFinder: (() -> Void)?
     var onRelaunchApp: (() -> Void)?
     var onResetPermission: ((SystemSettingsPrivacyPane, @escaping @MainActor (Bool, String) -> Void) -> Void)?
+    var onOpenFeedbackIssue: (() -> Void)?
     var onPollPermissions: (() -> PermissionStatus)?
 
     private static let pollInterval: TimeInterval = 0.5
@@ -670,6 +672,9 @@ final class PermissionGuideController {
                 self.model.resetFeedbackMessage = message
                 self.scheduleResize()
             }
+        }
+        model.onOpenFeedbackIssue = { [weak self] in
+            self?.onOpenFeedbackIssue?()
         }
         model.onClose = { [weak self] in
             self?.close()
@@ -1219,7 +1224,7 @@ struct PermissionGuideView: View {
     }
 
     private var quietFooterLinks: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 5) {
             quietLink("打开设置") {
                 model.onOpenSystemSettings?(model.selectedPane)
             }
@@ -1232,8 +1237,14 @@ struct PermissionGuideView: View {
             Text("·")
                 .font(.system(size: 10.5))
                 .foregroundStyle(Color.secondary.opacity(0.45))
-            quietLink(model.showUpgradeTip ? "收起说明" : "为什么会失效？") {
+            quietLink(model.showUpgradeTip ? "收起" : "为什么失效") {
                 model.showUpgradeTip.toggle()
+            }
+            Text("·")
+                .font(.system(size: 10.5))
+                .foregroundStyle(Color.secondary.opacity(0.45))
+            quietLink("反馈问题") {
+                model.onOpenFeedbackIssue?()
             }
         }
     }
@@ -1242,6 +1253,8 @@ struct PermissionGuideView: View {
         Button(action: action) {
             Text(title)
                 .font(.system(size: 10.5, weight: .regular))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(.secondary)
                 .contentShape(Rectangle())
         }

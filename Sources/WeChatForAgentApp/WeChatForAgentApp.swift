@@ -285,6 +285,8 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
         }
         vm.onOpenQuickPicker = { [weak self] in self?.openQuickPicker() }
         vm.onOpenMainPopover = { [weak self] in self?.openPopover() }
+        vm.onOpenFeedbackIssue = { [weak self] in self?.appState.openGitHubFeedbackIssue() }
+        vm.onCopyDiagnostics = { [weak self] in self?.appState.copyDiagnosticsForFeedback() }
         vm.onDisableDock = { [weak self] in
             self?.appState.setCompanionDockEnabled(false)
             self?.appState.showOverlayFlash(
@@ -579,6 +581,9 @@ final class WeChatForAgentMain: NSObject, NSApplicationDelegate {
                     return
                 }
                 self.appState.resetPermissionRecord(for: targetPane, completion: done)
+            }
+            created.onOpenFeedbackIssue = { [weak self] in
+                self?.appState.openGitHubFeedbackIssue(category: .permissions)
             }
             created.onPollPermissions = { [weak self] in
                 self?.appState.refreshPermissions() ?? PermissionStatus(hasScreenRecording: false, hasAccessibility: false)

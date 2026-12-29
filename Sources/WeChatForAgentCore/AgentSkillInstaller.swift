@@ -85,6 +85,12 @@ public final class AgentSkillInstaller {
             && fm.isExecutableFile(atPath: path)
     }
 
+    /// Shared single source of truth used by both App and `wechat-ctx doctor` when comparing
+    /// installed `SKILL.md` contents against the expected CLI binary path.
+    public func effectiveCLIBinaryPath() -> String? {
+        isCLIInstalled() ? cliInstallPath().path : nil
+    }
+
     public func installCLISymlink(from binaryURL: URL) throws {
         let resolved = binaryURL.resolvingSymlinksInPath().standardizedFileURL
         var isDir: ObjCBool = false
@@ -197,8 +203,10 @@ public final class AgentSkillInstaller {
         wechat-ctx chats
         wechat-ctx search "<query>" --since 30d --context 3
         wechat-ctx read "<chat>" --last 50
+        wechat-ctx doctor --json
         ```
         - Add `--json` for structured output or `--redact` to mask PII before quoting.
+        - Run `wechat-ctx doctor --json` when diagnosing missing archives, Share Extension, or CLI setup issues (100% PII-free).
         - Never pass `--include-local-only` unless the user explicitly asks for `local_only` records.
 
         ## 2. Fallback: Read Local Markdown Archives

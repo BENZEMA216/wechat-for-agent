@@ -1,0 +1,52 @@
+name: Bug 反馈 / Bug Report
+description: 遇到卡顿、权限异常、贴窗错位、OCR 识别或搜索问题，点这里快速反馈（20 秒填完）
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！不需要写长文，选一下问题类型、贴上截图或 App 自动生成的脱敏诊断信息即可。
+        提示：打开 **WeChat for Agent → 菜单栏 `···` / 设置 → 反馈问题** 可一键自动预填下方诊断信息（也可以在终端运行 `wechat-ctx doctor --markdown`）。
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: 遇到了哪类问题？
+      options:
+        - 贴窗不显示 / 挡住了视频号或公众号
+        - 权限已开启但仍提示未获取到会话
+        - 微信「合并转发 → 转发到其他应用」看不到入口或解包异常
+        - OCR 错字 / 改价或消息被错误合并 / 范围不对
+        - Codex / Claude Code Skill 或 wechat-ctx 搜不到记录
+        - 安装 / 打开 App 被系统拦截或崩溃
+        - 其他问题
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: 发生了什么？（直接贴截图最直观）
+      description: 简述你点了什么、原本期望什么、实际发生了什么。可直接把截图拖进这个输入框。
+      placeholder: 例如：我在微信群里点「复制当前会话」，弹出橙色提示说未获取到会话，但系统设置里屏幕录制已经打开了。
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 脱敏诊断信息（可选，强烈建议贴上）
+      description: 点 App 内「复制脱敏诊断信息」或运行 `wechat-ctx doctor --markdown` 粘贴在这里。仅含版本、安装路径（~ 脱敏）、签名与权限状态，绝不含任何聊天内容。
+      placeholder: |
+        - App: 0.6.5 (605)
+        - macOS: ...
+        - WeChat: ...
+
+  - type: checkboxes
+    id: privacy_ack
+    attributes:
+      label: 隐私提醒
+      options:
+        - label: 我已确认文字和截图中不包含个人敏感聊天内容、手机号或隐私信息
+          required: true

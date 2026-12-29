@@ -79,6 +79,7 @@ struct SettingsView: View {
                 agentIntegrationSection
                 archiveSection
                 permissionsSection
+                feedbackSection
                 advancedSection
             }
             .formStyle(.grouped)
@@ -130,6 +131,20 @@ struct SettingsView: View {
                 .foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
+            if isError {
+                Button("复制诊断") {
+                    state.copyDiagnosticsForFeedback()
+                }
+                .font(.system(size: 11, weight: .semibold))
+                .lineLimit(1)
+                .fixedSize()
+                .foregroundStyle(Color.red)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(Color.red.opacity(0.12), in: Capsule())
+                .buttonStyle(.plain)
+                .help("复制脱敏环境诊断（不含任何聊天内容），方便发给作者定位")
+            }
             Button {
                 state.toastMessage = nil
             } label: {
@@ -729,6 +744,48 @@ struct SettingsView: View {
                     state.refreshAllState()
                     state.showToast("已刷新权限、Skill 与数据源状态")
                 }
+            }
+        }
+    }
+
+    // MARK: - Feedback & Diagnostics
+
+    private var feedbackSection: some View {
+        Section("问题反馈与脱敏诊断（纯本地，不联网）") {
+            Text("遇到贴窗不显示、权限异常、OCR 错字或 Skill 搜不到时，可一键生成脱敏诊断：仅含版本、安装路径（~ 脱敏）、签名、权限与插件状态，绝不包含聊天正文、群名或本地用户名。")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 8) {
+                Button {
+                    state.openGitHubFeedbackIssue()
+                } label: {
+                    Label("带诊断提 Issue", systemImage: "exclamationmark.bubble")
+                        .lineLimit(1)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color(red: 0.05, green: 0.49, blue: 0.28))
+
+                Button {
+                    state.copyDiagnosticsForFeedback()
+                } label: {
+                    Label("复制诊断信息", systemImage: "doc.on.clipboard")
+                        .lineLimit(1)
+                }
+                .buttonStyle(.bordered)
+
+                Spacer(minLength: 4)
+
+                Button("X 反馈") {
+                    state.openXFeedbackPage()
+                }
+                .buttonStyle(.borderless)
+                .font(.system(size: 11))
+                .lineLimit(1)
+                .fixedSize()
+                .foregroundStyle(.secondary)
+                .help("打开 @BENZEMA_zzzzzz 主页，可直接甩截图反馈")
             }
         }
     }

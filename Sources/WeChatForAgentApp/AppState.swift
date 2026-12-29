@@ -78,6 +78,8 @@ final class AppState: ObservableObject {
     @Published var shareSlotStatuses: [ShareSlotStatus] = []
     @Published var pendingSceneForward: PendingSceneForward? = nil
     @Published var isUpdatingShareSlots: Bool = false
+    /// Typed, PII-free symbolic code of the most recent failure (for optional user-initiated feedback diagnostics).
+    @Published var lastDiagnosticErrorCode: DiagnosticErrorCode? = nil
 
     let archiveCoordinator = ArchiveCoordinator()
     let collector: AmbientWeChatCollector
@@ -106,6 +108,7 @@ final class AppState: ObservableObject {
     /// Last title auto-filled into `collectedTitleDraft`, so user edits are never overwritten by new batches.
     private var lastAutoCollectedTitle: String = ""
     private var shareSlotRefreshGeneration: UInt64 = 0
+    private var isCollectingDiagnostics: Bool = false
 
     private static let codexDeepLinkPrompt = "请阅读并分析以下微信聊天记录："
     /// Upper bound of messages written into a materialized `exports/<slug>.md` for Raw Memory / external sessions.
@@ -678,8 +681,19 @@ final class AppState: ObservableObject {
 
             // Fail closed with an accurate, actionable failure toast when live capture fails.
             guard let backfill else {
+                let failureKind = captureFailure?.toastKind ?? .noReadableMessages
+                switch failureKind {
+                case .screenRecordingDenied:
+                    self.lastDiagnosticErrorCode = .screenRecordingDenied
+                case .noWeChatWindow:
+                    self.lastDiagnosticErrorCode = .noWeChatWindow
+                case .sessionUnavailable:
+                    self.lastDiagnosticErrorCode = .sessionUnavailable
+                case .noReadableMessages:
+                    self.lastDiagnosticErrorCode = .noReadableMessages
+                }
                 let spec = DockPermissionPolicy.captureFailureToast(
-                    for: captureFailure?.toastKind ?? .noReadableMessages,
+                    for: failureKind,
                     status: latestPermissions
                 )
                 self.showOverlayFlash(
@@ -690,6 +704,8 @@ final class AppState: ObservableObject {
                 )
                 return
             }
+
+            self.lastDiagnosticErrorCode = nil
 
             let usedFallbackTitle = backfill.usedFallbackTitle
             let title = backfill.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1894,7 +1910,7 @@ final class AppState: ObservableObject {
 
     /// The CLI path embedded in `SKILL.md` (only when the symlink is actually installed).
     private func skillCLIBinaryPath() -> String? {
-        skillInstaller.isCLIInstalled() ? skillInstaller.cliInstallPath().path : nil
+        skillInstaller.effectiveCLIBinaryPath()
     }
 
     /// `wechat-ctx` shipped next to the app executable (`WeChatForAgent.app/Contents/MacOS/wechat-ctx`
@@ -1916,11 +1932,14 @@ final class AppState: ObservableObject {
         Task { [weak self] in
             guard let self else { return }
             var notes: [String] = []
+            var cliLinkFailed = false
             if let bundled = self.bundledCLIBinaryURL() {
                 do {
                     try self.skillInstaller.installCLISymlink(from: bundled)
                     notes.append("wechat-ctx 已链接到 ~/.local/bin")
                 } catch {
+                    cliLinkFailed = true
+                    self.lastDiagnosticErrorCode = .cliInstallFailed
                     notes.append("wechat-ctx 链接失败：\(error.localizedDescription)")
                 }
             } else if !self.skillInstaller.isCLIInstalled() {
@@ -1934,11 +1953,15 @@ final class AppState: ObservableObject {
                 for target in targets {
                     try self.skillInstaller.install(for: target, exportDirectory: root, cliBinaryPath: cliPath)
                 }
+                if !cliLinkFailed && self.lastDiagnosticErrorCode == .cliInstallFailed {
+                    self.lastDiagnosticErrorCode = nil
+                }
                 self.refreshSkillAndCLIStatus()
                 let names = targets.map(\.displayName).joined(separator: " + ")
                 let suffix = notes.isEmpty ? "" : "（\(notes.joined(separator: "；"))）"
-                self.showToast("已为 \(names) 安装 Skill\(suffix)")
+                self.showToast("已为 \(names) 安装 Skill\(suffix)", isError: cliLinkFailed)
             } catch {
+                self.lastDiagnosticErrorCode = .cliInstallFailed
                 self.refreshSkillAndCLIStatus()
                 self.showToast("安装 Skill 失败：\(error.localizedDescription)", isError: true)
             }
@@ -2140,8 +2163,9 @@ final class AppState: ObservableObject {
         toastTask?.cancel()
         toastMessage = message
         toastIsError = isError
+        let durationNs: UInt64 = isError ? 7_500_000_000 : 3_000_000_000
         toastTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            try? await Task.sleep(nanoseconds: durationNs)
             guard !Task.isCancelled else { return }
             self?.toastMessage = nil
         }
@@ -2919,8 +2943,12 @@ extension AppState {
             self.shareSlotStatuses = statuses
             let enabled = statuses.filter { $0.state == .enabled }.count
             if registered == 0 && statuses.allSatisfy({ $0.state == .notRegistered }) {
+                self.lastDiagnosticErrorCode = .shareExtensionNotRegistered
                 self.showToast("未找到转发入口：请从 /Applications 打开 WeChat for Agent.app 后重试", isError: true)
             } else {
+                if self.lastDiagnosticErrorCode == .shareExtensionNotRegistered {
+                    self.lastDiagnosticErrorCode = nil
+                }
                 self.showToast("已注册微信转发入口 · \(enabled)/\(statuses.count) 个已启用")
             }
         }
@@ -2972,6 +3000,170 @@ extension AppState {
             showToast("场景模板已恢复默认")
         } catch {
             showToast("恢复默认失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    // MARK: - User-Initiated PII-Free Diagnostics & Feedback (100% Local)
+
+    func copyDiagnosticsForFeedback() {
+        collectDiagnosticSnapshotAsync { [weak self] snapshot in
+            guard let self else { return }
+            self.copyDiagnosticsSnapshotToPasteboard(snapshot)
+        }
+    }
+
+    private func copyDiagnosticsSnapshotToPasteboard(_ snapshot: DiagnosticFeedbackSnapshot) {
+        let markdown = DiagnosticFeedbackFormatter.renderMarkdownBlock(snapshot)
+        guard copyToPasteboard(markdown) else {
+            showToast("写入剪贴板失败，请重试", isError: true)
+            showOverlayFlash(
+                title: "复制脱敏诊断失败",
+                subtitle: "未能写入剪贴板，请重试",
+                isError: true,
+                durationSeconds: 2.6
+            )
+            return
+        }
+        playSuccessSoundIfEnabled()
+        showToast("已复制脱敏诊断信息（不含任何聊天内容）")
+        showOverlayFlash(
+            title: "已复制脱敏诊断信息",
+            subtitle: "仅含版本与权限状态，可直接贴到 GitHub Issue 或发给作者",
+            isError: false,
+            durationSeconds: 2.6
+        )
+    }
+
+    func openGitHubFeedbackIssue(category: FeedbackCategory? = nil) {
+        collectDiagnosticSnapshotAsync { [weak self] snapshot in
+            guard let self else { return }
+            guard let url = DiagnosticFeedbackFormatter.buildGitHubIssueURL(
+                snapshot: snapshot,
+                category: category
+            ) else {
+                self.copyDiagnosticsSnapshotToPasteboard(snapshot)
+                return
+            }
+            if NSWorkspace.shared.open(url) {
+                self.showToast("已打开 GitHub 反馈页并自动预填脱敏诊断")
+                self.showOverlayFlash(
+                    title: "已打开 GitHub 反馈页",
+                    subtitle: "脱敏诊断已自动预填，仅需简述问题或拖入截图",
+                    isError: false,
+                    durationSeconds: 2.4
+                )
+            } else {
+                let markdown = DiagnosticFeedbackFormatter.renderMarkdownBlock(snapshot)
+                let copied = self.copyToPasteboard(markdown)
+                self.showToast(
+                    copied ? "无法打开浏览器，已将脱敏诊断复制到剪贴板" : "无法打开浏览器且复制诊断失败",
+                    isError: true
+                )
+                self.showOverlayFlash(
+                    title: copied ? "无法打开浏览器，已复制诊断" : "反馈页打开失败",
+                    subtitle: copied
+                        ? "脱敏诊断已复制到剪贴板，可手动贴到 GitHub Issue 或发给作者"
+                        : "请稍后重试，或在终端运行 wechat-ctx doctor --markdown",
+                    isError: true,
+                    durationSeconds: 3.2
+                )
+            }
+        }
+    }
+
+    func openXFeedbackPage() {
+        guard let url = URL(string: "https://x.com/BENZEMA_zzzzzz") else { return }
+        _ = NSWorkspace.shared.open(url)
+    }
+
+    private func collectDiagnosticSnapshotAsync(
+        completion: @escaping @MainActor (DiagnosticFeedbackSnapshot) -> Void
+    ) {
+        guard !isCollectingDiagnostics else { return }
+        isCollectingDiagnostics = true
+
+        let perms = refreshPermissions(notifyDock: false)
+        let liveVerified = CaptureBoundary.isLiveScreenCaptureVerified()
+        let settingsSnapshot = settings
+        let hotKeys = hotKeyConflicts
+        let lastErr = lastDiagnosticErrorCode
+        let repo = unifiedRepository
+        let manager = shareExtensionManager
+        let bundleURL = Bundle.main.bundleURL
+        let infoDict = Bundle.main.infoDictionary
+        let appVersion = (infoDict?["CFBundleShortVersionString"] as? String) ?? "unknown"
+        let appBuild = (infoDict?["CFBundleVersion"] as? String) ?? "unknown"
+
+        Task { [weak self] in
+            let snapshot = await Task.detached(priority: .userInitiated) { () -> DiagnosticFeedbackSnapshot in
+                let scDiag = CaptureBoundary.inspectScreenCaptureDiagnostic(bundleURL: bundleURL)
+                let signingMode = BundleEnvironmentInspector.inspectCodesignMode(bundlePath: scDiag.runningBundlePath)
+                let home = FileManager.default.homeDirectoryForCurrentUser.path
+                let installLoc = InstallLocationKind.classify(
+                    bundlePath: scDiag.runningBundlePath,
+                    homeDirectory: home
+                )
+                let wechatVersion = BundleEnvironmentInspector.readInstalledWeChatVersion()
+                // Always query fresh live state (never stale UI cache) so diagnostics reflect
+                // recent System Settings / pluginkit / Skill / CLI changes accurately.
+                let freshShareSlots = Self.queryShareSlotStatuses(manager: manager)
+                let shareStateStr = freshShareSlots.first
+                    .map { DiagnosticFeedbackSnapshot.formatShareExtensionState($0.state) }
+                    ?? "unknown"
+
+                let freshInstaller = AgentSkillInstaller()
+                let cliInstalledNow = freshInstaller.isCLIInstalled()
+                let cliPath = freshInstaller.effectiveCLIBinaryPath()
+                let codexStatusStr = DiagnosticFeedbackSnapshot.formatSkillStatus(
+                    freshInstaller.status(
+                        for: .codex,
+                        exportDirectory: settingsSnapshot.exportDirectoryURL,
+                        cliBinaryPath: cliPath
+                    )
+                )
+                let claudeStatusStr = DiagnosticFeedbackSnapshot.formatSkillStatus(
+                    freshInstaller.status(
+                        for: .claudeCode,
+                        exportDirectory: settingsSnapshot.exportDirectoryURL,
+                        cliBinaryPath: cliPath
+                    )
+                )
+                let repoStatus = repo.status(settings: settingsSnapshot)
+
+                return DiagnosticFeedbackSnapshot(
+                    appVersion: appVersion,
+                    appBuild: appBuild,
+                    macOSVersion: BundleEnvironmentInspector.currentMacOSVersion(),
+                    architecture: BundleEnvironmentInspector.currentArchitecture(),
+                    wechatVersion: wechatVersion,
+                    installLocation: installLoc,
+                    runningBundlePath: scDiag.runningBundlePath,
+                    duplicateAppBundlePaths: scDiag.duplicateAppBundlePaths,
+                    signingMode: signingMode,
+                    hasScreenRecordingPermission: perms.hasScreenRecording,
+                    preflightScreenRecordingGranted: scDiag.preflightGranted,
+                    liveScreenCaptureVerified: liveVerified,
+                    hasAccessibilityPermission: perms.hasAccessibility,
+                    shareExtensionState: shareStateStr,
+                    codexSkillStatus: codexStatusStr,
+                    claudeSkillStatus: claudeStatusStr,
+                    cliInstalled: cliInstalledNow,
+                    localArchiveChatCount: repoStatus.localArchiveChatCount,
+                    localArchiveMessageCount: repoStatus.localArchiveMessageCount,
+                    latestLocalArchiveUpdatedAt: repoStatus.latestLocalArchiveUpdatedAt,
+                    rawMemoryHubEnabled: repoStatus.rawMemoryHubEnabled,
+                    rawMemoryHubAvailable: repoStatus.rawMemoryHubAvailable,
+                    externalSourceDirCount: repoStatus.externalSourceDirs.count,
+                    companionDockEnabled: settingsSnapshot.companionDockEnabled,
+                    hotKeyConflicts: hotKeys,
+                    lastErrorCode: lastErr,
+                    homeDirectory: home
+                )
+            }.value
+            await MainActor.run {
+                self?.isCollectingDiagnostics = false
+                completion(snapshot)
+            }
         }
     }
 

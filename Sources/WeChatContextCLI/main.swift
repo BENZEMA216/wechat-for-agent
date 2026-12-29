@@ -73,7 +73,7 @@ private enum CLIError: Error, LocalizedError {
 }
 
 private enum WeChatContextCLI {
-    static let version = "0.6.4"
+    static let version = "0.6.5"
 
     static func run(arguments: [String]) -> Int32 {
         let args = Array(arguments.dropFirst())
@@ -99,6 +99,8 @@ private enum WeChatContextCLI {
             switch command {
             case "status":
                 try runStatus(args: commandArgs, overrides: overrides, settings: settings, repo: repo)
+            case "doctor":
+                try runDoctor(args: commandArgs, overrides: overrides, settings: settings, repo: repo)
             case "chats":
                 try runChats(args: commandArgs, overrides: overrides, settings: settings, repo: repo)
             case "read":
@@ -229,6 +231,145 @@ private enum WeChatContextCLI {
     }
 
     // MARK: - Subcommands
+
+    private static func runDoctor(
+        args: [String],
+        overrides: CLIOverrides,
+        settings: AppSettings,
+        repo: UnifiedWeChatRepository
+    ) throws {
+        var markdownOutput = false
+        for arg in args where arg != "--" {
+            if arg == "--markdown" || arg == "--md" {
+                markdownOutput = true
+            } else {
+                throw CLIError.usage("Unknown option for `doctor`: \(arg)")
+            }
+        }
+
+        let fm = FileManager.default
+        let homePath = fm.homeDirectoryForCurrentUser.path
+        let discoveredApps = BundleEnvironmentInspector.discoverInstalledAppBundles(fileManager: fm)
+        let primaryAppPath = resolvePrimaryAppBundlePath(discoveredApps: discoveredApps, fileManager: fm)
+        let duplicatePaths = discoveredApps.filter { $0 != primaryAppPath }
+
+        let versionInfo: (version: String, build: String)
+        if let path = primaryAppPath,
+           let parsed = BundleEnvironmentInspector.readBundleVersion(appBundlePath: path, fileManager: fm) {
+            versionInfo = parsed
+        } else {
+            versionInfo = (version, "cli")
+        }
+
+        let installLoc: InstallLocationKind = primaryAppPath.map {
+            InstallLocationKind.classify(bundlePath: $0, homeDirectory: homePath)
+        } ?? .other
+
+        let signingMode: AppSigningMode = primaryAppPath.map {
+            BundleEnvironmentInspector.inspectCodesignMode(bundlePath: $0)
+        } ?? .unknown
+
+        let wechatVersion = BundleEnvironmentInspector.readInstalledWeChatVersion(fileManager: fm)
+        let shareBundleID = "app.rawcontext.wechat-for-agent.ShareCopyCodex"
+        let shareStates = ShareExtensionManager().queryStates(for: [shareBundleID])
+        let shareStateStr = DiagnosticFeedbackSnapshot.formatShareExtensionState(
+            shareStates[shareBundleID] ?? .notRegistered
+        )
+
+        let installer = AgentSkillInstaller()
+        let cliInstalled = installer.isCLIInstalled()
+        let cliBinaryPath = installer.effectiveCLIBinaryPath()
+        let codexStatus = DiagnosticFeedbackSnapshot.formatSkillStatus(
+            installer.status(for: .codex, exportDirectory: settings.exportDirectoryURL, cliBinaryPath: cliBinaryPath)
+        )
+        let claudeStatus = DiagnosticFeedbackSnapshot.formatSkillStatus(
+            installer.status(for: .claudeCode, exportDirectory: settings.exportDirectoryURL, cliBinaryPath: cliBinaryPath)
+        )
+        let repoStatus = repo.status(settings: settings)
+
+        let snapshot = DiagnosticFeedbackSnapshot(
+            appVersion: versionInfo.version,
+            appBuild: versionInfo.build,
+            macOSVersion: BundleEnvironmentInspector.currentMacOSVersion(),
+            architecture: BundleEnvironmentInspector.currentArchitecture(),
+            wechatVersion: wechatVersion,
+            installLocation: installLoc,
+            runningBundlePath: primaryAppPath ?? "",
+            duplicateAppBundlePaths: duplicatePaths,
+            signingMode: signingMode,
+            hasScreenRecordingPermission: nil,
+            preflightScreenRecordingGranted: nil,
+            liveScreenCaptureVerified: nil,
+            hasAccessibilityPermission: nil,
+            shareExtensionState: shareStateStr,
+            codexSkillStatus: codexStatus,
+            claudeSkillStatus: claudeStatus,
+            cliInstalled: cliInstalled,
+            localArchiveChatCount: repoStatus.localArchiveChatCount,
+            localArchiveMessageCount: repoStatus.localArchiveMessageCount,
+            latestLocalArchiveUpdatedAt: repoStatus.latestLocalArchiveUpdatedAt,
+            rawMemoryHubEnabled: repoStatus.rawMemoryHubEnabled,
+            rawMemoryHubAvailable: repoStatus.rawMemoryHubAvailable,
+            externalSourceDirCount: repoStatus.externalSourceDirs.count,
+            companionDockEnabled: settings.companionDockEnabled,
+            hotKeyConflicts: [],
+            lastErrorCode: nil,
+            homeDirectory: homePath
+        )
+
+        if overrides.jsonOutput {
+            try printJSON(snapshot)
+            return
+        }
+        if markdownOutput {
+            print(DiagnosticFeedbackFormatter.renderMarkdownBlock(snapshot))
+            return
+        }
+
+        let installDisplayPath = snapshot.runningBundlePath.isEmpty
+            ? "not installed in /Applications"
+            : snapshot.runningBundlePath
+        let summaryLines: [String] = [
+            "WeChat for Agent Doctor (PII-free local check)",
+            "  App:             \(snapshot.appVersion) (\(snapshot.appBuild)) [\(snapshot.signingMode.displayLabel)]",
+            "  Install:         \(snapshot.installLocation.rawValue) (\(installDisplayPath))",
+            "  Duplicates:      \(snapshot.duplicateAppBundlePaths.isEmpty ? "none" : snapshot.duplicateAppBundlePaths.joined(separator: ", "))",
+            "  macOS:           \(snapshot.macOSVersion) (\(snapshot.architecture))",
+            "  WeChat:          \(snapshot.wechatVersion ?? "not found")",
+            "  Share Extension: \(snapshot.shareExtensionState)",
+            "  Agent CLI/Skill: cli=\(snapshot.cliInstalled ? "installed" : "missing"), codex=\(snapshot.codexSkillStatus), claude=\(snapshot.claudeSkillStatus)",
+            "  Local Archive:   \(snapshot.localArchiveChatCount) chats / \(snapshot.localArchiveMessageCount) messages",
+            "  Raw Memory Hub:  \(snapshot.rawMemoryHubEnabled ? (snapshot.rawMemoryHubAvailable ? "available" : "unavailable") : "disabled")",
+        ]
+        print(summaryLines.joined(separator: "\n"))
+        if snapshot.warnings.isEmpty {
+            print("  Health:          OK (no issues detected)")
+        } else {
+            print("  Warnings (\(snapshot.warnings.count)):")
+            for w in snapshot.warnings {
+                print("    - \(w)")
+            }
+        }
+        print("")
+        print("Tip: run `wechat-ctx doctor --markdown` to copy a sanitized diagnostic block for GitHub Issues:")
+        print("  \(DiagnosticFeedbackFormatter.defaultRepoURL)/issues/new?template=bug_report.yml")
+    }
+
+    private static func resolvePrimaryAppBundlePath(
+        discoveredApps: [String],
+        fileManager: FileManager
+    ) -> String? {
+        // Resolve the real binary path via `_NSGetExecutablePath` (never `argv[0]`, which breaks
+        // `$PATH` invocation and can hijack unrelated `.app` bundles in CWD), and require an exact
+        // `Contents/MacOS/<exe>` bundle matching WeChat for Agent's CFBundleIdentifier.
+        if let enclosing = BundleEnvironmentInspector.enclosingAppBundlePath(
+            forExecutablePath: BundleEnvironmentInspector.currentExecutablePath(),
+            fileManager: fileManager
+        ) {
+            return enclosing
+        }
+        return discoveredApps.first
+    }
 
     private static func runStatus(
         args: [String],
@@ -740,6 +881,7 @@ private enum WeChatContextCLI {
 
             USAGE:
               wechat-ctx status [--json]
+              wechat-ctx doctor [--json | --markdown]
               wechat-ctx chats [--query <q>] [--limit <n>] [--redact] [--json]
               wechat-ctx read <chat> [--last <n> | --today | --all] [--since <Nd>] [--redact] [--json]
               wechat-ctx search <query> [--chat <name>] [--since <Nd>] [--context <n>] [--limit <n>] [--redact] [--json]
