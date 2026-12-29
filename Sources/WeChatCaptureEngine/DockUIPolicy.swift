@@ -246,6 +246,20 @@ public enum DockLayoutGeometry: Sendable {
         )
     }
 
+    /// Converts an AppKit (bottom-left origin) screen rect back into CoreGraphics (top-left origin) coordinates
+    /// for Z-order occlusion checks against `CGWindowListCopyWindowInfo` bounds.
+    public static func coreGraphicsRect(
+        fromAppKit appKitRect: CGRect,
+        primaryScreenHeight: CGFloat
+    ) -> CGRect {
+        CGRect(
+            x: appKitRect.minX,
+            y: primaryScreenHeight - appKitRect.maxY,
+            width: appKitRect.width,
+            height: appKitRect.height
+        )
+    }
+
     /// Approximate top-left traffic-light exclusion rectangle inside WeChat's AppKit window frame.
     public static func trafficLightRect(inWeChatAppKitFrame win: CGRect) -> CGRect {
         CGRect(

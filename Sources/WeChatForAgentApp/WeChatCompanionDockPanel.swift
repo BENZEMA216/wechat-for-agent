@@ -168,7 +168,7 @@ final class WeChatCompanionDockController {
     private static let offsetXKey = "WeChatCompanionDock.offsetX"
     private static let offsetYKey = "WeChatCompanionDock.offsetY"
     private static let collapsedKey = "WeChatCompanionDock.collapsed"
-    private static let trackingInterval: TimeInterval = 0.35
+    private static let trackingInterval: TimeInterval = 0.25
     /// Clearance from WeChat's right edge so the pill sits cleanly left of WeChat 4.2.1's `👤` / `···` icons.
     private static let rightInset: CGFloat = DockLayoutGeometry.defaultRightInset
     private static let topInset: CGFloat = DockLayoutGeometry.defaultTopInset
@@ -209,6 +209,7 @@ final class WeChatCompanionDockController {
     private var cancellables: Set<AnyCancellable> = []
     private var isStarted = false
     private var lastWeChatFrame: CGRect?
+    private var lastMainResolution: WeChatMainWindowResolution?
     private var offset: CGVector
     private var dragStartMouse: NSPoint?
     private var dragStartOffset: CGVector = .zero
@@ -387,12 +388,20 @@ final class WeChatCompanionDockController {
         trackTick()
     }
 
+    private func cancelInProgressDragAndRestoreOffset() {
+        if dragStartMouse != nil {
+            offset = dragStartOffset
+            dragStartMouse = nil
+            didMoveDuringDrag = false
+        }
+    }
+
     private func hideAndStopTracking() {
         stopTracking()
-        dragStartMouse = nil
-        didMoveDuringDrag = false
+        cancelInProgressDragAndRestoreOffset()
         DockMenu.cancelActiveMenu()
         lastWeChatFrame = nil
+        lastMainResolution = nil
         if !viewModel.currentChatTitle.isEmpty {
             viewModel.currentChatTitle = ""
         }
@@ -432,18 +441,28 @@ final class WeChatCompanionDockController {
         }
     }
 
+    private func hideForNonMainOrOccludedWindow() {
+        lastWeChatFrame = nil
+        lastMainResolution = nil
+        cancelInProgressDragAndRestoreOffset()
+        DockMenu.cancelActiveMenu()
+        if panel.isVisible {
+            panel.orderOut(nil)
+        }
+    }
+
     private func trackTick() {
         guard isStarted, viewModel.isEnabled, weChatIsFrontmost else {
             hideAndStopTracking()
             return
         }
         pollPermissions(forceNotify: false)
-        guard let win = CaptureBoundary.findWeChatChatWindow(requireFrontmost: true) else {
-            // Minimized / hidden / only non-chat WeChat windows on screen.
-            lastWeChatFrame = nil
-            if panel.isVisible { panel.orderOut(nil) }
+        guard let resolution = CaptureBoundary.findWeChatMainWindowForDock() else {
+            // Minimized / hidden / Channels / Official Accounts / Mini Programs / non-main window on top.
+            hideForNonMainOrOccludedWindow()
             return
         }
+        let win = resolution.window
         refreshTitle(windowTitle: win.title)
         let compact = win.frame.width < 660
         if viewModel.isCompactWidth != compact {
@@ -451,9 +470,25 @@ final class WeChatCompanionDockController {
         }
 
         let desiredSize = pillSize()
-        if win.frame != lastWeChatFrame || !panel.isVisible || panel.frame.size != desiredSize {
+        guard let layout = computeTargetFrames(weChatFrame: win.frame, premeasuredSize: desiredSize) else {
+            hideForNonMainOrOccludedWindow()
+            return
+        }
+        // Never paint the floating pill over any higher-Z-order normal window (e.g. Channels, Official
+        // Accounts, or overlapping third-party windows covering the main window's top-right area).
+        // Skip occlusion hide mid-drag so dragging across an occluded zone doesn't abort and strand `offset`;
+        // `endDrag()` validates and reverts occluded drop positions cleanly.
+        if dragStartMouse == nil && resolution.isPillOccluded(pillCGRect: layout.cg) {
+            hideForNonMainOrOccludedWindow()
+            return
+        }
+
+        if win.frame != lastWeChatFrame || !panel.isVisible || panel.frame != layout.appKit {
             lastWeChatFrame = win.frame
-            applyLayout(weChatFrame: win.frame, premeasuredSize: desiredSize)
+            lastMainResolution = resolution
+            applyTargetFrame(layout.appKit)
+        } else {
+            lastMainResolution = resolution
         }
         if !panel.isVisible {
             panel.orderFrontRegardless()
@@ -476,10 +511,19 @@ final class WeChatCompanionDockController {
         guard !pendingResize else { return }
         pendingResize = true
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.pendingResize = false
-            guard self.panel.isVisible, let frame = self.lastWeChatFrame else { return }
-            self.applyLayout(weChatFrame: frame)
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.pendingResize = false
+                guard self.panel.isVisible, let frame = self.lastWeChatFrame else { return }
+                guard let layout = self.computeTargetFrames(weChatFrame: frame) else { return }
+                if self.dragStartMouse == nil,
+                   self.lastMainResolution?.isPillOccluded(pillCGRect: layout.cg) == true
+                {
+                    self.hideForNonMainOrOccludedWindow()
+                    return
+                }
+                self.applyTargetFrame(layout.appKit)
+            }
         }
     }
 
@@ -487,11 +531,12 @@ final class WeChatCompanionDockController {
         hostingView.measureUnconstrainedSize()
     }
 
-    /// Converts WeChat's CoreGraphics (top-left origin) window rect into AppKit (bottom-left origin)
-    /// screen coordinates and docks the pill at its top-right, clear of WeChat 4.2.1's header icons
-    /// and top-left traffic lights and clamped inside the screen's visible frame.
-    private func applyLayout(weChatFrame cgRect: CGRect, premeasuredSize: NSSize? = nil) {
-        guard let primary = NSScreen.screens.first else { return }
+    /// Computes both AppKit and CoreGraphics target rects for the pill relative to WeChat's main window.
+    private func computeTargetFrames(
+        weChatFrame cgRect: CGRect,
+        premeasuredSize: NSSize? = nil
+    ) -> (appKit: NSRect, cg: CGRect)? {
+        guard let primary = NSScreen.screens.first else { return nil }
         let primaryHeight = primary.frame.height
         let win = DockLayoutGeometry.appKitWindowRect(
             fromCoreGraphics: cgRect,
@@ -512,6 +557,14 @@ final class WeChatCompanionDockController {
             rightInset: Self.rightInset,
             topInset: Self.topInset
         )
+        let cgTarget = DockLayoutGeometry.coreGraphicsRect(
+            fromAppKit: target,
+            primaryScreenHeight: primaryHeight
+        )
+        return (target, cgTarget)
+    }
+
+    private func applyTargetFrame(_ target: NSRect) {
         let targetContentRect = NSRect(origin: .zero, size: target.size)
         if panel.frame != target || hostingView.frame != targetContentRect {
             panel.setFrame(target, display: true, animate: false)
@@ -519,6 +572,16 @@ final class WeChatCompanionDockController {
             hostingView.layoutSubtreeIfNeeded()
             panel.invalidateShadow()
         }
+    }
+
+    /// Converts WeChat's CoreGraphics (top-left origin) window rect into AppKit (bottom-left origin)
+    /// screen coordinates and docks the pill at its top-right, clear of WeChat 4.2.1's header icons
+    /// and top-left traffic lights and clamped inside the screen's visible frame.
+    private func applyLayout(weChatFrame cgRect: CGRect, premeasuredSize: NSSize? = nil) {
+        guard let layout = computeTargetFrames(weChatFrame: cgRect, premeasuredSize: premeasuredSize) else {
+            return
+        }
+        applyTargetFrame(layout.appKit)
     }
 
     // MARK: Drag Offset
@@ -545,11 +608,19 @@ final class WeChatCompanionDockController {
     private func endDrag() {
         guard dragStartMouse != nil else { return }
         dragStartMouse = nil
-        if didMoveDuringDrag {
-            UserDefaults.standard.set(Double(offset.dx), forKey: Self.offsetXKey)
-            UserDefaults.standard.set(Double(offset.dy), forKey: Self.offsetYKey)
-        }
+        let moved = didMoveDuringDrag
         didMoveDuringDrag = false
+        guard moved else { return }
+        if let frame = lastWeChatFrame,
+           let layout = computeTargetFrames(weChatFrame: frame),
+           lastMainResolution?.isPillOccluded(pillCGRect: layout.cg) == true
+        {
+            offset = dragStartOffset
+            applyLayout(weChatFrame: frame)
+            return
+        }
+        UserDefaults.standard.set(Double(offset.dx), forKey: Self.offsetXKey)
+        UserDefaults.standard.set(Double(offset.dy), forKey: Self.offsetYKey)
     }
 }
 

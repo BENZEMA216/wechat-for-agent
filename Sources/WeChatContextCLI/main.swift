@@ -36,6 +36,8 @@ private struct ReadJSONOutput: Codable {
     var origin: String
     var filePath: String?
     var count: Int
+    var lastArchivedAt: Date
+    var archiveNote: String?
     var redacted: Bool
     var redactionStats: RedactionStats
     var messages: [ChatMessage]
@@ -255,10 +257,11 @@ private enum WeChatContextCLI {
             hubState = "unavailable (not found at \(abbreviateTilde(status.rawMemoryHubPath)))"
         }
 
+        let localFreshness = status.latestLocalArchiveUpdatedAt ?? "none"
         let lines: [String] = [
             "WeChat Context Status",
             "- Unified chats: \(status.unifiedChatCount)",
-            "- Local archive: \(abbreviateTilde(status.localArchivePath)) (\(status.localArchiveChatCount) chats, \(status.localArchiveMessageCount) msgs)",
+            "- Local archive: \(abbreviateTilde(status.localArchivePath)) (\(status.localArchiveChatCount) chats, \(status.localArchiveMessageCount) msgs, latest update: \(localFreshness))",
             "- Raw Memory Hub: \(hubState)",
             "- External dirs: \(status.externalSourceDirs.isEmpty ? "none" : "\(status.externalSourceDirs.count) dir(s), \(status.externalChatCount) file(s)")",
         ]
@@ -474,6 +477,11 @@ private enum WeChatContextCLI {
         )
         let (processedDraft, redactionStats) = PrivacyRedactor().redact(draft, options: redaction)
 
+        let rangeDescription = (scope == .all && sinceDays == nil) ? "当前归档中" : "所选时间范围内"
+        let archiveNote: String? = processedDraft.messages.isEmpty
+            ? "该会话\(session.origin.displayName)最新更新于 \(formatDisplayDate(session.exportedAt))；\(rangeDescription)暂无已归档消息（不代表未聊天，请在微信主窗口触发「复制当前会话」或检查屏幕录制权限）。"
+            : nil
+
         if overrides.jsonOutput {
             let (_, pathStats) = redaction.enabled
                 ? PrivacyRedactor().redactText(session.fileURL.lastPathComponent, options: redaction)
@@ -487,6 +495,8 @@ private enum WeChatContextCLI {
                 origin: session.origin.rawValue,
                 filePath: safeFilePath,
                 count: processedDraft.messages.count,
+                lastArchivedAt: session.exportedAt,
+                archiveNote: archiveNote,
                 redacted: redaction.enabled && redactionStats.total > 0,
                 redactionStats: redactionStats,
                 messages: processedDraft.messages
@@ -500,7 +510,11 @@ private enum WeChatContextCLI {
             messages: rawMessages,
             redaction: redaction
         )
-        print(formatted)
+        if let archiveNote {
+            print("\(formatted)\n\(archiveNote)")
+        } else {
+            print(formatted)
+        }
     }
 
     private static func runSearch(

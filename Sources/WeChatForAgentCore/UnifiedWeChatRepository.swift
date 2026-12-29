@@ -36,6 +36,8 @@ public struct RepositoryStatus: Codable, Equatable, Sendable {
     public var localArchivePath: String
     public var localArchiveChatCount: Int
     public var localArchiveMessageCount: Int
+    /// ISO-8601 timestamp of the freshest local Markdown archive update, or `nil` if no local archives exist.
+    public var latestLocalArchiveUpdatedAt: String?
     public var rawMemoryHubEnabled: Bool
     public var rawMemoryHubAvailable: Bool
     public var rawMemoryHubPath: String
@@ -52,6 +54,7 @@ public struct RepositoryStatus: Codable, Equatable, Sendable {
         localArchivePath: String,
         localArchiveChatCount: Int,
         localArchiveMessageCount: Int,
+        latestLocalArchiveUpdatedAt: String? = nil,
         rawMemoryHubEnabled: Bool,
         rawMemoryHubAvailable: Bool,
         rawMemoryHubPath: String,
@@ -67,6 +70,7 @@ public struct RepositoryStatus: Codable, Equatable, Sendable {
         self.localArchivePath = localArchivePath
         self.localArchiveChatCount = localArchiveChatCount
         self.localArchiveMessageCount = localArchiveMessageCount
+        self.latestLocalArchiveUpdatedAt = latestLocalArchiveUpdatedAt
         self.rawMemoryHubEnabled = rawMemoryHubEnabled
         self.rawMemoryHubAvailable = rawMemoryHubAvailable
         self.rawMemoryHubPath = rawMemoryHubPath
@@ -514,10 +518,15 @@ public final class UnifiedWeChatRepository: Sendable {
             unifiedKeys.insert(Self.sessionMergeKey(for: s))
         }
 
+        let latestLocalUpdateISO: String? = localSessions.map(\.exportedAt).max().map { date in
+            ISO8601DateFormatter().string(from: date)
+        }
+
         return RepositoryStatus(
             localArchivePath: settings.exportDirectoryURL.path,
             localArchiveChatCount: localSessions.count,
             localArchiveMessageCount: localMessageCount,
+            latestLocalArchiveUpdatedAt: latestLocalUpdateISO,
             rawMemoryHubEnabled: settings.rawMemoryHubEnabled,
             rawMemoryHubAvailable: hubStats.available,
             rawMemoryHubPath: settings.rawMemoryHubURL.path,
